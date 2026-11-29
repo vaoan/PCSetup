@@ -145,3 +145,15 @@ GPU1600 90.2 87   85  84   81.2   45 1200.7   1232 82.9
 
 17:03:57  NINGUNA GPU estable con 90 FPS; GPU queda de fabrica
 17:03:57  === FIN ===
+13:01:25  === PRUEBA UNICA | FurMark SIN tope + Prime95 32 hilos AVX + RAM libre - 1,5 GB + PredatorSense abierto | 10 min ===
+13:01:25  Reiniciando PredatorSense
+13:01:56  INICIO Perfil1-CPU4000-GPU1425-cap0 | CPU 4000/3000 MHz | GPU 1425 MHz (10 min)
+13:12:06  FIN Perfil1-CPU4000-GPU1425-cap0 | CPU 4000/3000 MHz | GPU 1425 MHz: FPS 68.1 (1% 62, min 42) | CPU max 89C prom 74.8C 54.1W P 1699.9MHz E 1258.9MHz | GPU max 76.4C hot 83.5C 58.7W 1425MHz util 98.7% | RAM 14.5 GB | THROTTLE cpu45W 64 gpuFreno 0 vent 0 (de 82 muestras) | err 0 ev 0  => FPS False SIN-THROTTLE False ESTABLE True
+13:13:53    -> temp CPU<=80 False | sin throttling False | FPS>=90 False | estable True
+13:13:54  === FIN ===
+13:14:54  === PRUEBA UNICA | FurMark SIN tope + Prime95 32 hilos AVX + RAM libre - 1,5 GB + PredatorSense abierto | 10 min ===
+13:14:54  Reiniciando PredatorSense
+13:15:25  INICIO Perfil0-CPU4000-GPU1600-cap90 | CPU 4000/3000 MHz | GPU 1600 MHz (10 min)
+13:25:30  FIN Perfil0-CPU4000-GPU1600-cap90 | CPU 4000/3000 MHz | GPU 1600 MHz: FPS 76.9 (1% 48, min 43) | CPU max 79C prom 75.3C 45W P 1323.5MHz E 1239.8MHz | GPU max 77.3C hot 84.9C 74.9W 1590MHz util 98.5% | RAM 15 GB | THROTTLE cpu45W 81 gpuFreno 0 vent 0 (de 81 muestras) | err 0 ev 0  => FPS False SIN-THROTTLE False ESTABLE True
+13:27:31    -> temp CPU<=80 True | sin throttling False | FPS>=90 False | estable True
+13:27:32  === FIN ===

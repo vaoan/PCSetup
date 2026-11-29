@@ -224,6 +224,18 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # Page file managed by Windows: it grows instead of a game being killed when memory runs out
 >>"%SCRIPT%" echo # (the fixed 16-24 GB one hit its commit limit that night). Takes effect after a reboot.
 >>"%SCRIPT%" echo try { $cs = Get-CimInstance Win32_ComputerSystem; if (-not $cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true }; Write-Host "Page file: now managed by Windows (after a reboot)." -ForegroundColor Green } } catch { Add-Failure 'system-managed page file' }
+>>"%SCRIPT%" echo # CPU maximum processor state 90 on AC and battery, every power plan: at 100 the laptop overheated,
+>>"%SCRIPT%" echo # froze (2026-11-20). GPU Fixes\Ajustes.ps1 caps clocks in MHz on top of this; the lower limit wins.
+>>"%SCRIPT%" echo foreach ($s in @(powercfg /list ^| Select-String -Pattern '[0-9a-f-]{36}' ^| ForEach-Object { $_.Matches[0].Value })) { powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90; powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 }
+>>"%SCRIPT%" echo powercfg /setactive SCHEME_CURRENT
+>>"%SCRIPT%" echo $cpuMax = (powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '
+>>"%SCRIPT%" echo if ($cpuMax -match 'AC Power Setting Index: 0x0000005a' -and $cpuMax -match 'DC Power Setting Index: 0x0000005a') { Write-Host "CPU maximum processor state: 90 percent." -ForegroundColor Green } else { Add-Failure 'CPU maximum processor state 90' }
+>>"%SCRIPT%" echo # WSL2 (Docker Desktop included) takes up to half the RAM without a .wslconfig: 8 GB here. Its vmmem
+>>"%SCRIPT%" echo # held 4.3 GB while FFXIV ran the 16 GB laptop out of memory (2026-11-20). Capped at 4 GB; an
+>>"%SCRIPT%" echo # existing .wslconfig is the user's and is left alone. Applies at the next WSL start.
+>>"%SCRIPT%" echo $wslCfg = Join-Path $env:USERPROFILE '.wslconfig'
+>>"%SCRIPT%" echo if (-not (Test-Path -LiteralPath $wslCfg)) { Set-Content -LiteralPath $wslCfg -Value '[wsl2]','memory=4GB' -Encoding ASCII }
+>>"%SCRIPT%" echo if (Select-String -LiteralPath $wslCfg -Pattern 'memory\s*=' -Quiet) { Write-Host "WSL memory cap: set in $wslCfg" -ForegroundColor Green } else { Write-Host "WSL memory cap: $wslCfg exists without a memory= line, left as is." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Discord and Discord Canary: direct downloads run with Discord's own -s switch. winget cannot do
 >>"%SCRIPT%" echo # this - its manifests carry no switches (the maintainers removed --silent), so winget shows the

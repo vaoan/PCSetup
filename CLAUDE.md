@@ -760,6 +760,18 @@ that failed is listed at the end, with the script exiting non-zero.
 > Windows Server Core image needs Windows containers —
 > `& "$env:ProgramFiles\Docker\Docker\DockerCli.exe" -SwitchDaemon` with Docker running, or
 > right-click the tray icon → *Switch to Windows containers*.
+> **Laptop limits after the 2026-11-20 FFXIV crashes: CPU max 90 %, WSL capped at 4 GB.** Script 2
+> sets `PROCTHROTTLEMAX` 90 on AC and DC in every power plan (at 100 % the i9-14900HX overheated) and
+> writes `%USERPROFILE%\.wslconfig` with `memory=4GB` only when no `.wslconfig` exists. Diagnosis,
+> for next time: the "laptop shut off" was **commit exhaustion, not a power-off** - no Kernel-Power
+> 41; the Resource-Exhaustion operational log (id 1003) shows commit charge 42.55 of 42.64 GB,
+> `dwm.exe` crashed with `0xc00001ad` (black screen) and Windows was thrashing 26 GB of page file.
+> The trigger was vnavmesh building the navmesh for the zone the character was logged out in
+> (`e3f1`, Yanxia): `[vnavmesh] ... OutOfMemoryException` in `dalamud.log`, never cached, so every
+> login restarted it. `AutoLoadNavmesh` was set to `false` in Me's `pluginConfigs\vnavmesh.json`.
+> Read `dalamud.log` by counting lines per `[Plugin]` per minute; the multi-MB size is Dalamud's
+> `TROUBLESHOOTING:` blob repeated per plugin load, not an error.
+
 **Direct download:** Discord, Discord Canary (both `-s`, silent and no launch), Chrome Remote Desktop, IceDrive (+ Dokan)
 
 > **IceDrive goes in before Dokan, and its installer is never run twice.** IceDrive bundles its own

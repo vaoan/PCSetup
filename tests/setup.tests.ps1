@@ -1077,6 +1077,18 @@ Describe "run log and resume" {
         $bat | Should -Match 'AutomaticManagedPagefile = \$true'
         $bat | Should -Match "Add-Failure 'system-managed page file'"
     }
+    # 2026-11-20: at 100 % the laptop overheated, froze and shut down.
+    It "2-setup-windows caps the CPU maximum processor state at 90 on AC and DC and verifies it" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        $bat | Should -Match 'powercfg /setacvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
+        $bat | Should -Match 'powercfg /setdcvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
+        $bat | Should -Match "Add-Failure 'CPU maximum processor state 90'"
+    }
+    # 2026-11-20: WSL's vmmem held 4.3 GB of the 16 GB while FFXIV ran out of memory.
+    It "2-setup-windows caps WSL memory without overwriting an existing .wslconfig" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        $bat | Should -Match "if \(-not \(Test-Path -LiteralPath \`$wslCfg\)\) \{ Set-Content -LiteralPath \`$wslCfg -Value '\[wsl2\]','memory=4GB'"
+    }
     # installedPlugins is not backed up: after the format Me had none of its ~150 plugins.
     It "restore-ffxiv-profiles reinstalls the collections' plugins with their collection ids" {
         $r = Get-Content (Join-Path $PSScriptRoot "..\sources\restore-ffxiv-profiles.ps1") -Raw
