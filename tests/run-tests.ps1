@@ -4,6 +4,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Tests always run from a checkout, so this is where an unset core.hooksPath is fixed for the
+# clone at hand: without it the .githooks\pre-commit hook (it stamps .v) never runs. Best effort.
+try {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Test-Path -LiteralPath (Join-Path $repoRoot '.githooks\pre-commit')) -and
+        (Get-Command git -ErrorAction SilentlyContinue) -and ((& git -C $repoRoot config --local core.hooksPath 2>$null) -ne '.githooks')) {
+        & git -C $repoRoot config --local core.hooksPath .githooks 2>$null
+        Write-Host "[run-tests] git hooks turned on for $repoRoot (core.hooksPath = .githooks)"
+    }
+}
+catch { }
+
 function Write-Log {
     param([string]$Message)
     Write-Host "[run-tests] $Message"

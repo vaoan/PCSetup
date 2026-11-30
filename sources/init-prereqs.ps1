@@ -971,6 +971,38 @@ function Add-SoundDesktopShortcut {
     return $false
 }
 
+function Enable-PCSetupGitHooks {
+    # core.hooksPath = .githooks in every PCSetup checkout found (see the call site). Check -> act
+    # -> verify per checkout; a checkout that already has it is left alone. Returns $true.
+    $candidates = @(
+        (Split-Path -Parent $PSScriptRoot),
+        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PCSetup')
+    )
+    if ($env:PCSETUP_DOCUMENTS) { $candidates += (Join-Path $env:PCSETUP_DOCUMENTS 'PCSetup') }
+    $seen = @{}
+    foreach ($repo in $candidates) {
+        if (-not $repo) { continue }
+        $key = $repo.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (-not (Test-Path -LiteralPath (Join-Path $repo '.git'))) { continue }
+        if (-not (Test-Path -LiteralPath (Join-Path $repo '.githooks\pre-commit'))) { continue }
+        $current = (& git -C $repo config --local core.hooksPath 2>$null)
+        if ($current -eq '.githooks') {
+            Write-Host "git hooks: already on in $repo" -ForegroundColor DarkGray
+            continue
+        }
+        & git -C $repo config --local core.hooksPath .githooks 2>$null
+        if ((& git -C $repo config --local core.hooksPath 2>$null) -eq '.githooks') {
+            Write-Host "git hooks: turned on in $repo (pre-commit stamps .v)" -ForegroundColor Green
+        }
+        else {
+            Write-Host "git hooks: could not set core.hooksPath in $repo; run: git -C `"$repo`" config core.hooksPath .githooks" -ForegroundColor Yellow
+        }
+    }
+    return $true
+}
+
 function Set-DeliveryOptimizationHttpOnly {
     # Delivery Optimization download mode 0 = plain HTTP from Microsoft, no peer lookup. Every
     # store-backed download in this setup goes through DO (the Ubuntu distro from wsl --install,
@@ -1404,6 +1436,13 @@ foreach ($required in 'git', 'gh') {
         throw "$required is not available after bootstrap; Scoop bucket operations would fail."
     }
 }
+
+# The repo's pre-commit hook (it stamps .v) lives in .githooks\, and git only runs it once
+# core.hooksPath points there - a setting no clone carries, so on every freshly cloned machine
+# the hook was silently off (.v stood still from 2026-10-18 to 2026-11-29). Set it in each
+# PCSetup checkout this machine has: the one this run comes from (when run from a clone; the
+# online run's temp workspace is not one) and Documents\PCSetup. A warning, never a failure.
+Invoke-Logged 'git hooks' { Enable-PCSetupGitHooks } | Out-Null
 
 if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Chocolatey bootstrap..." -ForegroundColor Cyan

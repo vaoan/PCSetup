@@ -115,6 +115,15 @@ Describe "0-init-prereqs" {
         # The theme engine renames its copy "dark-spotlight (2).theme"; an exact-name match failed.
         $script | Should -Match 'GetFileNameWithoutExtension\(\$current\) -like "\$base\*"'
     }
+    It "turns the .githooks pre-commit hook on in PCSetup checkouts (no clone carries core.hooksPath)" {
+        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $script | Should -Match 'function Enable-PCSetupGitHooks'
+        $script | Should -Match 'config --local core\.hooksPath \.githooks'
+        # After the git bootstrap - git does not exist before it on a fresh machine.
+        $script.IndexOf("Invoke-Logged 'git hooks'") | Should -BeGreaterThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        Get-Content (Join-Path $PSScriptRoot "run-tests.ps1") -Raw | Should -Match 'config --local core\.hooksPath \.githooks'
+        Test-Path (Join-Path $PSScriptRoot '..\.githooks\pre-commit') | Should -BeTrue
+    }
     It "puts the Control Panel Sound shortcut on the desktop, byte for byte" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $script | Should -Match 'function Add-SoundDesktopShortcut'

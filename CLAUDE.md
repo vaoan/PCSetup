@@ -43,7 +43,12 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 - [x] Every script must auto-elevate to admin
 - [x] Scripts must be unattended (no pauses) - they should close automatically when finished
 - [x] Use Chocolatey, winget, and npm for package installations
-- [x] **`.v` is auto-updated** by the pre-commit git hook — no manual action needed
+- [x] **`.v` is auto-updated** by the pre-commit git hook (`.githooks\pre-commit`). The hook only
+  runs once `core.hooksPath = .githooks` is set, and no clone carries that setting. So `.v` stood
+  still from 2026-10-18 to 2026-11-29, unnoticed. Step 0 (`Enable-PCSetupGitHooks`, for the
+  checkout it runs from and `Documents\PCSetup`) and `tests\run-tests.ps1` (for its own checkout)
+  now set it. A fresh clone that has run neither still needs
+  `git config core.hooksPath .githooks` once.
 
 ## Script Conventions (all `.bat` setup scripts)
 
