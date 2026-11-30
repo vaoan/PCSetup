@@ -15,11 +15,13 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     exit
 }
 
-# Shows exactly what 5-move-profile-folders.bat is about to do, then waits $Seconds for a key.
-# No key: the default plan goes ahead, so the online run stays unattended (user's ask,
-# 2026-11-29). A key opens a menu: go ahead, pick another drive, or skip the step. Every prompt
-# in the menu has its own timer too ($MenuSeconds); when it runs out, the plan on screen goes
-# ahead, so a run that someone touched and then walked away from still finishes.
+# Shows exactly what 5-move-profile-folders.bat is about to do, then an arrow-key menu under it
+# (user's ask, 2026-11-29): Continue / Choose another drive / Skip, the default highlighted and
+# a $Seconds countdown on screen. Nothing pressed: the highlighted default goes ahead, so the
+# online run stays unattended. The first key stops that countdown and starts a $MenuSeconds one;
+# when that runs out the highlighted item is taken, so a run someone touched and then walked
+# away from still finishes. "Choose another drive" opens a submenu of the drives (+ Back); a
+# drive picked there redraws the plan for it and comes back to the main menu.
 #
 # Without an interactive console (PowerShell Direct in the VM test, redirected input, a
 # service) nothing waits: the plan is printed and the default is used at once.
@@ -113,7 +115,7 @@ function Show-Plan([string]$Drive, [string]$Action) {
             $color = 'White'
         }
         else {
-            $how = 'files are moved with robocopy (each original is removed only after its copy is written; files in use stay behind)'
+            $how = 'moved with robocopy; originals go only once copied, files in use stay'
             $color = 'White'
         }
         Write-Host ('  {0,-12} {1}' -f $f.Name, $src) -ForegroundColor $color
@@ -127,45 +129,101 @@ function Show-Plan([string]$Drive, [string]$Action) {
     Write-Host '  - Nothing is deleted. Downloads is not touched (optional\move-downloads-folder.bat does that).'
 }
 
-# Waits up to $Timeout seconds for a key, redrawing one countdown line. Returns the key or $null.
-function Read-KeyWithTimeout([int]$Timeout, [string]$Message) {
-    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { return $null }
-    for ($left = $Timeout; $left -gt 0; $left--) {
-        Write-Host -NoNewline ("`r$Message ($left s) ").PadRight(78)
-        for ($i = 0; $i -lt 10; $i++) {
+# Arrow-key menu drawn in place. Up/Down move the highlight, Enter takes it, 1-9 pick directly,
+# Esc returns $EscIndex (or is ignored when that is -1). The countdown starts at $Timeout; the
+# first key replaces it with $MenuSeconds. When it runs out $TimeoutIndex is returned - the
+# DEFAULT, never just whatever happens to be highlighted: the first version took the highlight,
+# so moving to "Choose another drive" and walking away opened the drive menu instead of going
+# ahead, and could cycle back into it.
+function Show-Menu {
+    param([string]$Title, [string[]]$Items, [int]$Selected = 0, [int]$Timeout, [int]$EscIndex = -1,
+        [int]$TimeoutIndex = 0, [string]$TimeoutLabel = '')
+    if (-not $TimeoutLabel) { $TimeoutLabel = $Items[$TimeoutIndex] }
+    $width = [Math]::Max(40, [Console]::WindowWidth - 1)
+    $rows = $Items.Count + 2
+    Write-Host ''
+    Write-Host $Title -ForegroundColor Cyan
+    # Reserve the rows first so any scrolling happens now, not while drawing at fixed rows.
+    for ($i = 0; $i -lt $rows; $i++) { Write-Host '' }
+    $top = [Console]::CursorTop - $rows
+    $draw = {
+        param($sel, $left, $touched)
+        for ($i = 0; $i -lt $Items.Count; $i++) {
+            [Console]::SetCursorPosition(0, $top + $i)
+            $text = ('  {0} {1}. {2}' -f $(if ($i -eq $sel) { '>' } else { ' ' }), ($i + 1), $Items[$i])
+            if ($text.Length -gt $width) { $text = $text.Substring(0, $width) }
+            if ($i -eq $sel) { Write-Host $text.PadRight($width) -ForegroundColor Black -BackgroundColor Cyan -NoNewline }
+            else { Write-Host $text.PadRight($width) -NoNewline }
+        }
+        [Console]::SetCursorPosition(0, $top + $Items.Count + 1)
+        $hint = if ($touched) { "Up/Down + Enter to choose. With no choice in $left s: $TimeoutLabel" }
+                else { "In $left s: $TimeoutLabel. Up/Down + Enter to choose something else." }
+        if ($hint.Length -gt $width) { $hint = $hint.Substring(0, $width) }
+        Write-Host $hint.PadRight($width) -ForegroundColor Yellow -NoNewline
+    }
+    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+    $sel = $Selected
+    $left = $Timeout
+    $touched = $false
+    $tick = [Diagnostics.Stopwatch]::StartNew()
+    $result = $null
+    $cursorWasVisible = $true
+    try { $cursorWasVisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { }
+    try {
+        & $draw $sel $left $touched
+        while ($null -eq $result) {
             if ([Console]::KeyAvailable) {
                 $k = [Console]::ReadKey($true)
-                Write-Host ''
-                return $k
+                if (-not $touched) { $touched = $true; $left = $MenuSeconds; $tick.Restart() }
+                $n = 0
+                switch ($k.Key) {
+                    'UpArrow'   { $sel = ($sel - 1 + $Items.Count) % $Items.Count }
+                    'DownArrow' { $sel = ($sel + 1) % $Items.Count }
+                    'Enter'     { $result = $sel }
+                    'Escape'    { if ($EscIndex -ge 0) { $result = $EscIndex } }
+                    default {
+                        if ([int]::TryParse([string]$k.KeyChar, [ref]$n) -and $n -ge 1 -and $n -le $Items.Count) { $sel = $n - 1; $result = $sel }
+                    }
+                }
+                & $draw $sel $left $touched
+                continue
             }
-            Start-Sleep -Milliseconds 100
+            if ($tick.ElapsedMilliseconds -ge 1000) {
+                $tick.Restart()
+                $left--
+                if ($left -le 0) { $sel = $TimeoutIndex; $result = $sel; $left = 0 }
+                & $draw $sel $left $touched
+            }
+            Start-Sleep -Milliseconds 50
         }
     }
-    Write-Host ("`r$Message (0 s) ").PadRight(78)
-    return $null
+    finally {
+        try { [Console]::CursorVisible = $cursorWasVisible } catch { }
+        [Console]::SetCursorPosition(0, $top + $rows)
+    }
+    Write-Host ("Chosen: " + $Items[$result]) -ForegroundColor Green
+    return $result
 }
 
-function Select-Drive {
+function Select-Drive([string]$Current) {
     $drives = @([IO.DriveInfo]::GetDrives() | Where-Object {
             $_.IsReady -and ($_.DriveType -eq 'Fixed' -or $_.DriveType -eq 'Removable')
-        } | Select-Object -First 9)
-    Write-Host ''
-    Write-Host 'Drives on this machine:' -ForegroundColor Cyan
+        } | Select-Object -First 8)
+    $items = @()
+    $sel = 0
     for ($i = 0; $i -lt $drives.Count; $i++) {
         $d = $drives[$i]
-        $name = $d.Name.TrimEnd('\')
+        $name = $d.Name.TrimEnd('\').ToUpperInvariant()
         $label = if ($d.VolumeLabel) { $d.VolumeLabel } else { '-' }
-        $note = if ($name -ieq $env:SystemDrive) { '  (system drive: puts the folders back in the Windows default place)' } else { '' }
-        Write-Host ('  [{0}] {1}  {2,-16} {3,10} free of {4}{5}' -f ($i + 1), $name, $label, (Format-Size $d.AvailableFreeSpace), (Format-Size $d.TotalSize), $note)
+        $note = if ($name -ieq $env:SystemDrive) { '  (system drive: back to the Windows default place)' } else { '' }
+        $items += ('{0}  {1,-14} {2,10} free of {3}{4}' -f $name, $label, (Format-Size $d.AvailableFreeSpace), (Format-Size $d.TotalSize), $note)
+        if ($name -ieq $Current) { $sel = $i }
     }
-    Write-Host '  [Esc] back'
-    $k = Read-KeyWithTimeout $MenuSeconds 'Press the number of the drive'
-    if (-not $k) { return $null }
-    $n = 0
-    if ([int]::TryParse([string]$k.KeyChar, [ref]$n) -and $n -ge 1 -and $n -le $drives.Count) {
-        return $drives[$n - 1].Name.TrimEnd('\').ToUpperInvariant()
-    }
-    return $null
+    $items += 'Back'
+    $pick = Show-Menu -Title 'Which drive should the profile folders go to?' -Items $items -Selected $sel -Timeout $MenuSeconds `
+        -EscIndex ($items.Count - 1) -TimeoutIndex ($items.Count - 1) -TimeoutLabel "back, drive stays $Current"
+    if ($pick -ge $drives.Count) { return $null }
+    return $drives[$pick].Name.TrimEnd('\').ToUpperInvariant()
 }
 
 function Save-Choice([string]$Action, [string]$Drive) {
@@ -178,7 +236,10 @@ Show-Plan $drive $action
 
 $interactive = $env:PCSETUP_NO_MENU -ne '1' -and [Environment]::UserInteractive
 if ($interactive) {
-    try { $interactive = -not [Console]::IsInputRedirected -and ($null -ne [Console]::KeyAvailable) } catch { $interactive = $false }
+    try {
+        $interactive = -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and ($null -ne [Console]::KeyAvailable) -and ([Console]::WindowWidth -gt 0)
+    }
+    catch { $interactive = $false }
 }
 if (-not $interactive) {
     Write-Host ''
@@ -187,27 +248,19 @@ if (-not $interactive) {
     exit 0
 }
 
-Write-Host ''
-$key = Read-KeyWithTimeout $Seconds 'Press any key to change this plan; otherwise it goes ahead'
-if ($key) {
-    while ($true) {
-        Write-Host ''
-        $go = if ($action -eq 'MOVE') { "move the folders to $drive\Users\$ProfileFolder" } else { 'skip this step' }
-        Write-Host 'What do you want to do?' -ForegroundColor Cyan
-        Write-Host "  [Enter] Go ahead: $go"
-        Write-Host '  [D]     Choose another drive'
-        Write-Host '  [S]     Skip this step (nothing is moved, nothing is changed)'
-        $k = Read-KeyWithTimeout $MenuSeconds 'Choose; when the time runs out the plan above goes ahead'
-        if (-not $k -or $k.Key -eq 'Enter') { break }
-        if ($k.Key -eq 'S') { $action = 'SKIP'; Show-Plan $drive $action; break }
-        if ($k.Key -eq 'D') {
-            $picked = Select-Drive
-            if ($picked) {
-                $drive = $picked
-                $action = 'MOVE'
-            }
-            Show-Plan $drive $action
-        }
+$timeout = $Seconds
+while ($true) {
+    $continueText = if ($action -eq 'MOVE') { "Continue: move the folders to $drive\Users\$ProfileFolder" } else { 'Continue: skip this step (nothing is changed)' }
+    $items = @($continueText, 'Choose another drive', 'Skip this step (nothing is moved, nothing is changed)')
+    $choice = Show-Menu -Title 'What should step 5 do?' -Items $items -Selected 0 -Timeout $timeout -TimeoutIndex 0
+    $timeout = $MenuSeconds
+    if ($choice -eq 0) { break }
+    if ($choice -eq 2) { $action = 'SKIP'; break }
+    $picked = Select-Drive $drive
+    if ($picked) {
+        $drive = $picked
+        $action = 'MOVE'
+        Show-Plan $drive $action
     }
 }
 

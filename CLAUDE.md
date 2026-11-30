@@ -965,19 +965,25 @@ Relocates Windows user profile folders (Desktop, Documents, Music, Pictures, Vid
 > prints, folder by folder, where each one is now, where it will go and how: *already there*,
 > *created empty*, *registry only*, *renamed in place* or *moved with robocopy*. It also prints the
 > drive's free space and what follows (registry, `PCSETUP_DOCUMENTS`, Explorer restart, Downloads
-> untouched, nothing deleted). Then a 15 s countdown starts. Any key opens a menu: **Enter** goes
-> ahead, **D** picks another drive (fixed/removable drives, numbered; the system drive is labelled
-> as "back to the Windows default"), **S** skips the step. Every menu prompt has its own 60 s timer,
-> and when it runs out the plan on screen goes ahead, so a run someone touched and walked away from
-> still finishes. The choice comes back as `ACTION=`/`TARGET_DRIVE=` lines in a temp file, read like
+> untouched, nothing deleted). Under the plan sits an **arrow-key menu** drawn in place:
+> *Continue*, *Choose another drive* and *Skip*, with the default highlighted and a 15 s countdown.
+> Up/Down move the highlight, Enter takes it, and 1-9 pick directly. The first key switches the
+> countdown to 60 s. *Choose another drive* opens a submenu of the fixed and removable drives plus
+> *Back*; the system drive is labelled "back to the Windows default". Picking a drive redraws the
+> plan and returns to the main menu. **When a countdown runs out, the default is taken, never the
+> highlighted item**: *Continue* in the main menu, *Back* in the submenu. The first version took the
+> highlight, so highlighting "Choose another drive" and walking away opened the submenu instead of
+> going ahead. The countdown line says what happens at 0 s.
+> The choice comes back as `ACTION=`/`TARGET_DRIVE=` lines in a temp file, read like
 > `profile-folders.config`. A missing default drive makes the default **SKIP**, and the menu can
 > still pick another drive. The menu does not wait at all without an interactive console (input
 > redirected, PowerShell Direct in the VM test) or with `PCSETUP_NO_MENU=1`. `PCSETUP_GENERATE_ONLY`
 > and a copy of the `.bat` without `sources\` skip the menu. **This is the one deliberate exception
 > to "never a pause in the online run"**: it is bounded by timers and falls through to the default.
 > It was tested in a real console by injecting keys into that console's own input buffer
-> (`WriteConsoleInput`, never into the foreground window): no key, then S, then D + 1 + Enter, then
-> a key and walk away. `setup.tests.ps1` runs the `.bat` against a stub menu (SKIP, and a chosen
+> (`WriteConsoleInput`, never into the foreground window), and the screen buffer was read
+> afterwards. Six cases: no key; skip; another drive; drive submenu then Back; a key and walk away;
+> into the drive submenu and walk away. `setup.tests.ps1` runs the `.bat` against a stub menu (SKIP, and a chosen
 > drive overriding the config), runs the real menu without a console, and checks that its folder
 > list matches the `.bat`'s table.
 >
