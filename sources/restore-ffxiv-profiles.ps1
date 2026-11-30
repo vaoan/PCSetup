@@ -26,9 +26,7 @@
 # command line, in the remote URL or in the clones' .git/config.
 param(
     [string]$SecretsFile = '',
-    [string[]]$Only = @(),
-    # Step 12 of the online run: a machine without secrets.txt has nothing to restore - skip, not fail.
-    [switch]$SkipWhenNoToken
+    [string[]]$Only = @()
 )
 
 # Auto-elevate to Administrator (C:\MINION is created at the drive root). After param(), which
@@ -87,7 +85,6 @@ function Get-GhToken {
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Host 'git is not installed - run 0-init-prereqs.bat first.' -ForegroundColor Red; exit 1 }
 $token = Get-GhToken
 if (-not $token) {
-    if ($SkipWhenNoToken) { Write-Host 'SKIP: no GH_TOKEN in any <drive>:\secrets.txt / .secrets - FFXIV profiles not restored.' -ForegroundColor Yellow; exit 0 }
     Write-Host 'No GH_TOKEN found in any secrets.txt / .secrets - cannot reach the private repos.' -ForegroundColor Red; exit 1
 }
 $env:GH_TOKEN = $token

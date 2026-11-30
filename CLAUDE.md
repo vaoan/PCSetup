@@ -472,7 +472,7 @@ tests\vm\run-vm-test.ps1 -Revert      # every later run: reverts to the checkpoi
 tests\vm\run-vm-test.ps1 -BuildIsoOnly  # just build the answer ISO (debugging this script)
 ```
 
-The Docker suite can only ever cover part of the repo. This covers **all 13 scripts**, because a
+The Docker suite can only ever cover part of the repo. This covers **all 13 numbered scripts**, because a
 real Windows 11 desktop has the four things Server Core does not: winget, the consumer Appx
 packages, Defender, and WSL. `PCSETUP_CI` is deliberately **not** set in the guest, so scripts 2,
 5, 6, 10, 11 and 99 run their real bodies — the container guards are inert outside the container.
@@ -1166,8 +1166,8 @@ Adds Windows Security (Defender) folder exclusions to prevent false positives an
 > **Until 2026-11-30 neither the Dalamud that loads nor the game had an exclusion.** The list was
 > hardcoded, even though its comment said the paths were resolved. Me's XIVLauncher runs with
 > `--roamingPath Documents\Juegos\FFXIV\Profiles\Me\XIVLauncher`, and the game sat in
-> `Z:\SteamLibrary\steamapps\common\FINAL FANTASY XIV Online`. Script 10 runs **before** script 12
-> restores the profiles, so the Profiles folder is excluded whether it exists yet or not; Defender
+> `Z:\SteamLibrary\steamapps\common\FINAL FANTASY XIV Online`. Script 10 usually runs **before**
+> `optional\restore-ffxiv-profiles.bat` restores the profiles, so the Profiles folder is excluded whether it exists yet or not; Defender
 > accepts that. A missing Chrome is now a failure that points to script 2, not a silent skip.
 
 ### WezTerm configuration
@@ -1852,10 +1852,13 @@ no-verification shape:
 | `optional/setup-optional-software.bat` | Additional software installs (ASUS DriverHub, HYTE Nexus, **Mudfish** — installers here may prompt) |
 | `optional/shallow-clone-ffxiv-profiles.bat` | Old single-repo clone of `vaoan/Profiles`; it EMPTIES the destination first - use `restore-ffxiv-profiles.bat` |
 
-### 12-restore-ffxiv-profiles.bat / optional/restore-ffxiv-profiles.bat (FFXIV after a format)
-Step 12 of the online run (after script 5 put Documents in place; `-SkipWhenNoToken`, so a
-machine without `secrets.txt` skips instead of failing; CI skips). The optional `.bat` is the same
-restore by hand. Both run `sources/restore-ffxiv-profiles.ps1`: clones the private backups with `GH_TOKEN` from
+### optional/restore-ffxiv-profiles.bat (FFXIV after a format)
+**Optional, run by hand. It is not part of `run-all.bat`.** Until 2026-11-30 it was also step 12
+of the online run, `12-restore-ffxiv-profiles.bat`. It was removed at the owner's call ("that is
+not generic for any PC"): it restores this owner's FFXIV setup, which no other machine needs. Run
+it after the setup, once script 5 has put Documents in place. The `-SkipWhenNoToken` switch
+existed only for the automatic step and is gone too; run by hand, a missing `GH_TOKEN` is an
+error. It runs `sources/restore-ffxiv-profiles.ps1`, which clones the private backups with `GH_TOKEN` from
 `<drive>:\secrets.txt` (or `.secrets`), never printing it (inline credential helper, env var only
 in-process, removed in `finally`). Destinations come from the repos' own clone scripts:
 

@@ -18,6 +18,9 @@ set "SCRIPT=%TEMP%\temp-delete-node-modules.ps1"
 if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
+>>"%SCRIPT%" echo # PATH as a fresh logon sees it (run-all.bat's one cmd process predates step 0's installs):
+>>"%SCRIPT%" echo # without it a fresh machine's pnpm (from step 0's nvm) read as "not installed" here.
+>>"%SCRIPT%" echo $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
 >>"%SCRIPT%" echo $skip = @(%SKIP_DRIVES%)
 >>"%SCRIPT%" echo $excludePaths = @(
 >>"%SCRIPT%" echo     "$env:ProgramFiles\Microsoft VS Code",

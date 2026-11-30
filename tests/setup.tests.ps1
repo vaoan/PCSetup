@@ -1061,6 +1061,17 @@ Describe "run log and resume" {
     # remote-call.ps1 only fetches the repo and runs run-all.bat, in CI as on a real machine. Its
     # old PCSETUP_CI bootstrap (choco git/python/gh/nvm + a pinned Node) duplicated step 0, gave
     # the container two nvms and two Nodes, and failed builds on Chocolatey 5xx (2026-11-30).
+    # run-all.bat runs every script in ONE cmd process whose PATH predates step 0, so a script that
+    # calls what step 0 installed must rebuild PATH from the registry first. Script 7 failed CI on
+    # "git-bash.exe not found" once remote-call's duplicate Program Files git was gone (2026-11-30).
+    It "every numbered script that calls scoop/winget/git/pnpm rebuilds PATH from the registry first" {
+        foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.bat' | Where-Object { $_.Name -match '^\d' }) {
+            $text = Get-Content -LiteralPath $f.FullName -Raw
+            $code = ($text -split "`r?`n" | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n"
+            if ($code -notmatch 'Get-Command (scoop|winget|git|pnpm)|\^& (scoop|winget) ') { continue }
+            ($text -match "GetEnvironmentVariable\('Path', 'Machine'\)") | Should -BeTrue -Because "$($f.Name) calls PATH tools from step 0"
+        }
+    }
     It "remote-call.ps1 has no CI-only install path" {
         $code = (Get-Content (Join-Path $PSScriptRoot "..\remote-call.ps1") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
         $code | Should -Not -Match 'choco(\.exe)?\s+install'
@@ -1245,10 +1256,14 @@ Describe "run log and resume" {
         $save | Should -BeLessThan $bat.IndexOf('foreach ($item in @(Get-ProgramShortcuts -Root $shortcuts))')
         $save | Should -BeLessThan $bat.IndexOf('Copy-Item $backup $startMenu')
     }
-    It "12-restore-ffxiv-profiles runs the restore unattended and skips without secrets" {
-        $bat = Get-Content (Join-Path $PSScriptRoot "..\12-restore-ffxiv-profiles.bat") -Raw
-        $bat | Should -Match 'restore-ffxiv-profiles\.ps1" -SkipWhenNoToken'
-        Get-Content (Join-Path $PSScriptRoot "..\sources\restore-ffxiv-profiles.ps1") -Raw | Should -Match 'if \(\$SkipWhenNoToken\) \{[^\r\n]*exit 0'
+    # The FFXIV restore is this owner's game setup, not something every PC needs: it is optional
+    # and never part of run-all.bat (it was step 12 until 2026-11-30).
+    It "the FFXIV restore is optional only, never a numbered (run-all) script" {
+        # Runs it = calls the helper script; a comment that points at the optional launcher is fine.
+        @(Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.bat' | Where-Object { $_.Name -match '^\d' -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'restore-ffxiv-profiles\.(ps1|bat)"' }) | Should -BeNullOrEmpty
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\optional\restore-ffxiv-profiles.bat") -Raw
+        $bat | Should -Match '%~dp0\.\.\\sources\\restore-ffxiv-profiles\.ps1" %\*'
+        $bat | Should -Match 'net session >nul 2>&1'
     }
     # 'Heiner' here sent account PC-COSITO's Desktop/Documents/... to Z:\Users\Heiner.
     It "profile-folders.config does not hardcode a user name" {

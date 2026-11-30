@@ -18,6 +18,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 :: not be reviewed or edited without decoding it by hand. It is generated as readable PowerShell
 :: now, exactly like the other setup scripts.
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
+>>"%SCRIPT%" echo # PATH as a fresh logon sees it (run-all.bat's one cmd process predates step 0's installs).
+>>"%SCRIPT%" echo $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
 >>"%SCRIPT%" echo [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
 >>"%SCRIPT%" echo Write-Host "Fixing Steam shortcut icons..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host ""

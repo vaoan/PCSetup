@@ -15,6 +15,10 @@ set "SCRIPT=%TEMP%\temp-ctxmenu.ps1"
 if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
+>>"%SCRIPT%" echo # PATH as a fresh logon sees it: run-all.bat runs every script in ONE cmd process whose PATH
+>>"%SCRIPT%" echo # predates step 0, so what step 0 installed (Scoop and its git) was invisible here - CI failed
+>>"%SCRIPT%" echo # on "git-bash.exe not found" right after the duplicate Program Files git went away (2026-11-30).
+>>"%SCRIPT%" echo $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
 >>"%SCRIPT%" echo $failures = New-Object System.Collections.ArrayList
 >>"%SCRIPT%" echo function Add-Failure([string]$name) { if (-not $failures.Contains($name)) { $null = $failures.Add($name) } }
 >>"%SCRIPT%" echo.

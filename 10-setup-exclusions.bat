@@ -26,6 +26,8 @@ set "SCRIPT=%TEMP%\temp-exclusions.ps1"
 if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
+>>"%SCRIPT%" echo # PATH as a fresh logon sees it (run-all.bat's one cmd process predates step 0's installs).
+>>"%SCRIPT%" echo $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
 >>"%SCRIPT%" echo [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
 >>"%SCRIPT%" echo $failures = New-Object System.Collections.ArrayList
 >>"%SCRIPT%" echo function Add-Failure([string]$name) { if (-not $failures.Contains($name)) { $null = $failures.Add($name) } }
@@ -38,7 +40,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # The stock locations, plus the ones this setup actually uses - resolved, because on 2026-11-30
 >>"%SCRIPT%" echo # neither the Dalamud that loads nor the game had an exclusion: Me's XIVLauncher runs with
->>"%SCRIPT%" echo # --roamingPath Documents\Juegos\FFXIV\Profiles\Me\XIVLauncher (12-restore-ffxiv-profiles puts it
+>>"%SCRIPT%" echo # --roamingPath Documents\Juegos\FFXIV\Profiles\Me\XIVLauncher (optional\restore-ffxiv-profiles puts it
 >>"%SCRIPT%" echo # there), and the game lived in a Steam library on Z:, not in Program Files.
 >>"%SCRIPT%" echo $exclusions = @(
 >>"%SCRIPT%" echo     "$env:APPDATA\XIVLauncher",
@@ -49,7 +51,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     "$env:ProgramFiles\WezTerm"
 >>"%SCRIPT%" echo )
 >>"%SCRIPT%" echo # Every profile's roaming XIVLauncher (Dalamud, its hooks and plugins) sits under this folder.
->>"%SCRIPT%" echo # Its location is fixed by script 12, which runs AFTER this one on a fresh machine, so the folder
+>>"%SCRIPT%" echo # Its location is fixed by optional\restore-ffxiv-profiles.bat, usually run AFTER this, so the folder
 >>"%SCRIPT%" echo # is excluded whether or not it exists yet (Defender accepts that).
 >>"%SCRIPT%" echo $profilesRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Juegos\FFXIV\Profiles'
 >>"%SCRIPT%" echo $exclusions += $profilesRoot
