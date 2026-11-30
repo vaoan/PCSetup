@@ -298,6 +298,8 @@ resume is a Highest-privilege logon task and not HKCU `RunOnce` + `Start-Process
 that older version sat at a UAC prompt after the reboot until someone clicked it. The only
 thing left that needs a person is signing in after the reboot when the account has a password.
 Never add a `pause`, `Read-Host`, `set /p` or a confirmation to anything the online run reaches.
+The only exception is step 5's plan menu, which is timed and falls through to the default (see
+`5-move-profile-folders.bat`).
 Not elevated under `irm | iex`, `$PSCommandPath` is empty, so the self-elevation at the top
 re-fetches `irm i.ffxiv.be | iex` via `-EncodedCommand` (one UAC prompt, at the start only).
 
@@ -494,7 +496,8 @@ without it. All other checks are offline.
 ## Setup Scripts (Run in Order)
 
 ### 0-init-prereqs.bat
-Runs `sources\init-prereqs.ps1`. Turns on **dark mode** first, then lays down the toolchain every
+Runs `sources\init-prereqs.ps1`. Turns on **dark mode with a Windows Spotlight wallpaper** and
+**best-performance, never-sleep power** first, then lays down the toolchain every
 later script assumes: **portable git and gh first**, then Chocolatey, Scoop + buckets, 7-Zip,
 Python, VC++ redistributables, .NET runtimes, Temurin JDK 17/8, nvm + Node LTS, and the WSL2
 prerequisites.
@@ -512,6 +515,47 @@ prerequisites.
 > Server Core). The activation lock itself is **not** a registry setting — the step removes the
 > known policy locks (`NoChangingWallPaper`, `NoThemesTab`, `NoChangingColor`, ...) if any exist,
 > but the Settings page stays greyed out until Windows is activated; dark mode is on regardless.
+>
+> **The wallpaper is Windows Spotlight (it changes to a new photo by itself), and one policy
+> silently blocked it.** Added 2026-11-29 on the user's ask. The theme applied is not `dark.theme`
+> itself but `%LOCALAPPDATA%\PCSetup\dark-spotlight.theme`, generated from it with
+> `WindowsSpotlight=1` added under `[Control Panel\Desktop]`. The stock `spotlight.theme` is Light,
+> so it is not used. On this PC the theme applied and `CurrentTheme` changed, yet
+> `HKCU\...\DesktopSpotlight\Settings` stayed `EnabledState=0`, `SpotlightDisabledReason=0x66`, even
+> with the stock file. The cause was `HKLM\Software\Policies\Microsoft\Windows\CloudContent\DisableCloudOptimizedContent=1`
+> (from nothing in this repo). With it removed, the same call switched Spotlight on at once. It is
+> now one of the policy locks `Set-DarkMode` removes, together with Win11Debloat's per-user
+> `DisableSpotlightCollectionOnDesktop`. `DisableWindowsConsumerFeatures` does not block Spotlight
+> and stays. The skip condition is now "dark **and** Spotlight on". A Spotlight that will not switch
+> on is a warning, not a failure. Two traps: the theme engine copies a theme from outside
+> `%SystemRoot%` into `%LOCALAPPDATA%\Microsoft\Windows\Themes` and names the copy
+> `dark-spotlight (2).theme` when one exists, so `CurrentTheme` is matched by name prefix, not by
+> path. And Spotlight only switches on a moment after the theme lands, so it is polled for 15 s.
+>
+> **Power: best performance, never sleep, the screen still turns off** (`Set-PerformancePowerNoSleep`,
+> 2026-11-29, so the PC can be left to work unattended). The screen turns off after 10 min plugged
+> in and 5 min on battery. Sleep and hibernate are set to never on both. The critical-battery
+> action is left alone. On a **Modern Standby** machine (`GetPwrCapabilities` AoAc, which is this
+> laptop) Windows allows only the Balanced plan: `powercfg /duplicatescheme` of High performance
+> succeeds and `/setactive` accepts it, but `/list` still hides it and the Settings Power mode
+> slider disappears. So there it keeps Balanced and sets **Power mode = Best performance** (overlay
+> `ded574b5-...`) through `PowerSetActiveOverlayScheme`, which is what Settings calls. That API sets
+> only the **current** power source. The stored `ActiveOverlay{Ac,Dc}PowerScheme` values cannot be
+> written instead, because Administrators only get ReadKey on that key. So the other source is
+> reported as a yellow note. Elsewhere it activates the High performance plan (`SCHEME_MIN`,
+> duplicated if missing). Every value is read back. `/query` is parsed by its last two hex values,
+> because the labels are localized. Script 2's 90 % CPU cap still applies on top. Verified under
+> 5.1 on this laptop, on battery.
+>
+> **A "Sound" shortcut goes on the desktop** (`Add-SoundDesktopShortcut`, 2026-11-29). It opens the
+> classic Sound dialog (playback and recording devices). It is the user's own `Sound.lnk`, embedded
+> byte for byte as base64. That file was dragged out of Control Panel, so it is not a file
+> shortcut: 146 bytes, no target path, only a shell ID list (Control Panel → Sound
+> `{F2DDFC82-...}`). It names no user, drive or path, so the same bytes work on any machine. A
+> `control mmsys.cpl` shortcut would behave the same but would not be the same file. An existing
+> `Sound.lnk` is left alone. Verified by deleting the real one and letting the function recreate
+> it: the hash was identical and `Shell.Application` resolves it to "Sound". Script 5 moves it
+> with the rest of the Desktop.
 >
 > **The `.theme` file is applied through COM, not by opening it.** `Start-Process dark.theme`,
 > `explorer.exe dark.theme` and the handler behind them
@@ -911,6 +955,27 @@ Sets PowerShell execution policy to `RemoteSigned` for the current user, allowin
 ### 5-move-profile-folders.bat
 Relocates Windows user profile folders (Desktop, Documents, Music, Pictures, Videos, etc.) to a different drive (default: Z:). Updates registry entries and optionally moves existing files. Run early before accumulating files. Note: Downloads folder is handled separately in `optional/move-downloads-folder.bat`.
 
+> **It shows the plan and gives 15 s to change it; no key = the default** (2026-11-29, user's
+> ask). Before the drive check, the `.bat` runs `sources\profile-folders-menu.ps1`. That script
+> prints, folder by folder, where each one is now, where it will go and how: *already there*,
+> *created empty*, *registry only*, *renamed in place* or *moved with robocopy*. It also prints the
+> drive's free space and what follows (registry, `PCSETUP_DOCUMENTS`, Explorer restart, Downloads
+> untouched, nothing deleted). Then a 15 s countdown starts. Any key opens a menu: **Enter** goes
+> ahead, **D** picks another drive (fixed/removable drives, numbered; the system drive is labelled
+> as "back to the Windows default"), **S** skips the step. Every menu prompt has its own 60 s timer,
+> and when it runs out the plan on screen goes ahead, so a run someone touched and walked away from
+> still finishes. The choice comes back as `ACTION=`/`TARGET_DRIVE=` lines in a temp file, read like
+> `profile-folders.config`. A missing default drive makes the default **SKIP**, and the menu can
+> still pick another drive. The menu does not wait at all without an interactive console (input
+> redirected, PowerShell Direct in the VM test) or with `PCSETUP_NO_MENU=1`. `PCSETUP_GENERATE_ONLY`
+> and a copy of the `.bat` without `sources\` skip the menu. **This is the one deliberate exception
+> to "never a pause in the online run"**: it is bounded by timers and falls through to the default.
+> It was tested in a real console by injecting keys into that console's own input buffer
+> (`WriteConsoleInput`, never into the foreground window): no key, then S, then D + 1 + Enter, then
+> a key and walk away. `setup.tests.ps1` runs the `.bat` against a stub menu (SKIP, and a chosen
+> drive overriding the config), runs the real menu without a console, and checks that its folder
+> list matches the `.bat`'s table.
+>
 > **The target folder is the user running the setup — never hardcode a name in
 > `profile-folders.config`.** It said `TARGET_PROFILE_FOLDER=Heiner`, which overrides the
 > script's `%USERNAME%` default, so on a machine whose account is `PC-COSITO` (2026-11-17) every

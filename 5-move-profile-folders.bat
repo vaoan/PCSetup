@@ -45,6 +45,27 @@ if "%TARGET_PROFILE_FOLDER%"=="" set "TARGET_PROFILE_FOLDER=%USERNAME%"
 if /I "%TARGET_PROFILE_FOLDER%"=="AUTO" set "TARGET_PROFILE_FOLDER=%USERNAME%"
 if "%MOVE_FILES%"=="" set "MOVE_FILES=1"
 if not "%TARGET_DRIVE:~-1%"==":" set "TARGET_DRIVE=%TARGET_DRIVE%:"
+
+:: Show exactly what is about to happen and give 15 s to change it: a key opens a menu (go
+:: ahead / another drive / skip), no key = the default plan, so the run stays unattended.
+:: Without an interactive console the menu does not wait at all. GENERATE_ONLY (tests) and a
+:: copy of this file without sources\ skip it and use the config as before.
+set "PF_ACTION="
+set "PF_MENU=%~dp0sources\profile-folders-menu.ps1"
+set "PF_CHOICE=%TEMP%\pcsetup-profile-folders-choice.txt"
+if /I not "%PCSETUP_GENERATE_ONLY%"=="1" if exist "%PF_MENU%" (
+    if exist "%PF_CHOICE%" del "%PF_CHOICE%" >nul
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PF_MENU%" -DefaultDrive "%TARGET_DRIVE%" -ProfileFolder "%TARGET_PROFILE_FOLDER%" -MoveFiles "%MOVE_FILES%" -ResultFile "%PF_CHOICE%"
+    if exist "%PF_CHOICE%" for /f "usebackq tokens=1,* delims==" %%A in ("%PF_CHOICE%") do (
+        if /I "%%~A"=="ACTION" set "PF_ACTION=%%~B"
+        if /I "%%~A"=="TARGET_DRIVE" set "TARGET_DRIVE=%%~B"
+    )
+    if exist "%PF_CHOICE%" del "%PF_CHOICE%" >nul
+)
+if /I "!PF_ACTION!"=="SKIP" (
+    echo SKIP: profile folder relocation skipped - folders stay where they are.
+    exit /b 0
+)
 set "PCSETUP_TARGET_BASE=%TARGET_DRIVE%\Users\%TARGET_PROFILE_FOLDER%"
 set "PCSETUP_MOVE_FILES=%MOVE_FILES%"
 :: ============================================

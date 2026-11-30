@@ -105,6 +105,41 @@ Describe "0-init-prereqs" {
         # Server Core has no theme engine or desktop session; the step skips there.
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping dark mode"
     }
+    It "sets a Windows Spotlight wallpaper with dark mode, and clears the policy that blocks it" {
+        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $script | Should -Match 'WindowsSpotlight=1'
+        $script | Should -Match 'dark-spotlight\.theme'
+        # With this policy set, Spotlight stays EnabledState=0 (SpotlightDisabledReason 0x66).
+        $script | Should -Match "Value = 'DisableCloudOptimizedContent'"
+        $script | Should -Match "GetValue\('EnabledState'"
+        # The theme engine renames its copy "dark-spotlight (2).theme"; an exact-name match failed.
+        $script | Should -Match 'GetFileNameWithoutExtension\(\$current\) -like "\$base\*"'
+    }
+    It "puts the Control Panel Sound shortcut on the desktop, byte for byte" {
+        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $script | Should -Match 'function Add-SoundDesktopShortcut'
+        $b64 = [regex]::Match($script, "Add-SoundDesktopShortcut[\s\S]*?FromBase64String\('([^']+)'\)").Groups[1].Value
+        $bytes = [Convert]::FromBase64String($b64)
+        $bytes.Length | Should -Be 146
+        # Shell link header, and the Sound item's GUID {F2DDFC82-8F12-4CDD-B7DC-D4FE1425AA4D} in the ID list.
+        [BitConverter]::ToUInt32($bytes, 0) | Should -Be 0x4C
+        $hex = [BitConverter]::ToString($bytes)
+        $hex | Should -Match ([regex]::Escape([BitConverter]::ToString(([guid]'F2DDFC82-8F12-4CDD-B7DC-D4FE1425AA4D').ToByteArray())))
+        $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping the Sound desktop shortcut"
+    }
+    It "sets best performance and never-sleep power, screen still turning off" {
+        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $script | Should -Match 'function Set-PerformancePowerNoSleep'
+        $script | Should -Match 'ded574b5-45a0-4f42-8737-46345c09c238'
+        $script | Should -Match 'PowerSetActiveOverlayScheme'
+        $script | Should -Match 'SCHEME_MIN'
+        $script | Should -Match "'standby-timeout';\s+Sub = 'SUB_SLEEP'; Setting = 'STANDBYIDLE';\s+Ac = 0;\s+Dc = 0"
+        $script | Should -Match "'hibernate-timeout'; Sub = 'SUB_SLEEP'; Setting = 'HIBERNATEIDLE'; Ac = 0;\s+Dc = 0"
+        $script | Should -Match "'monitor-timeout';\s+Sub = 'SUB_VIDEO'; Setting = 'VIDEOIDLE';\s+Ac = 10; Dc = 5"
+        $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping power settings"
+        # Before the downloads, so sleep cannot interrupt step 0 itself.
+        $script.IndexOf("Invoke-Logged 'Power settings'") | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+    }
     It "DISM feature enables run behind the shared live status line and are verified" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $helper = Get-Content (Join-Path $PSScriptRoot "..\sources\status-line.ps1") -Raw
@@ -780,6 +815,56 @@ Describe "5-move-profile-folders" {
         $r.Output | Should -Match 'SKIP'
         $r.Output | Should -Match ([regex]::Escape("$($script:absentDrive):"))
         $r.Generated | Should -BeFalse -Because 'an absent drive must stop the script before the relocation script is even written'
+    }
+
+    # The .bat asks sources\profile-folders-menu.ps1 what to do. Here the menu is a stub that
+    # only writes a choice, so these exercise the .bat's side of the contract and move nothing.
+    It "honours the menu's choice: <Name>" -ForEach @(
+        @{ Name = 'SKIP ends the step with exit 0'; Choice = 'ACTION=SKIP|TARGET_DRIVE=Z:'; Expect = 'skipped - folders stay' },
+        @{ Name = 'a chosen drive replaces the configured one'; Choice = 'ACTION=MOVE|TARGET_DRIVE=ABSENT'; Expect = 'is not present' }
+    ) {
+        $dir = Join-Path $env:TEMP ('pcsetup-move-menu-test-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $dir 'sources') -Force | Out-Null
+        Copy-Item -LiteralPath $script:moveBat -Destination (Join-Path $dir '5-move-profile-folders.bat')
+        Set-Content -LiteralPath (Join-Path $dir 'profile-folders.config') -Encoding ASCII -Value @(
+            "TARGET_DRIVE=$env:SystemDrive", 'TARGET_PROFILE_FOLDER=PCSetupTest', 'MOVE_FILES=0')
+        $lines = ($Choice -replace 'ABSENT', "$($script:absentDrive):") -split '\|'
+        $stub = "param([string]`$DefaultDrive,[string]`$ProfileFolder,[string]`$MoveFiles,[string]`$ResultFile)`r`nSet-Content -LiteralPath `$ResultFile -Encoding ASCII -Value @('" + ($lines -join "','") + "')"
+        Set-Content -LiteralPath (Join-Path $dir 'sources\profile-folders-menu.ps1') -Encoding ASCII -Value $stub
+        Remove-Item -LiteralPath $script:generated -Force -ErrorAction SilentlyContinue
+        $savedCI = $env:PCSETUP_CI; $env:PCSETUP_CI = $null
+        try { $out = & cmd.exe /c "`"$(Join-Path $dir '5-move-profile-folders.bat')`"" 2>&1 | Out-String; $exit = $LASTEXITCODE }
+        finally { $env:PCSETUP_CI = $savedCI; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        $exit | Should -Be 0
+        $out | Should -Match $Expect
+        Test-Path -LiteralPath $script:generated | Should -BeFalse -Because 'neither choice may reach the relocation script'
+    }
+
+    It "the menu shows the plan and uses the default at once without an interactive console" {
+        $res = Join-Path $env:TEMP ('pf-choice-' + [guid]::NewGuid().ToString('N') + '.txt')
+        $menu = Join-Path $PSScriptRoot '..\sources\profile-folders-menu.ps1'
+        $savedPath = $env:PSModulePath; $env:PSModulePath = $null
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $out = '' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $menu -DefaultDrive $env:SystemDrive -ProfileFolder 'PCSetupTest' -MoveFiles 0 -ResultFile $res 2>&1 | Out-String
+            $sw.Elapsed.TotalSeconds | Should -BeLessThan 10 -Because 'no console = no 15 s wait'
+            $out | Should -Match 'PLAN: move the profile folders'
+            $out | Should -Match 'only the registry is repointed'
+            $out | Should -Match 'No interactive console'
+            (Get-Content -LiteralPath $res) | Should -Be @('ACTION=MOVE', "TARGET_DRIVE=$($env:SystemDrive.ToUpperInvariant())")
+            Remove-Item -LiteralPath $res
+            $null = '' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File $menu -DefaultDrive "$($script:absentDrive):" -ResultFile $res 2>&1
+            (Get-Content -LiteralPath $res)[0] | Should -Be 'ACTION=SKIP'
+        }
+        finally { $env:PSModulePath = $savedPath; Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue }
+    }
+
+    It "the menu's folder list matches the .bat's" {
+        $bat = Get-Content $script:moveBat -Raw
+        $menuText = Get-Content (Join-Path $PSScriptRoot '..\sources\profile-folders-menu.ps1') -Raw
+        $batNames = @([regex]::Matches($bat, "@\{ Name = '([^']+)'") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        $menuNames = @([regex]::Matches($menuText, "@\{ Name = '([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        $menuNames | Should -Be $batNames
     }
 
     It "generates a parseable relocation script when the target drive exists" {

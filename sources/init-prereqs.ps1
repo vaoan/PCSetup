@@ -600,13 +600,36 @@ function Set-DarkMode {
     # from an elevated shell, from Explorer and from a scheduled task alike. The COM call is what
     # it was supposed to do, and it needs no Settings window closed afterwards.
     #
-    # Check -> act -> verify: skipped entirely when both values already say dark, because
-    # dark.theme carries its own wallpaper and re-applying it on an already-dark machine would
-    # replace whatever the user picked since. Returns $true when dark mode is on afterwards.
+    # The wallpaper is Windows Spotlight (the background that changes to a new Bing photo by
+    # itself, user's ask 2026-11-29). The theme applied is dark.theme plus `WindowsSpotlight=1`,
+    # written to %LOCALAPPDATA%\PCSetup\dark-spotlight.theme: one theme, so dark mode and the
+    # rotating background land in the same call. The stock spotlight.theme is Light, which is
+    # why it is not used directly.
+    #
+    # Spotlight did NOT switch on while HKLM\...\Policies\...\CloudContent\DisableCloudOptimizedContent
+    # = 1 was set: the theme applied, CurrentTheme changed, and DesktopSpotlight\Settings stayed
+    # EnabledState=0 with SpotlightDisabledReason=0x66 - even with the stock spotlight.theme.
+    # Removing that one value made the same call switch it on at once (EnabledState=1, wallpaper
+    # = a DesktopSpotlight image). Measured on this PC (26300) on 2026-11-29; the value did not
+    # come from anything in this repo. DisableWindowsConsumerFeatures, next to it, does not block
+    # it and is left alone. The per-user DisableSpotlightCollectionOnDesktop (Win11Debloat's
+    # -DisableDesktopSpotlight) is removed too.
+    #
+    # Check -> act -> verify: skipped when dark mode AND Spotlight are both already on, so a
+    # re-run does not re-apply the theme. Returns $true when dark mode is on afterwards; a
+    # Spotlight that would not switch on is a warning, not a failure (it is only the wallpaper).
     $personalizePath = 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
     $themesPath = 'Software\Microsoft\Windows\CurrentVersion\Themes'
-    $themeFile = Join-Path $env:SystemRoot 'Resources\Themes\dark.theme'
+    $spotlightPath = 'Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings'
+    $darkThemeFile = Join-Path $env:SystemRoot 'Resources\Themes\dark.theme'
+    $themeFile = Join-Path $env:LOCALAPPDATA 'PCSetup\dark-spotlight.theme'
     $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+
+    function Get-SpotlightEnabled {
+        $k = $hkcu.OpenSubKey($spotlightPath)
+        if (-not $k) { return $false }
+        try { return ($k.GetValue('EnabledState', 0) -eq 1) } finally { $k.Close() }
+    }
 
     function Get-DarkModeState {
         $k = $hkcu.OpenSubKey($personalizePath)
@@ -621,8 +644,8 @@ function Set-DarkMode {
     }
 
     $state = Get-DarkModeState
-    if ($state.Apps -eq 0 -and $state.System -eq 0) {
-        Write-Host "Dark mode already on, skipping (theme file left alone)." -ForegroundColor Yellow
+    if ($state.Apps -eq 0 -and $state.System -eq 0 -and (Get-SpotlightEnabled)) {
+        Write-Host "Dark mode and Windows Spotlight wallpaper already on, skipping." -ForegroundColor Yellow
         return $true
     }
 
@@ -636,7 +659,10 @@ function Set-DarkMode {
         @{ Hive = 'HKCU'; Key = 'Software\Microsoft\Windows\CurrentVersion\Policies\System';        Value = 'NoDispAppearancePage' },
         @{ Hive = 'HKCU'; Key = 'Software\Microsoft\Windows\CurrentVersion\Policies\Explorer';      Value = 'NoThemesTab' },
         @{ Hive = 'HKCU'; Key = 'Software\Policies\Microsoft\Windows\Personalization';               Value = 'NoChangingColor' },
-        @{ Hive = 'HKLM'; Key = 'Software\Policies\Microsoft\Windows\Personalization';               Value = 'NoChangingColor' }
+        @{ Hive = 'HKLM'; Key = 'Software\Policies\Microsoft\Windows\Personalization';               Value = 'NoChangingColor' },
+        # These two keep Windows Spotlight off the desktop (see the header).
+        @{ Hive = 'HKLM'; Key = 'Software\Policies\Microsoft\Windows\CloudContent';                  Value = 'DisableCloudOptimizedContent' },
+        @{ Hive = 'HKCU'; Key = 'Software\Policies\Microsoft\Windows\CloudContent';                  Value = 'DisableSpotlightCollectionOnDesktop' }
     )
     foreach ($lock in $policyLocks) {
         $root = if ($lock.Hive -eq 'HKLM') { [Microsoft.Win32.Registry]::LocalMachine } else { $hkcu }
@@ -702,7 +728,30 @@ namespace PCSetup {
 '@
     }
 
+    # Build dark-spotlight.theme from the shipped dark.theme: same colours and modes, plus the
+    # Spotlight switch under [Control Panel\Desktop] (where spotlight.theme carries it).
+    if (Test-Path -LiteralPath $darkThemeFile) {
+        try {
+            $text = [IO.File]::ReadAllText($darkThemeFile)
+            $text = $text -replace '(?m)^WindowsSpotlight=.*\r?\n', ''
+            $text = $text -replace '(?m)^(WallpaperStyle=.*?)\r?$', "`$1`r`nWindowsSpotlight=1"
+            $text = $text -replace '(?m)^DisplayName=.*?\r?$', 'DisplayName=Dark (Windows spotlight)'
+            if ($text -notmatch '(?m)^WindowsSpotlight=1') { throw 'no WallpaperStyle line in dark.theme to anchor WindowsSpotlight=1' }
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $themeFile) -Force
+            [IO.File]::WriteAllText($themeFile, $text, [Text.Encoding]::Unicode)
+        }
+        catch {
+            Write-Host "Could not build $themeFile ($($_.Exception.Message)); applying plain dark.theme." -ForegroundColor Yellow
+            $themeFile = $darkThemeFile
+        }
+    }
+    else {
+        $themeFile = $darkThemeFile
+    }
+
     # Act 1: apply the theme file. Verified by reading CurrentTheme back, not by the HRESULT.
+    # The theme engine copies a theme from outside %SystemRoot% into
+    # %LOCALAPPDATA%\Microsoft\Windows\Themes and records that copy, so the file NAME is compared.
     if (Test-Path -LiteralPath $themeFile) {
         Write-Host "Applying $themeFile..." -ForegroundColor Cyan
         try {
@@ -719,7 +768,9 @@ namespace PCSetup {
                     try { $current = [string]$k.GetValue('CurrentTheme', '') } finally { $k.Close() }
                 }
                 $state = Get-DarkModeState
-                if ($current -and $current -ieq $themeFile -and $state.Apps -eq 0 -and $state.System -eq 0) {
+                # The copy is renamed "dark-spotlight (2).theme" when an older copy exists.
+                $base = [IO.Path]::GetFileNameWithoutExtension($themeFile)
+                if ($current -and [IO.Path]::GetFileNameWithoutExtension($current) -like "$base*" -and $state.Apps -eq 0 -and $state.System -eq 0) {
                     $applied = $true
                     break
                 }
@@ -760,6 +811,23 @@ namespace PCSetup {
         Write-Host "WM_SETTINGCHANGE broadcast failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
 
+    # Spotlight switches on a moment after the theme lands; give it up to 15 s.
+    $spotlightOn = $false
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Get-SpotlightEnabled) { $spotlightOn = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($spotlightOn) {
+        Write-Host "Windows Spotlight wallpaper on (a new photo appears by itself)." -ForegroundColor Green
+    }
+    else {
+        $reason = ''
+        $k = $hkcu.OpenSubKey($spotlightPath)
+        if ($k) { try { $reason = '{0:X}' -f [int]$k.GetValue('SpotlightDisabledReason', 0) } finally { $k.Close() } }
+        Write-Host "Windows Spotlight wallpaper did not switch on (SpotlightDisabledReason=0x$reason); choose it in Settings > Personalization > Background. Continuing." -ForegroundColor Yellow
+    }
+
     # Verify by reading back, not by trusting the calls above.
     $state = Get-DarkModeState
     if ($state.Apps -eq 0 -and $state.System -eq 0) {
@@ -767,6 +835,139 @@ namespace PCSetup {
         return $true
     }
     Write-Host "Dark mode NOT on after writing: AppsUseLightTheme=$($state.Apps), SystemUsesLightTheme=$($state.System)." -ForegroundColor Red
+    return $false
+}
+
+function Set-PerformancePowerNoSleep {
+    # Best performance, never sleep, screen still turns off (user's ask 2026-11-29: leave the PC
+    # alone and let it work unattended). Screen off after 10 min plugged in / 5 on battery, sleep
+    # and hibernate never on either. Critical-battery action is not touched.
+    #
+    # Which "high performance" depends on the machine:
+    # - Modern Standby (S0 low power idle, every recent laptop incl. this one): Windows offers
+    #   only the Balanced plan - `powercfg /list` hides any other even after
+    #   `powercfg /duplicatescheme`, and the Settings Power mode slider disappears if one is
+    #   forced active. The supported Windows 11 equivalent is that slider, "Power mode: Best
+    #   performance" = overlay ded574b5-45a0-4f42-8737-46345c09c238. PowerSetActiveOverlayScheme
+    #   (powrprof, what Settings calls) sets it for the CURRENT power source only. The stored
+    #   ActiveOverlay{Ac,Dc}PowerScheme values under HKLM\...\Power\User\PowerSchemes cannot be
+    #   written instead: that key grants Administrators only ReadKey (SYSTEM owns it), measured
+    #   2026-11-29. So the other source is read and reported; a run on that source sets it.
+    # - Anything else (desktops with S3): the High performance plan (SCHEME_MIN) is activated,
+    #   duplicated from 8c5e7fda-... first if the image does not carry it.
+    # 2-setup-windows.bat runs later and still caps CPU at 90 % in every plan (overheating).
+    # Check -> act -> verify; returns $true when everything read back as set.
+    $ok = $true
+    if (-not ('PCSetup.Power' -as [type])) {
+        Add-Type -Namespace PCSetup -Name Power -MemberDefinition @'
+[DllImport("powrprof.dll")] public static extern uint PowerSetActiveOverlayScheme(Guid overlay);
+[DllImport("powrprof.dll")] public static extern uint PowerGetEffectiveOverlayScheme(out Guid overlay);
+[DllImport("powrprof.dll")] public static extern bool GetPwrCapabilities(byte[] caps);
+[DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(byte[] status);
+'@
+    }
+    # SYSTEM_POWER_CAPABILITIES.AoAc (Modern Standby) is the BOOLEAN at byte offset 20.
+    $caps = New-Object byte[] 128
+    $modernStandby = [PCSetup.Power]::GetPwrCapabilities($caps) -and $caps[20] -ne 0
+    $bestPerformance = [guid]'ded574b5-45a0-4f42-8737-46345c09c238'
+    $highPerformance = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+
+    if (-not $modernStandby) {
+        $active = (powercfg /getactivescheme) -join ' '
+        if ($active -notmatch $highPerformance) {
+            powercfg /setactive SCHEME_MIN 2>$null | Out-Null
+            $active = (powercfg /getactivescheme) -join ' '
+            if ($active -notmatch $highPerformance -and $active -notmatch '\(High performance\)') {
+                $dup = (powercfg /duplicatescheme $highPerformance) -join ' '
+                if ($dup -match '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})') {
+                    powercfg /setactive $Matches[1] | Out-Null
+                    $active = (powercfg /getactivescheme) -join ' '
+                    $highPerformance = $Matches[1]
+                }
+            }
+        }
+        if ($active -match $highPerformance) { Write-Host "Power plan: High performance." -ForegroundColor Green }
+        else { Write-Host "Power plan: could not activate High performance ($active)." -ForegroundColor Red; $ok = $false }
+    }
+    else {
+        Write-Host "Modern Standby machine: keeping the Balanced plan (the only one Windows allows) with Power mode = Best performance." -ForegroundColor Cyan
+    }
+
+    # Power mode slider -> Best performance for the current power source (only meaningful under
+    # Balanced, so only checked on Modern Standby machines).
+    if ($modernStandby) {
+        $hr = [PCSetup.Power]::PowerSetActiveOverlayScheme($bestPerformance)
+        $effective = [guid]::Empty
+        [void][PCSetup.Power]::PowerGetEffectiveOverlayScheme([ref]$effective)
+        # SYSTEM_POWER_STATUS.ACLineStatus is byte 0: 1 = plugged in.
+        $ps = New-Object byte[] 12
+        $onAc = [PCSetup.Power]::GetSystemPowerStatus($ps) -and $ps[0] -eq 1
+        if ($hr -eq 0 -and $effective -eq $bestPerformance) {
+            Write-Host "Power mode: Best performance ($(if ($onAc) { 'plugged in' } else { 'on battery' }))." -ForegroundColor Green
+        }
+        else {
+            Write-Host ("Power mode: Best performance did not stick (rc {0}, effective {1})." -f $hr, $effective) -ForegroundColor Red
+            $ok = $false
+        }
+        $other = if ($onAc) { 'ActiveOverlayDcPowerScheme' } else { 'ActiveOverlayAcPowerScheme' }
+        $otherMode = ''
+        $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes')
+        if ($k) { try { $otherMode = [string]$k.GetValue($other, '') } finally { $k.Close() } }
+        if ($otherMode -ne "$bestPerformance") {
+            Write-Host "Power mode $(if ($onAc) { 'on battery' } else { 'plugged in' }) is still not Best performance: Windows only lets it be set for the current power source. Re-run step 0 on that source, or pick it in Settings > System > Power." -ForegroundColor Yellow
+        }
+    }
+
+    # Timeouts in minutes on the active plan: screen off yes, sleep/hibernate never.
+    $timeouts = @(
+        @{ Args = 'monitor-timeout';   Sub = 'SUB_VIDEO'; Setting = 'VIDEOIDLE';     Ac = 10; Dc = 5 },
+        @{ Args = 'standby-timeout';   Sub = 'SUB_SLEEP'; Setting = 'STANDBYIDLE';   Ac = 0;  Dc = 0 },
+        @{ Args = 'hibernate-timeout'; Sub = 'SUB_SLEEP'; Setting = 'HIBERNATEIDLE'; Ac = 0;  Dc = 0 }
+    )
+    foreach ($t in $timeouts) {
+        powercfg /change "$($t.Args)-ac" $t.Ac | Out-Null
+        powercfg /change "$($t.Args)-dc" $t.Dc | Out-Null
+        # The last two hex values of /query are the current AC and DC index (in seconds); the
+        # labels around them are localized, the numbers are not.
+        $hex = @([regex]::Matches(((powercfg /query SCHEME_CURRENT $t.Sub $t.Setting) -join ' '), '0x[0-9a-fA-F]+') | ForEach-Object { [Convert]::ToInt64($_.Value, 16) })
+        if ($hex.Count -ge 2 -and $hex[-2] -eq $t.Ac * 60 -and $hex[-1] -eq $t.Dc * 60) {
+            $label = if ($t.Ac -eq 0) { 'never' } else { "$($t.Ac) min plugged in / $($t.Dc) min on battery" }
+            Write-Host "$($t.Args): $label." -ForegroundColor Green
+        }
+        else {
+            Write-Host "$($t.Args) did not read back as AC $($t.Ac) / DC $($t.Dc) min." -ForegroundColor Red
+            $ok = $false
+        }
+    }
+    return $ok
+}
+
+function Add-SoundDesktopShortcut {
+    # "Sound" on the desktop: opens the classic Sound dialog (playback/recording devices). This is
+    # the user's own Sound.lnk, copied byte for byte (2026-11-29). It was made by dragging the item
+    # out of Control Panel, so it is not a file shortcut: 146 bytes, no target path, only a shell
+    # ID list (Control Panel {26EE0668-A00A-44D7-9371-BEB064C98683} -> Sound
+    # {F2DDFC82-8F12-4CDD-B7DC-D4FE1425AA4D}). Nothing in it names a user, drive or path, so the
+    # same bytes work on any machine. Script 5 later moves the Desktop and carries it along.
+    # Check -> act -> verify: an existing Sound.lnk is left alone (identical or the user's own).
+    $bytes = [Convert]::FromBase64String('TAAAAAEUAgAAAAAAwAAAAAAAAEaBAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAEAAFAAfcGgG7iYKoNdEk3G+sGTJhoMMAAEAhCHeOQAAAAAeAHGAAAAAAAAAAAAAAIL83fISj91Mt9zU/hQlqk0AAAAAAAA=')
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if (-not $desktop) {
+        Write-Host "No Desktop folder for this account; Sound shortcut skipped." -ForegroundColor Yellow
+        return $true
+    }
+    $path = Join-Path $desktop 'Sound.lnk'
+    if (Test-Path -LiteralPath $path) {
+        Write-Host "Sound shortcut already on the desktop, left alone." -ForegroundColor Yellow
+        return $true
+    }
+    [IO.File]::WriteAllBytes($path, $bytes)
+    $written = [IO.File]::ReadAllBytes($path)
+    if ([Convert]::ToBase64String($written) -eq [Convert]::ToBase64String($bytes)) {
+        Write-Host "Sound shortcut added to the desktop ($path)." -ForegroundColor Green
+        return $true
+    }
+    Write-Host "Sound shortcut did not read back as written ($path)." -ForegroundColor Red
     return $false
 }
 
@@ -1084,6 +1285,22 @@ if ($env:PCSETUP_CI -eq '1') {
 }
 elseif (-not (Invoke-Logged 'Dark mode' { Set-DarkMode })) {
     $script:Failures.Add('Dark mode could not be turned on (see above)')
+}
+
+# Best performance, never sleep (screen still turns off), so the run - and the PC afterwards -
+# can be left alone. Before the downloads, so a long step 0 cannot be interrupted by sleep.
+if ($env:PCSETUP_CI -eq '1') {
+    Write-Host "SKIP: CI mode - skipping power settings (container)." -ForegroundColor Yellow
+}
+elseif (-not (Invoke-Logged 'Power settings' { Set-PerformancePowerNoSleep })) {
+    $script:Failures.Add('Power settings (best performance / never sleep) did not stick (see above)')
+}
+
+if ($env:PCSETUP_CI -eq '1') {
+    Write-Host "SKIP: CI mode - skipping the Sound desktop shortcut (no desktop session)." -ForegroundColor Yellow
+}
+elseif (-not (Invoke-Logged 'Sound shortcut' { Add-SoundDesktopShortcut })) {
+    $script:Failures.Add('Sound desktop shortcut could not be created (see above)')
 }
 
 # Before the first download: stop Delivery Optimization from hunting for peers ahead of every
