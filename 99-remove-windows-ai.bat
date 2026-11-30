@@ -41,30 +41,46 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # that URL and running it elevated would hand this machine to whoever claims it - it is not
 >>"%SCRIPT%" echo # fetched any more, and none of the anonymous copies is used either. Win11Debloat (already
 >>"%SCRIPT%" echo # trusted by script 11) has the AI switches; the packages are then removed directly.
->>"%SCRIPT%" echo if ($true) {
->>"%SCRIPT%" echo     Write-Host "Removing Windows AI with Win11Debloat's AI options + direct package removal..." -ForegroundColor Cyan
->>"%SCRIPT%" echo     $debloat = Join-Path $env:TEMP 'Win11Debloat.ps1'
->>"%SCRIPT%" echo     try {
->>"%SCRIPT%" echo         Invoke-WebRequest -Uri 'https://debloat.raphi.re/' -OutFile $debloat -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
->>"%SCRIPT%" echo         if ((Get-Item $debloat).Length -lt 1000) { throw "downloaded Win11Debloat is too small" }
->>"%SCRIPT%" echo         ^& $debloat -DisableCopilot -DisableRecall -DisableClickToDo -DisableAISvcAutoStart -DisablePaintAI -DisableNotepadAI -DisableEdgeAI -Silent
->>"%SCRIPT%" echo     } catch { Write-Host "Win11Debloat AI options: $($_.Exception.Message)" -ForegroundColor Yellow }
->>"%SCRIPT%" echo     $aiNames = 'Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider', 'MicrosoftWindows.Client.CoPilot', 'MicrosoftWindows.Client.AIX'
->>"%SCRIPT%" echo     foreach ($an in $aiNames) {
->>"%SCRIPT%" echo         Get-AppxPackage -AllUsers -Name "$an*" -ErrorAction SilentlyContinue ^| Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
->>"%SCRIPT%" echo         Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Where-Object { $_.DisplayName -like "$an*" } ^| Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Out-Null
->>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo # Win11Debloat comes from its GitHub release (SHA-256 checked) and runs in THIS console - see
+>>"%SCRIPT%" echo # sources\win11debloat.ps1 for why the debloat.raphi.re launcher is not used any more.
+>>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
+>>"%SCRIPT%" echo . "%~dp0sources\win11debloat.ps1"
+>>"%SCRIPT%" echo $failed = New-Object System.Collections.ArrayList
+>>"%SCRIPT%" echo $aiFeatures = 'DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI'
+>>"%SCRIPT%" echo Write-Host "Removing Windows AI with Win11Debloat's AI options + direct package removal..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo $root = Get-Win11Debloat
+>>"%SCRIPT%" echo if ($root) {
+>>"%SCRIPT%" echo     $aiArgs = @()
+>>"%SCRIPT%" echo     foreach ($a in $aiFeatures) { $aiArgs += "-$a" }
+>>"%SCRIPT%" echo     $null = Invoke-Win11Debloat -Root $root -Arguments $aiArgs -Label 'Win11Debloat AI options'
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else { Write-Host "Could not download Win11Debloat from GitHub (3 attempts); the AI settings were not applied." -ForegroundColor Red; $null = $failed.Add('Win11Debloat download') }
+>>"%SCRIPT%" echo $aiNames = 'Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider', 'MicrosoftWindows.Client.CoPilot', 'MicrosoftWindows.Client.AIX'
+>>"%SCRIPT%" echo foreach ($an in $aiNames) {
+>>"%SCRIPT%" echo     Get-AppxPackage -AllUsers -Name "$an*" -ErrorAction SilentlyContinue ^| Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo     Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Where-Object { $_.DisplayName -like "$an*" } ^| Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Out-Null
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $after = Get-AiPackageCount
 >>"%SCRIPT%" echo Write-Host ""
->>"%SCRIPT%" echo if ($before -lt 0) { Write-Host "Could not enumerate Appx packages; cannot verify." -ForegroundColor Yellow; exit 0 }
->>"%SCRIPT%" echo Write-Host "Windows AI packages present after: $after (was $before)" -ForegroundColor Cyan
->>"%SCRIPT%" echo if ($after -gt 0) {
->>"%SCRIPT%" echo     Write-Host "Some AI packages are still installed. A reboot then a re-run usually clears them." -ForegroundColor Yellow
->>"%SCRIPT%" echo     exit 1
+>>"%SCRIPT%" echo if ($before -lt 0) { Write-Host "Could not enumerate Appx packages; cannot verify them." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo else {
+>>"%SCRIPT%" echo     Write-Host "Windows AI packages present after: $after (was $before)" -ForegroundColor Cyan
+>>"%SCRIPT%" echo     if ($after -gt 0) { Write-Host "Some AI packages are still installed. A reboot then a re-run usually clears them." -ForegroundColor Yellow; $null = $failed.Add('AI packages') }
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo Write-Host "Done! No Windows AI packages remain." -ForegroundColor Green
+>>"%SCRIPT%" echo # The packages are only half of it: Recall, Click to Do and the Paint/Notepad/Edge switches are
+>>"%SCRIPT%" echo # policies. Win11Debloat exits 0 either way, so check each option against its .reg file.
+>>"%SCRIPT%" echo if ($root) {
+>>"%SCRIPT%" echo     $mismatch = @(Test-Win11DebloatFeature -Root $root -FeatureId $aiFeatures)
+>>"%SCRIPT%" echo     if ($mismatch.Count -gt 0) {
+>>"%SCRIPT%" echo         Write-Host "Windows AI settings that did not apply:" -ForegroundColor Yellow
+>>"%SCRIPT%" echo         foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         $null = $failed.Add('AI settings')
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     else { Write-Host "Windows AI settings verified in the registry: $($aiFeatures.Count) options." -ForegroundColor Green }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if ($failed.Count -gt 0) { Write-Host "Windows AI removal finished with problems: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
+>>"%SCRIPT%" echo Write-Host "Done! No Windows AI packages remain and every AI setting is applied." -ForegroundColor Green
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "AI_EXIT=%errorlevel%"

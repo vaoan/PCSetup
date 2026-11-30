@@ -221,7 +221,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Restarting Explorer to apply changes..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo Start-Sleep -Seconds ^2
->>"%SCRIPT%" echo if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+>>"%SCRIPT%" echo if (-not (Get-Process explorer -ErrorAction SilentlyContinue) -and (Test-Path "$env:SystemRoot\explorer.exe")) { Start-Process explorer.exe }
 >>"%SCRIPT%" echo Write-Host "Done! If some apps still show old paths, restart them or log out/in." -ForegroundColor Green
 
 if /I "%PCSETUP_GENERATE_ONLY%"=="1" (

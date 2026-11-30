@@ -736,6 +736,10 @@ Describe "3-setup-node" {
         $bat | Should -Match '>>"%SCRIPT%" echo \. "%~dp0sources\\status-line\.ps1"'
         $bat | Should -Not -Match 'Start-Process[^\r\n]*-Wait'
         $bat | Should -Match '\$proc = Invoke-CommandWithStatus -Label "Installing \$displayName \(npm\)"'
+        # nvm 2.x cannot sign its scripts on Server Core (CI): npm then runs with the real node.exe.
+        $bat | Should -Match "unable to read delegated script identity"
+        $bat | Should -Match 'function Get-NvmVersionDir'
+        $bat | Should -Match '-Label "Installing \$displayName \(npm, direct\)"'
         # The output is captured now, so a failed attempt must still show what npm said.
         $bat | Should -Match '\$tail = @\(\(\$proc\.Output \+ \$proc\.Error\)'
     }
@@ -1011,7 +1015,13 @@ Describe "11-setup-win11debloat" {
     It "never passes -Apps in the same call as -RunDefaults" {
         $lines = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat")
         @($lines | Where-Object { $_ -match '-RunDefaults' -and $_ -match '-Apps' }) | Should -BeNullOrEmpty
-        @($lines | Where-Object { $_ -match '\$debloat -RemoveApps -Apps' }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -match "Invoke-Win11Debloat -Root \`$root -Arguments @\('-RemoveApps', '-Apps'" }).Count | Should -Be 1
+    }
+    It "verifies the default options in the registry instead of trusting Win11Debloat's exit 0" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat") -Raw
+        $bat | Should -Match '\$defaults = @\(Get-Win11DebloatDefaultFeatures -Root \$root\)'
+        $bat | Should -Match '\$mismatch = @\(Test-Win11DebloatFeature -Root \$root -FeatureId \$defaults\)'
+        $bat | Should -Match "Add-Failure 'Win11Debloat defaults'"
     }
     It "removes the OneDriveSetup Run entry, not only 'OneDrive'" {
         $bat = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat") -Raw
@@ -1241,11 +1251,72 @@ Describe "99-remove-windows-ai" {
         $lines = Get-Content (Join-Path $PSScriptRoot "..\99-remove-windows-ai.bat") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }
         ($lines -join "`n") | Should -Not -Match 'githubusercontent\.com/zoicware'
     }
-    It "removes Windows AI unattended through Win11Debloat's AI options" {
+    It "removes Windows AI unattended through Win11Debloat's AI options, and verifies the settings" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\99-remove-windows-ai.bat") -Raw
-        $script | Should -Match 'debloat\.raphi\.re'
-        foreach ($opt in '-DisableCopilot', '-DisableRecall', '-DisableAISvcAutoStart', '-Silent') { $script | Should -Match ([regex]::Escape($opt)) }
+        foreach ($opt in 'DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI') { $script | Should -Match "'$opt'" }
+        $script | Should -Match 'Invoke-Win11Debloat -Root \$root -Arguments \$aiArgs'
         $script | Should -Match 'Remove-AppxProvisionedPackage'
+        # Packages alone are half of it: the policies are checked against Win11Debloat's .reg files.
+        $script | Should -Match '\$mismatch = @\(Test-Win11DebloatFeature -Root \$root -FeatureId \$aiFeatures\)'
+    }
+}
+
+# Shared by 11 and 99 (2026-11-29). The debloat.raphi.re launcher could stop the unattended run on
+# a Read-Host, wiped the console and hid Win11Debloat's output in a second window.
+Describe "sources\win11debloat.ps1" {
+    BeforeAll {
+        $script:wdHelper = Join-Path $PSScriptRoot '..\sources\win11debloat.ps1'
+    }
+    It "11 and 99 use the helper, never the debloat.raphi.re launcher" {
+        foreach ($name in '11-setup-win11debloat.bat', '99-remove-windows-ai.bat') {
+            $lines = Get-Content (Join-Path $PSScriptRoot "..\$name") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }
+            ($lines -join "`n") | Should -Not -Match 'debloat\.raphi\.re' -Because "$name must not run the launcher"
+            ($lines -join "`n") | Should -Match '>>"%SCRIPT%" echo \. "%~dp0sources\\win11debloat\.ps1"'
+        }
+    }
+    It "never prompts: no Read-Host / ReadKey, checksum required, Clear-Host stubbed" {
+        $text = Get-Content $script:wdHelper -Raw
+        $code = ($text -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match 'Read-Host|ReadKey'
+        $code | Should -Match "SHA256SUMS"
+        $code | Should -Match 'function global:Clear-Host \{\}'
+    }
+    It "a download that keeps failing returns `$null after 3 attempts without asking anything" {
+        . $script:wdHelper
+        Mock Invoke-RestMethod { throw 'simulated: no network' }
+        Mock Start-Sleep { }
+        $r = Get-Win11Debloat -WorkRoot (Join-Path $TestDrive 'wd')
+        $r | Should -BeNullOrEmpty
+        Should -Invoke Invoke-RestMethod -Times 3 -Exactly
+    }
+    It "Test-Win11DebloatFeature compares each .reg value with the live registry" {
+        . $script:wdHelper
+        $root = Join-Path $TestDrive 'wdroot'
+        New-Item -ItemType Directory -Path (Join-Path $root 'Config'), (Join-Path $root 'Regfiles') -Force | Out-Null
+        $key = 'Software\PCSetupTest-' + [guid]::NewGuid().ToString('N')
+        $features = @{ Features = @(
+            @{ FeatureId = 'Good'; RegistryKey = 'good.reg'; MinVersion = $null; MaxVersion = $null },
+            @{ FeatureId = 'Bad'; RegistryKey = 'bad.reg'; MinVersion = $null; MaxVersion = $null },
+            @{ FeatureId = 'Future'; RegistryKey = 'bad.reg'; MinVersion = 999999; MaxVersion = $null },
+            @{ FeatureId = 'NoReg'; RegistryKey = $null; MinVersion = $null; MaxVersion = $null }) }
+        $features | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $root 'Config\Features.json')
+        $good = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\$key]`r`n`"Num`"=dword:00000001`r`n`"Str`"=`"on`"`r`n`"Gone`"=-`r`n"
+        $bad = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\$key]`r`n`"Num`"=dword:00000002`r`n`"Missing`"=dword:00000001`r`n`r`n[-HKEY_CURRENT_USER\$key]`r`n"
+        [IO.File]::WriteAllText((Join-Path $root 'Regfiles\good.reg'), $good, [Text.Encoding]::Unicode)
+        [IO.File]::WriteAllText((Join-Path $root 'Regfiles\bad.reg'), $bad, [Text.Encoding]::Unicode)
+        $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($key)
+        try {
+            $k.SetValue('Num', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $k.SetValue('Str', 'on')
+            @(Test-Win11DebloatFeature -Root $root -FeatureId 'Good', 'Future', 'NoReg').Count | Should -Be 0
+            $m = @(Test-Win11DebloatFeature -Root $root -FeatureId 'Bad')
+            $m.Count | Should -Be 3
+            ($m -join "`n") | Should -Match 'Num = 1, expected 2'
+            ($m -join "`n") | Should -Match 'Missing = missing, expected 1'
+            ($m -join "`n") | Should -Match 'should not exist'
+            @(Test-Win11DebloatFeature -Root $root -FeatureId 'Unknown')[0] | Should -Match 'not an option'
+        }
+        finally { $k.Close(); [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($key, $false) }
     }
 }
 

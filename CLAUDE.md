@@ -951,6 +951,20 @@ installed or reported as a failure; no call site can quietly opt a package out.
 > the script still exited 0. Only a *standalone* digit triggers this — the neighbouring
 > `-bor 3072>>"%SCRIPT%"` is fine because `2` is preceded by `7`, not a space.
 
+> **In the CI container nvm 2.x cannot run npm, and script 3 falls back to the real `node.exe`**
+> (2026-11-29). nvm 2.x signs the scripts it installs and refuses to run `npm-cli.js` when it cannot
+> verify them. On Windows Server Core the API it uses does not exist. `nvm install` logs
+> `unable to read script security state: The request is not supported`, and every npm call then
+> fails with `Reason: unable to read delegated script identity`. That failed every container run
+> since nvm 2.0, at script 3, while every earlier script passed. Only on those two messages (the
+> API is missing, not a changed file), `Install-NpmGlobalPackage` switches to
+> `<version folder>\node.exe <version folder>\node_modules\npm\bin\npm-cli.js install -g ...`.
+> `Get-NvmVersionDir` finds that folder through the node on PATH: either the folder itself, or the
+> shim's sibling `nodejs\v<ver>`. The folder, which is npm's global prefix, goes first in the User
+> PATH. `tests\run-tests.ps1` rebuilds PATH from Machine + User, so the next container step
+> resolves `npm`/`codex` there. On a desktop, signing works and the fallback never triggers.
+> Tested with a fake nvm layout and the exact CI message, extracted from the CMD-generated script.
+>
 > **Script 3 no longer needs `gh` at all**, now that the extension step is gone — it only reports
 > that `gh copilot` is built in. Nothing here depends on `gh auth login` having been run.
 
@@ -1108,6 +1122,29 @@ To manually edit the WezTerm config: `code $env:USERPROFILE\.wezterm.lua` or ask
 ### 11-setup-win11debloat.bat
 Runs Win11Debloat in unattended mode to apply default tweaks and remove common optional apps (OneDrive, Phone Link, Camera, Photos, Media Player, Remote Desktop, Whiteboard). It also runs OneDrive's built-in uninstaller, removes its startup entry, disables reinstallation via policy, and deletes leftover local OneDrive folders.
 
+> **Win11Debloat is fetched and run by `sources\win11debloat.ps1`, not by `irm debloat.raphi.re`**
+> (2026-11-29, shared with script 99). That URL serves the launcher `Get.ps1`, and in an unattended
+> run it had three problems:
+> - On a failed GitHub download or a checksum mismatch it waits on `Read-Host "Press enter to exit..."`, which stops the whole online run.
+> - It `Clear-Host`s our console.
+> - It starts Win11Debloat in a **second window**, so nothing it did reached `C:\PCSetup-logs`. Its own transcript is in `%LOCALAPPDATA%\Win11Debloat\Logs`.
+>
+> `Get-Win11Debloat` downloads the latest release's `Win11Debloat.zip`, checks it against that
+> release's `SHA256SUMS`, and extracts it once per tag to `%TEMP%\PCSetup-Win11Debloat\<tag>`. It
+> tries 3 times and then returns `$null`; it never prompts. `Invoke-Win11Debloat` runs
+> `Win11Debloat.ps1 -Silent` in this console behind the status line. `Clear-Host` is stubbed out
+> through a `global:` function, which wins because Clear-Host is a plain function in 5.1. The
+> output goes to the commands log, and the `> step` lines plus anything error-shaped are echoed.
+> **Win11Debloat exits 0 whatever happens**, so `Test-Win11DebloatFeature` checks each requested
+> option against the `.reg` file Win11Debloat imports for it (`Config\Features.json` maps
+> option → `Regfiles\<file>`; options outside `MinVersion`/`MaxVersion` are skipped, as upstream
+> skips them). Script 11 checks every `-RunDefaults` option from `DefaultSettings.json` (16 on
+> 2026.10.30) and fails on any mismatch. Measured on this PC: 0 mismatches after a run, all 3
+> found for options never applied, 58 s instead of 95 s. Gotcha: the helpers return arrays
+> unrolled and callers collect with `@(...)`. The first draft returned `, $array`, and wrapped in
+> `@()` that is ONE element holding the whole array, so `.Count` said 1 for 3. The defaults leave
+> Spotlight alone; `DisableDesktopSpotlight` is not one of them.
+>
 > **The app list is a second Win11Debloat call, never on the `-RunDefaults` call.** With
 > `-RunDefaults`, Win11Debloat's `Show-CliDefaultModeOptions` does `Add-Parameter 'Apps'
 > 'Default'`, which *replaces* any `-Apps` value — so `-RunDefaults -RemoveApps -Apps <ours>`
@@ -1131,6 +1168,13 @@ autostart) through Win11Debloat's AI options, then removes the Copilot/AIX Appx 
 > "RemoveWindowsAI" repos are anonymous copies with a star or two - not used either.
 > `setup.tests.ps1` fails if a `githubusercontent.com/zoicware` URL comes back.
 
+> **The AI settings are verified, not just the packages** (2026-11-29). 99 used to count only the 4
+> Copilot/AIX Appx packages, so Recall, Click to Do, the AI service and the Paint/Notepad/Edge
+> switches (all policies) could fail to apply and the script still said done. It now runs
+> Win11Debloat through `sources\win11debloat.ps1` (no launcher; see script 11) and checks all 7
+> options with `Test-Win11DebloatFeature`. Any mismatch, a failed download, or a package that
+> survives exits 1 and names it.
+>
 > **Script 11's package check returned `$null` once there was nothing left to remove.**
 > `return @(...)` unrolls an empty array to `$null`, which the caller took for "Get-AppxPackage
 > unavailable" and exited 1 - so every run *after* a successful debloat failed. It is

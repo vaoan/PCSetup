@@ -4,6 +4,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# The suite checks tools the setup just installed, but a process started afterwards (the next
+# RUN step in the container build, a terminal opened before the setup) can carry a PATH older
+# than what the setup wrote. Rebuild it from Machine + User like a fresh logon, keeping anything
+# this process had on top. In the container this is what makes `npm` resolve to the real Node
+# folder script 3 puts first in the User PATH, ahead of nvm's shim (which cannot run npm there).
+try {
+    $pathParts = New-Object System.Collections.Generic.List[string]
+    foreach ($scope in 'Machine', 'User') {
+        foreach ($p in @([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
+            $p = [Environment]::ExpandEnvironmentVariables($p)
+            if ($p -and -not $pathParts.Contains($p)) { $pathParts.Add($p) }
+        }
+    }
+    foreach ($p in @($env:Path -split ';')) { if ($p -and -not $pathParts.Contains($p)) { $pathParts.Add($p) } }
+    $env:Path = $pathParts -join ';'
+}
+catch { }
+
 # Tests always run from a checkout, so this is where an unset core.hooksPath is fixed for the
 # clone at hand: without it the .githooks\pre-commit hook (it stamps .v) never runs. Best effort.
 try {

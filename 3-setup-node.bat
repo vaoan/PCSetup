@@ -58,6 +58,24 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # The folder of the active Node version (it holds the real node.exe and npm), found through the
+>>"%SCRIPT%" echo # node on PATH: either that folder itself (npm prefix already on PATH) or nvm 2.x's .nodejs
+>>"%SCRIPT%" echo # shim folder, whose sibling nodejs\v^<version^> is the real one.
+>>"%SCRIPT%" echo function Get-NvmVersionDir {
+>>"%SCRIPT%" echo     $node = Get-Command node -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo     if (-not $node) { return $null }
+>>"%SCRIPT%" echo     $dir = Split-Path -Parent $node.Source
+>>"%SCRIPT%" echo     if (Test-Path (Join-Path $dir 'node_modules\npm\bin\npm-cli.js')) { return $dir }
+>>"%SCRIPT%" echo     $versions = Join-Path (Split-Path -Parent $dir) 'nodejs'
+>>"%SCRIPT%" echo     $ver = ''
+>>"%SCRIPT%" echo     try { $ver = ([string](^& $node.Source --version 2^>$null)).Trim() } catch { }
+>>"%SCRIPT%" echo     if ($ver -and (Test-Path (Join-Path $versions "$ver\node_modules\npm\bin\npm-cli.js"))) { return (Join-Path $versions $ver) }
+>>"%SCRIPT%" echo     $newest = Get-ChildItem -LiteralPath $versions -Directory -ErrorAction SilentlyContinue ^| Where-Object { Test-Path (Join-Path $_.FullName 'node_modules\npm\bin\npm-cli.js') } ^| Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending ^| Select-Object -First 1
+>>"%SCRIPT%" echo     if ($newest) { return $newest.FullName }
+>>"%SCRIPT%" echo     return $null
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $script:npmDirectDir = $null
+>>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Same shape as Install-ScoopPackage in sources\init-prereqs.ps1: the installed-check
 >>"%SCRIPT%" echo # lives inside the function, so every entry in the package table below is guaranteed to
 >>"%SCRIPT%" echo # be either already present, freshly installed, or reported as a failure. No call site
@@ -68,10 +86,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         Write-Host "$displayName already installed, skipping..." -ForegroundColor Yellow
 >>"%SCRIPT%" echo         return $true
 >>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     $maxAttempts = 3
+>>"%SCRIPT%" echo     $maxAttempts = 4
 >>"%SCRIPT%" echo     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
 >>"%SCRIPT%" echo         Write-Host "Installing $displayName (attempt $attempt/$maxAttempts)..." -ForegroundColor Cyan
->>"%SCRIPT%" echo         $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm)" -FilePath "cmd.exe" -ArgumentList "/c npm install -g $package --no-fund --no-audit"
+>>"%SCRIPT%" echo         if ($script:npmDirectDir) {
+>>"%SCRIPT%" echo             $npmCli = Join-Path $script:npmDirectDir 'node_modules\npm\bin\npm-cli.js'
+>>"%SCRIPT%" echo             $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm, direct)" -FilePath (Join-Path $script:npmDirectDir 'node.exe') -ArgumentList @("`"$npmCli`"", 'install', '-g', $package, '--no-fund', '--no-audit')
+>>"%SCRIPT%" echo         }
+>>"%SCRIPT%" echo         else {
+>>"%SCRIPT%" echo             $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm)" -FilePath "cmd.exe" -ArgumentList "/c npm install -g $package --no-fund --no-audit"
+>>"%SCRIPT%" echo         }
 >>"%SCRIPT%" echo         Refresh-SetupEnvironment
 >>"%SCRIPT%" echo         # Verify the shim exists rather than trusting the exit code: npm can report 0
 >>"%SCRIPT%" echo         # after a partial install, and a nonzero code sometimes still leaves a usable CLI.
@@ -83,6 +107,23 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         # npm output is captured by the status line now, so show its tail on failure.
 >>"%SCRIPT%" echo         $tail = @(($proc.Output + $proc.Error) -split "`n") ^| Where-Object { $_ -match '\S' } ^| Select-Object -Last 5
 >>"%SCRIPT%" echo         if ($tail) { Write-Host ($tail -join "`n") -ForegroundColor DarkGray }
+>>"%SCRIPT%" echo         # nvm 2.x signs the scripts it installs and refuses to run npm-cli.js when it cannot verify
+>>"%SCRIPT%" echo         # them. On Windows Server Core (the CI container) the API it uses does not exist: the
+>>"%SCRIPT%" echo         # install logs "unable to read script security state: The request is not supported" and
+>>"%SCRIPT%" echo         # every npm call then fails with "unable to read delegated script identity" - this broke
+>>"%SCRIPT%" echo         # every container run since nvm 2.0. Only for those two messages (the API is missing, not
+>>"%SCRIPT%" echo         # a changed file), npm runs with the version's real node.exe instead of the nvm shim, and
+>>"%SCRIPT%" echo         # that folder (npm's global prefix) goes on the User PATH so the CLIs resolve.
+>>"%SCRIPT%" echo         $allOut = [string]$proc.Output + [string]$proc.Error
+>>"%SCRIPT%" echo         if (-not $script:npmDirectDir -and ($allOut -like '*unable to read delegated script identity*' -or $allOut -like '*unable to read script security state*')) {
+>>"%SCRIPT%" echo             $script:npmDirectDir = Get-NvmVersionDir
+>>"%SCRIPT%" echo             if ($script:npmDirectDir) {
+>>"%SCRIPT%" echo                 Write-Host "nvm cannot verify its own scripts on this system (no script security API, e.g. Windows Server Core); running npm with the real node.exe in $($script:npmDirectDir) instead." -ForegroundColor Yellow
+>>"%SCRIPT%" echo                 $userPathParts = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
+>>"%SCRIPT%" echo                 if ($userPathParts -notcontains $script:npmDirectDir) { [Environment]::SetEnvironmentVariable('Path', (@($script:npmDirectDir) + $userPathParts -join ';'), 'User') }
+>>"%SCRIPT%" echo                 continue
+>>"%SCRIPT%" echo             }
+>>"%SCRIPT%" echo         }
 >>"%SCRIPT%" echo         if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds (4 * $attempt) }
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo     Write-Host "$displayName FAILED after $maxAttempts attempts." -ForegroundColor Red

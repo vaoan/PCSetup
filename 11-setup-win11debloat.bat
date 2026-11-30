@@ -42,22 +42,21 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if ($null -eq $before) { Write-Host "Get-AppxPackage unavailable; cannot manage Appx packages." -ForegroundColor Red; exit 1 }
 >>"%SCRIPT%" echo Write-Host "Target apps present before: $(if ($before.Count) { $before -join ', ' } else { 'none' })" -ForegroundColor Cyan
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # Win11Debloat comes from its GitHub release (SHA-256 checked) and runs in THIS console, never
+>>"%SCRIPT%" echo # through the debloat.raphi.re launcher, which can stop the unattended run on a Read-Host,
+>>"%SCRIPT%" echo # wipes the console and hides the output in a second window. See sources\win11debloat.ps1.
+>>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
+>>"%SCRIPT%" echo . "%~dp0sources\win11debloat.ps1"
+>>"%SCRIPT%" echo $root = Get-Win11Debloat
+>>"%SCRIPT%" echo if (-not $root) { Write-Host "Could not download Win11Debloat from GitHub (3 attempts); nothing was changed." -ForegroundColor Red; exit 1 }
 >>"%SCRIPT%" echo Write-Host "Running Win11Debloat defaults (RunDefaults + Silent)..." -ForegroundColor Cyan
->>"%SCRIPT%" echo $debloat = Join-Path $env:TEMP 'Win11Debloat.ps1'
->>"%SCRIPT%" echo try { Invoke-WebRequest -Uri 'https://debloat.raphi.re/' -OutFile $debloat -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop }
->>"%SCRIPT%" echo catch { Write-Host "Could not download Win11Debloat: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
->>"%SCRIPT%" echo # Saved to a file and size-checked first: piping irm straight into a scriptblock would
->>"%SCRIPT%" echo # happily execute a captive-portal page or an error body as if it were the script.
->>"%SCRIPT%" echo if ((Get-Item $debloat).Length -lt 1000) { Write-Host "Downloaded Win11Debloat is too small to be real." -ForegroundColor Red; exit 1 }
->>"%SCRIPT%" echo try { ^& $debloat -RunDefaults -Silent }
->>"%SCRIPT%" echo catch { Write-Host "Win11Debloat reported: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments @('-RunDefaults') -Label 'Win11Debloat defaults'
 >>"%SCRIPT%" echo # Our app list needs a SECOND pass. With -RunDefaults, Win11Debloat's Show-CliDefaultModeOptions
 >>"%SCRIPT%" echo # overwrites -Apps with 'Default' (Add-Parameter replaces the value), so the list passed alongside
 >>"%SCRIPT%" echo # it was silently ignored: on 2026-11-18 Photos, Camera, Media Player and Phone Link survived
 >>"%SCRIPT%" echo # four runs. -RemoveApps -Apps on their own are executed as given.
 >>"%SCRIPT%" echo Write-Host "Running Win11Debloat app removal: $($targets -join ', ')" -ForegroundColor Cyan
->>"%SCRIPT%" echo try { ^& $debloat -RemoveApps -Apps ($targets -join ',') -Silent }
->>"%SCRIPT%" echo catch { Write-Host "Win11Debloat app removal reported: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments @('-RemoveApps', '-Apps', ($targets -join ',')) -Label 'Win11Debloat app removal'
 >>"%SCRIPT%" echo # Backstop for anything still installed for the current user or provisioned for new ones.
 >>"%SCRIPT%" echo foreach ($t in $targets) {
 >>"%SCRIPT%" echo     Get-AppxPackage -AllUsers -Name $t -ErrorAction SilentlyContinue ^| Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
@@ -99,7 +98,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     if (Test-Path $folder) { Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Start-Sleep -Seconds ^1
->>"%SCRIPT%" echo if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+>>"%SCRIPT%" echo if (-not (Get-Process explorer -ErrorAction SilentlyContinue) -and (Test-Path "$env:SystemRoot\explorer.exe")) { Start-Process explorer.exe }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Verify rather than trusting the remote script's exit code.
 >>"%SCRIPT%" echo $after = Get-RemainingTargets
@@ -109,6 +108,15 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if (Test-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe')) { Write-Host "OneDrive.exe is still present." -ForegroundColor Yellow; Add-Failure 'OneDrive' }
 >>"%SCRIPT%" echo $odRun = @((Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties ^| Where-Object { $_.Name -notlike 'PS*' -and [string]$_.Value -match 'OneDrive(Setup)?\.exe' })
 >>"%SCRIPT%" echo if ($odRun.Count -gt 0) { Write-Host "OneDrive still starts at sign-in: $($odRun[0].Name)" -ForegroundColor Yellow; Add-Failure 'OneDrive Run entry' }
+>>"%SCRIPT%" echo # Win11Debloat exits 0 whatever happened: check every default option against its .reg file.
+>>"%SCRIPT%" echo $defaults = @(Get-Win11DebloatDefaultFeatures -Root $root)
+>>"%SCRIPT%" echo $mismatch = @(Test-Win11DebloatFeature -Root $root -FeatureId $defaults)
+>>"%SCRIPT%" echo if ($mismatch.Count -gt 0) {
+>>"%SCRIPT%" echo     Write-Host "Win11Debloat defaults that did not apply:" -ForegroundColor Yellow
+>>"%SCRIPT%" echo     foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     Add-Failure 'Win11Debloat defaults'
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else { Write-Host "Win11Debloat defaults verified in the registry: $($defaults.Count) options." -ForegroundColor Green }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {
 >>"%SCRIPT%" echo     Write-Host "Debloat finished with leftovers: $($failures -join ', ')" -ForegroundColor Red

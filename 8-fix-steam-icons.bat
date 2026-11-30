@@ -84,7 +84,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     Write-Host "Restarting Explorer..." -ForegroundColor Yellow
 >>"%SCRIPT%" echo     Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo     Start-Sleep -Seconds ^2
->>"%SCRIPT%" echo     if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+>>"%SCRIPT%" echo     if (-not (Get-Process explorer -ErrorAction SilentlyContinue) -and (Test-Path "$env:SystemRoot\explorer.exe")) { Start-Process explorer.exe }
 >>"%SCRIPT%" echo } else {
 >>"%SCRIPT%" echo     # Restarting Explorer closes the user's windows; only worth it if icons changed.
 >>"%SCRIPT%" echo     Write-Host "No icons changed; leaving the icon cache and Explorer alone." -ForegroundColor Yellow
