@@ -1,8 +1,8 @@
 @echo off
-:: Auto-elevate to Administrator
-net session >nul 2>&1
+:: Auto-elevate to Administrator - only when NOT already elevated (same token check as the numbered scripts)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
 if %errorlevel% neq 0 (
-    powershell -Command "Start-Process '%~f0' -Verb RunAs"
+    powershell -NoProfile -Command "Start-Process '%~f0' -Verb RunAs"
     exit /b
 )
 :: Restores the FFXIV profiles (Profiles, XIVLauncher, XIVProfiles, FFXIVConfig, MINION, the plugin

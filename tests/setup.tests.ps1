@@ -1263,7 +1263,8 @@ Describe "run log and resume" {
         @(Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.bat' | Where-Object { $_.Name -match '^\d' -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'restore-ffxiv-profiles\.(ps1|bat)"' }) | Should -BeNullOrEmpty
         $bat = Get-Content (Join-Path $PSScriptRoot "..\optional\restore-ffxiv-profiles.bat") -Raw
         $bat | Should -Match '%~dp0\.\.\\sources\\restore-ffxiv-profiles\.ps1" %\*'
-        $bat | Should -Match 'net session >nul 2>&1'
+        # Elevates only when the token is not already admin (no second UAC prompt from an elevated run).
+        $bat | Should -Match 'IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)'
     }
     # 'Heiner' here sent account PC-COSITO's Desktop/Documents/... to Z:\Users\Heiner.
     It "profile-folders.config does not hardcode a user name" {
@@ -1943,7 +1944,12 @@ Describe "repair-discord" {
     }
 
     It "launcher elevates, clears PSModulePath and forwards its arguments" {
-        $bat | Should -Match 'net session >nul 2>&1'
+        # Token check, not `net session`; and arguments forwarded to the elevated copy only when present
+        # (Start-Process rejects -ArgumentList ''). Verified 2026-11-30: a -Reinstall from an elevated
+        # console showed 0 UAC prompts and left Discord running unelevated.
+        $bat | Should -Match 'IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)'
+        (($bat -split "`r?`n" | Where-Object { $_ -notmatch '^\s*::' }) -join "`n") | Should -Not -Match 'net session'
+        $bat | Should -Match 'if "%~1"==""'
         $bat | Should -Match 'set "PSModulePath="'
         $bat | Should -Match '%~dp0\.\.\\sources\\repair-discord\.ps1" %\*'
     }
