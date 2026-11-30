@@ -37,8 +37,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
 >>"%SCRIPT%" echo function Add-Failure([string]$name) { if (-not $failures.Contains($name)) { $null = $failures.Add($name) } }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo try { Set-ExecutionPolicy Bypass -Scope CurrentUser -Force -ErrorAction Stop } catch { Write-Host "Unable to set CurrentUser execution policy: $($_.Exception.Message)" -ForegroundColor Yellow }
->>"%SCRIPT%" echo try { Set-ExecutionPolicy Bypass -Scope LocalMachine -Force -ErrorAction Stop } catch { Write-Host "Unable to set LocalMachine execution policy: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo # No Set-ExecutionPolicy here: the policy belongs to 4-fix-execution-policy.bat (RemoteSigned,
+>>"%SCRIPT%" echo # verified). This script used to set CurrentUser and LocalMachine to Bypass unchecked, so two
+>>"%SCRIPT%" echo # scripts disagreed about one setting. Its own child scripts run with -ExecutionPolicy Bypass.
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Refresh-SetupEnvironment {
 >>"%SCRIPT%" echo     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -55,13 +56,6 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo function Test-ScoopApp([string]$package) {
 >>"%SCRIPT%" echo     $prefix = ^& scoop prefix $package 2^>$null 6^>$null
 >>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix))
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo function Add-ScoopBucket([string]$bucket) {
->>"%SCRIPT%" echo     $names = @(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name })
->>"%SCRIPT%" echo     if ($names -contains $bucket) { return }
->>"%SCRIPT%" echo     Write-Host "Adding Scoop bucket: $bucket" -ForegroundColor Cyan
->>"%SCRIPT%" echo     ^& scoop bucket add $bucket
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Install-ScoopApp([string]$package, [string]$displayName = $package) {
@@ -155,7 +149,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     Write-Host "Scoop is missing. Run 0-init-prereqs.bat first." -ForegroundColor Red
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo foreach ($bucket in 'extras', 'versions', 'nerd-fonts') { Add-ScoopBucket $bucket }
+>>"%SCRIPT%" echo # The buckets belong to 0-init-prereqs.bat, which adds and verifies them; this script only checks.
+>>"%SCRIPT%" echo $bucketNames = @(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name })
+>>"%SCRIPT%" echo foreach ($bucket in 'extras', 'versions', 'nerd-fonts') { if ($bucketNames -notcontains $bucket) { Write-Host "Scoop bucket $bucket is missing - run 0-init-prereqs.bat first." -ForegroundColor Red; Add-Failure "Scoop bucket $bucket (run 0-init-prereqs.bat)" } }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # winamp was removed from every Scoop bucket upstream, so it moved to winget below.
 >>"%SCRIPT%" echo # discord is a direct download below (see there): Scoop's extras/discord manifest does NOT ship Discord's
@@ -169,8 +165,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Install-ScoopApp 'JetBrainsMono-NF' 'JetBrainsMono Nerd Font'
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Refresh-SetupEnvironment
->>"%SCRIPT%" echo if (Get-Command clink -ErrorAction SilentlyContinue) { Write-Host "Enabling Clink autorun for cmd.exe..." -ForegroundColor Cyan; ^& clink autorun install ^| Out-Null }
->>"%SCRIPT%" echo else { Write-Host "Clink not found; skipping autorun." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo if (Get-Command clink -ErrorAction SilentlyContinue) {
+>>"%SCRIPT%" echo     Write-Host "Enabling Clink autorun for cmd.exe..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     ^& clink autorun install ^| Out-Null
+>>"%SCRIPT%" echo     # Read back what cmd.exe actually runs at start (HKCU Command Processor AutoRun).
+>>"%SCRIPT%" echo     $autoRun = [string](Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Command Processor' -Name AutoRun -ErrorAction SilentlyContinue).AutoRun
+>>"%SCRIPT%" echo     if ($autoRun -match 'clink') { Write-Host "Clink autorun on." -ForegroundColor Green } else { Write-Host "Clink autorun is not set." -ForegroundColor Red; Add-Failure 'Clink autorun' }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else { Write-Host "Clink is not installed (see the Scoop failures above); no autorun." -ForegroundColor Red; Add-Failure 'Clink autorun' }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # EarTrumpet from Scoop has no autostart: the Store build registers its own startup task, the
 >>"%SCRIPT%" echo # portable one does not, so the tray mixer was gone after every reboot. The Run value points at
@@ -220,16 +222,27 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # Docker Desktop's installer puts it in HKCU Run, and its WSL VM then holds ~4 GB from logon. On
 >>"%SCRIPT%" echo # 2026-11-20 that plus FFXIV's 13 GB ran the 16 GB PC out of virtual memory: the game stuttered
 >>"%SCRIPT%" echo # and closed. Docker stays installed and starts when opened.
->>"%SCRIPT%" echo Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo $runKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+>>"%SCRIPT%" echo Remove-ItemProperty -Path $runKeyPath -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo if ($null -ne (Get-ItemProperty -Path $runKeyPath -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) { Write-Host "Docker Desktop still starts at logon." -ForegroundColor Red; Add-Failure 'Docker Desktop autostart removal' }
 >>"%SCRIPT%" echo # Page file managed by Windows: it grows instead of a game being killed when memory runs out
 >>"%SCRIPT%" echo # (the fixed 16-24 GB one hit its commit limit that night). Takes effect after a reboot.
->>"%SCRIPT%" echo try { $cs = Get-CimInstance Win32_ComputerSystem; if (-not $cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true }; Write-Host "Page file: now managed by Windows (after a reboot)." -ForegroundColor Green } } catch { Add-Failure 'system-managed page file' }
+>>"%SCRIPT%" echo # -ErrorAction Stop: Set-CimInstance errors are non-terminating and used to skip the catch.
+>>"%SCRIPT%" echo try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; if (-not $cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true } -ErrorAction Stop } } catch { Write-Host "Page file setting: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo if ((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).AutomaticManagedPagefile) { Write-Host "Page file: managed by Windows (applies after a reboot)." -ForegroundColor Green } else { Write-Host "Page file is still not managed by Windows." -ForegroundColor Red; Add-Failure 'system-managed page file' }
 >>"%SCRIPT%" echo # CPU maximum processor state 90 on AC and battery, every power plan: at 100 the laptop overheated,
 >>"%SCRIPT%" echo # froze (2026-11-20). GPU Fixes\Ajustes.ps1 caps clocks in MHz on top of this; the lower limit wins.
->>"%SCRIPT%" echo foreach ($s in @(powercfg /list ^| Select-String -Pattern '[0-9a-f-]{36}' ^| ForEach-Object { $_.Matches[0].Value })) { powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90; powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 }
+>>"%SCRIPT%" echo # Verified per plan, by the last two hex values of /query (current AC, DC): the labels around them
+>>"%SCRIPT%" echo # are localized, so matching "AC Power Setting Index" failed on any non-English Windows.
+>>"%SCRIPT%" echo $cpuBad = @()
+>>"%SCRIPT%" echo foreach ($s in @(powercfg /list ^| Select-String -Pattern '[0-9a-f-]{36}' ^| ForEach-Object { $_.Matches[0].Value })) {
+>>"%SCRIPT%" echo     powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90
+>>"%SCRIPT%" echo     powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90
+>>"%SCRIPT%" echo     $hex = @([regex]::Matches(((powercfg /query $s SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '), '0x[0-9a-fA-F]+') ^| ForEach-Object { [Convert]::ToInt32($_.Value, 16) })
+>>"%SCRIPT%" echo     if ($hex.Count -lt 2 -or $hex[-2] -ne 90 -or $hex[-1] -ne 90) { $cpuBad += $s }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo powercfg /setactive SCHEME_CURRENT
->>"%SCRIPT%" echo $cpuMax = (powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '
->>"%SCRIPT%" echo if ($cpuMax -match 'AC Power Setting Index: 0x0000005a' -and $cpuMax -match 'DC Power Setting Index: 0x0000005a') { Write-Host "CPU maximum processor state: 90 percent." -ForegroundColor Green } else { Add-Failure 'CPU maximum processor state 90' }
+>>"%SCRIPT%" echo if ($cpuBad.Count -gt 0) { Write-Host "CPU maximum 90 percent did not stick in: $($cpuBad -join ', ')" -ForegroundColor Red; Add-Failure 'CPU maximum processor state 90' } else { Write-Host "CPU maximum processor state: 90 percent in every power plan." -ForegroundColor Green }
 >>"%SCRIPT%" echo # WSL2 (Docker Desktop included) takes up to half the RAM without a .wslconfig: 8 GB here. Its vmmem
 >>"%SCRIPT%" echo # held 4.3 GB while FFXIV ran the 16 GB laptop out of memory (2026-11-20). Capped at 4 GB; an
 >>"%SCRIPT%" echo # existing .wslconfig is the user's and is left alone. Applies at the next WSL start.
@@ -246,9 +259,24 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # serves the x86 build even with arch=x64 (the old Canary line installed 32-bit 1.0.328). The old
 >>"%SCRIPT%" echo # /S was a switch this installer ignores, so Canary never installed at all. Both IDs are in
 >>"%SCRIPT%" echo # update-all.bat's winget skip table because winget would "upgrade" them interactively.
->>"%SCRIPT%" echo $discordArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
->>"%SCRIPT%" echo Install-DirectExe "Discord" "https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=$discordArch" "-s" "$env:LOCALAPPDATA\Discord"
->>"%SCRIPT%" echo Install-DirectExe "Discord Canary" "https://discord.com/api/downloads/distributions/app/installers/latest?channel=canary&platform=win&arch=$discordArch" "-s" "$env:LOCALAPPDATA\DiscordCanary"
+>>"%SCRIPT%" echo # 2026-11-30: no more -s here. Discord and Canary are installed AND verified by
+>>"%SCRIPT%" echo # sources\repair-discord.ps1, the one owner of a healthy Discord. The -s install laid the files
+>>"%SCRIPT%" echo # down without registering the host in installer.db, so Discord usually came out broken
+>>"%SCRIPT%" echo # (InconsistentInstallerState at first launch) and needed optional\repair-discord.bat by hand.
+>>"%SCRIPT%" echo # The helper installs a missing channel in normal mode (signature checked, started unelevated
+>>"%SCRIPT%" echo # through explorer so it does not run as admin), repairs a broken one, and leaves a healthy
+>>"%SCRIPT%" echo # one alone; -SkipLaunchWhenHealthy opens Discord for its 30 s self-quit watch only after a
+>>"%SCRIPT%" echo # repair. It runs as a child process with its own log so its exit code is its own.
+>>"%SCRIPT%" echo foreach ($discord in @(@{ Channel = 'stable'; Name = 'Discord' }, @{ Channel = 'canary'; Name = 'Discord Canary' })) {
+>>"%SCRIPT%" echo     Write-Host "Installing/checking $($discord.Name)..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     $runLog = $env:PCSETUP_LOG
+>>"%SCRIPT%" echo     if ($runLog) { $env:PCSETUP_LOG = Join-Path (Split-Path -Parent $runLog) ([IO.Path]::GetFileNameWithoutExtension($runLog) + "-discord-$($discord.Channel).log") }
+>>"%SCRIPT%" echo     ^& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0sources\repair-discord.ps1" -Channel $discord.Channel -SkipLaunchWhenHealthy 2^>^&1 ^| ForEach-Object { Write-Host "  $_" }
+>>"%SCRIPT%" echo     $discordExit = $LASTEXITCODE
+>>"%SCRIPT%" echo     $env:PCSETUP_LOG = $runLog
+>>"%SCRIPT%" echo     if ($discordExit -eq 0) { Write-Host "$($discord.Name) is installed and healthy." -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "$($discord.Name) is NOT healthy (repair-discord exit $discordExit; see above)." -ForegroundColor Red; Add-Failure $discord.Name }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Install-DirectMsi "Chrome Remote Desktop" "https://dl.google.com/dl/edgedl/chrome-remote-desktop/chromeremotedesktophost.msi" "${env:ProgramFiles(x86)}\Google\Chrome Remote Desktop"
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Mudfish is NOT installed here: its installer stops on a driver-installation question that no
@@ -298,10 +326,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # made silent, so it is skipped with a pointer to the optional script rather than prompting.
 >>"%SCRIPT%" echo if (Test-IceDriveInstalled) {
 >>"%SCRIPT%" echo     Write-Host "IceDrive already installed, skipping..." -ForegroundColor Yellow
->>"%SCRIPT%" echo     if (-not (Test-DokanInstalled)) { try { Ensure-DokanInstalled ^| Out-Null } catch { Write-Host "Dokan repair failed: $($_.Exception.Message)" -ForegroundColor Yellow } }
+>>"%SCRIPT%" echo     if (-not (Test-DokanInstalled)) { try { Ensure-DokanInstalled ^| Out-Null } catch { Write-Host "Dokan repair failed: $($_.Exception.Message)" -ForegroundColor Red; Add-Failure 'Dokan (IceDrive driver)' } }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo elseif (Test-DokanInstalled) {
->>"%SCRIPT%" echo     Write-Host "IceDrive skipped: a Dokan driver is already installed, and the IceDrive installer stops on a Confirm File Replace dialog for dokan2.sys even with /S. Install it from optional\setup-optional-software.bat." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     # Not installed is not installed: a failure, so the summary says so, with the way out.
+>>"%SCRIPT%" echo     Write-Host "IceDrive NOT installed: a Dokan driver is already present, and the IceDrive installer stops on a Confirm File Replace dialog for dokan2.sys even with /S. Install it from optional\setup-optional-software.bat." -ForegroundColor Red
+>>"%SCRIPT%" echo     Add-Failure 'IceDrive (Dokan already present - use optional\setup-optional-software.bat)'
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
@@ -343,22 +373,33 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if (-not (Test-Path "$env:USERPROFILE\.wezterm.lua")) {
 >>"%SCRIPT%" echo     $luaB64 = 'bG9jYWwgd2V6dGVybSA9IHJlcXVpcmUgJ3dlenRlcm0nCmxvY2FsIGNvbmZpZyA9IHdlenRlcm0uY29uZmlnX2J1aWxkZXIoKQoKY29uZmlnLnRlcm0gPSAneHRlcm0tMjU2Y29sb3InCmNvbmZpZy5zY3JvbGxiYWNrX2xpbmVzID0gMTAwMDAKCi0tIFVzZSBXZXpUZXJtJ3MgYnVuZGxlZCBKZXRCcmFpbnMgTW9ubyAobm8gTmVyZCBGb250IGluc3RhbGwgcmVxdWlyZWQpCi0tIFN3aXRjaCB0byAnSmV0QnJhaW5zTW9ubyBOZXJkIEZvbnQnIGFmdGVyIHJ1bm5pbmcgY2hvY28gaW5zdGFsbCBuZXJkLWZvbnRzLWpldGJyYWluc21vbm8KY29uZmlnLmZvbnQgPSB3ZXp0ZXJtLmZvbnQoJ0pldEJyYWlucyBNb25vJykKY29uZmlnLmZvbnRfc2l6ZSA9IDEyLjAKCmNvbmZpZy5jb2xvcl9zY2hlbWUgPSAnQ2F0cHB1Y2NpbiBNb2NoYScKY29uZmlnLndpbmRvd19iYWNrZ3JvdW5kX29wYWNpdHkgPSAwLjk1CmNvbmZpZy50ZXh0X2JhY2tncm91bmRfb3BhY2l0eSA9IDEuMApjb25maWcud2luZG93X2RlY29yYXRpb25zID0gJ1JFU0laRScKCmNvbmZpZy5hdWRpYmxlX2JlbGwgPSAnRGlzYWJsZWQnCmNvbmZpZy52aXN1YWxfYmVsbCA9IHsKICBmYWRlX2luX2R1cmF0aW9uX21zID0gNzUsCiAgZmFkZV9vdXRfZHVyYXRpb25fbXMgPSA3NSwKICB0YXJnZXQgPSAnQ3Vyc29yQ29sb3InLAp9CgotLSBEZWZhdWx0IHRvIFBTNyBpZiBpbnN0YWxsZWQsIGZhbGwgYmFjayB0byBQUzUKbG9jYWwgcHdzaCA9ICdDOlxcUHJvZ3JhbSBGaWxlc1xcUG93ZXJTaGVsbFxcN1xccHdzaC5leGUnCmxvY2FsIGRlZmF1bHRfc2hlbGwKbG9jYWwgZiA9IGlvLm9wZW4ocHdzaCwgJ3InKQppZiBmIHRoZW4KICBmOmNsb3NlKCkKICBkZWZhdWx0X3NoZWxsID0geyBwd3NoLCAnLU5vTG9nbycgfQplbHNlCiAgZGVmYXVsdF9zaGVsbCA9IHsgJ3Bvd2Vyc2hlbGwuZXhlJywgJy1Ob0xvZ28nIH0KZW5kCmNvbmZpZy5kZWZhdWx0X3Byb2cgPSBkZWZhdWx0X3NoZWxsCgpjb25maWcubGF1bmNoX21lbnUgPSB7CiAgeyBsYWJlbCA9ICdQb3dlclNoZWxsIDcnLCAgYXJncyA9IHsgcHdzaCwgJy1Ob0xvZ28nIH0gfSwKICB7IGxhYmVsID0gJ1Bvd2VyU2hlbGwgNScsICBhcmdzID0geyAncG93ZXJzaGVsbC5leGUnLCAnLU5vTG9nbycgfSB9LAogIHsgbGFiZWwgPSAnQ01EJywgICAgICAgICAgIGFyZ3MgPSB7ICdjbWQuZXhlJyB9IH0sCiAgeyBsYWJlbCA9ICdHaXQgQmFzaCcsICAgICAgYXJncyA9IHsgJ0M6XFxQcm9ncmFtIEZpbGVzXFxHaXRcXGJpblxcYmFzaC5leGUnLCAnLWknLCAnLWwnIH0gfSwKICB7IGxhYmVsID0gJ1dTTCcsICAgICAgICAgICBhcmdzID0geyAnd3NsLmV4ZScgfSB9LAp9Cgpjb25maWcua2V5cyA9IHsKICB7IGtleSA9ICd0JywgbW9kcyA9ICdDVFJMfFNISUZUJywgYWN0aW9uID0gd2V6dGVybS5hY3Rpb24uU3Bhd25UYWIgJ0N1cnJlbnRQYW5lRG9tYWluJyB9LAogIHsga2V5ID0gJ3cnLCBtb2RzID0gJ0NUUkx8U0hJRlQnLCBhY3Rpb24gPSB3ZXp0ZXJtLmFjdGlvbi5DbG9zZUN1cnJlbnRUYWIgeyBjb25maXJtID0gZmFsc2UgfSB9LAogIHsga2V5ID0gJ2QnLCBtb2RzID0gJ0NUUkx8U0hJRlQnLCBhY3Rpb24gPSB3ZXp0ZXJtLmFjdGlvbi5TcGxpdEhvcml6b250YWwgeyBkb21haW4gPSAnQ3VycmVudFBhbmVEb21haW4nIH0gfSwKICB7IGtleSA9ICdlJywgbW9kcyA9ICdDVFJMfFNISUZUJywgYWN0aW9uID0gd2V6dGVybS5hY3Rpb24uU3BsaXRWZXJ0aWNhbCAgIHsgZG9tYWluID0gJ0N1cnJlbnRQYW5lRG9tYWluJyB9IH0sCiAgeyBrZXkgPSAnTGVmdEFycm93JywgIG1vZHMgPSAnQ1RSTHxTSElGVCcsIGFjdGlvbiA9IHdlenRlcm0uYWN0aW9uLkFjdGl2YXRlUGFuZURpcmVjdGlvbiAnTGVmdCcgfSwKICB7IGtleSA9ICdSaWdodEFycm93JywgbW9kcyA9ICdDVFJMfFNISUZUJywgYWN0aW9uID0gd2V6dGVybS5hY3Rpb24uQWN0aXZhdGVQYW5lRGlyZWN0aW9uICdSaWdodCcgfSwKICB7IGtleSA9ICdVcEFycm93JywgICAgbW9kcyA9ICdDVFJMfFNISUZUJywgYWN0aW9uID0gd2V6dGVybS5hY3Rpb24uQWN0aXZhdGVQYW5lRGlyZWN0aW9uICdVcCcgfSwKICB7IGtleSA9ICdEb3duQXJyb3cnLCAgbW9kcyA9ICdDVFJMfFNISUZUJywgYWN0aW9uID0gd2V6dGVybS5hY3Rpb24uQWN0aXZhdGVQYW5lRGlyZWN0aW9uICdEb3duJyB9LAp9CgpyZXR1cm4gY29uZmln'
 >>"%SCRIPT%" echo     $luaContent = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($luaB64))
->>"%SCRIPT%" echo     [System.IO.File]::WriteAllText("$env:USERPROFILE\.wezterm.lua", $luaContent, [System.Text.Encoding]::UTF8)
->>"%SCRIPT%" echo     Write-Host ".wezterm.lua written to $env:USERPROFILE" -ForegroundColor Green
+>>"%SCRIPT%" echo     try { [System.IO.File]::WriteAllText("$env:USERPROFILE\.wezterm.lua", $luaContent, [System.Text.Encoding]::UTF8) } catch { Write-Host ".wezterm.lua: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     if ((Test-Path -LiteralPath "$env:USERPROFILE\.wezterm.lua") -and ((Get-Item -LiteralPath "$env:USERPROFILE\.wezterm.lua").Length -gt 0)) { Write-Host ".wezterm.lua written to $env:USERPROFILE" -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host ".wezterm.lua was not written." -ForegroundColor Red; Add-Failure '.wezterm.lua' }
 >>"%SCRIPT%" echo } else { Write-Host ".wezterm.lua already exists, skipping..." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Configuring PowerShell profile for WezTerm notifications..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo # Both profiles: this script runs in 5.1 ($PROFILE = Documents\WindowsPowerShell\...), but WezTerm
+>>"%SCRIPT%" echo # opens pwsh 7 by default, which reads Documents\PowerShell\... - only the 5.1 one used to get the
+>>"%SCRIPT%" echo # block, so the bell never rang in the default shell. (In pwsh the WinRT toast type is not
+>>"%SCRIPT%" echo # available; the block's try/catch skips it and the bell, which makes WezTerm flash, still rings.)
+>>"%SCRIPT%" echo $docsRoot = [Environment]::GetFolderPath('MyDocuments')
+>>"%SCRIPT%" echo foreach ($profilePath in @((Join-Path $docsRoot 'WindowsPowerShell\Microsoft.PowerShell_profile.ps1'), (Join-Path $docsRoot 'PowerShell\Microsoft.PowerShell_profile.ps1'))) {
+>>"%SCRIPT%" echo $PROFILE = $profilePath
 >>"%SCRIPT%" echo if (-not (Test-Path $PROFILE)) { New-Item -Path $PROFILE -ItemType File -Force ^| Out-Null }
 >>"%SCRIPT%" echo $profileContent = Get-Content $PROFILE -Raw -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo if ($profileContent -notmatch '# WezTerm bell notification') {
 >>"%SCRIPT%" echo     $profB64 = 'CiMgV2V6VGVybSBiZWxsIG5vdGlmaWNhdGlvbgokZ2xvYmFsOl9XZXpQcm9tcHRUaW1lciA9ICRudWxsCiRnbG9iYWw6X1dlek9yaWdQcm9tcHQgPSBHZXQtSXRlbSBmdW5jdGlvbjpwcm9tcHQgLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUKCiRmdW5jdGlvbjpwcm9tcHQgPSB7CiAgICAkbGFzdEV4aXQgPSAkTEFTVEVYSVRDT0RFCiAgICBpZiAoJGdsb2JhbDpfV2V6UHJvbXB0VGltZXIgLW5lICRudWxsKSB7CiAgICAgICAgJGVsYXBzZWQgPSAoR2V0LURhdGUpIC0gJGdsb2JhbDpfV2V6UHJvbXB0VGltZXIKICAgICAgICBpZiAoJGVsYXBzZWQuVG90YWxTZWNvbmRzIC1nZSAxMCkgewogICAgICAgICAgICBbQ29uc29sZV06OldyaXRlKCJgYSIpCiAgICAgICAgICAgICR4bWwgPSAkbnVsbAogICAgICAgICAgICAkdG9hc3QgPSAkbnVsbAogICAgICAgICAgICB0cnkgewogICAgICAgICAgICAgICAgJGFwcElkID0gJ3sxQUMxNEU3Ny0wMkU3LTRFNUQtQjc0NC0yRUIxQUU1MTk4Qjd9XFdpbmRvd3NQb3dlclNoZWxsXHYxLjBccG93ZXJzaGVsbC5leGUnCiAgICAgICAgICAgICAgICAkc3RhdHVzID0gaWYgKCRsYXN0RXhpdCAtZXEgMCkgeyAnZmluaXNoZWQnIH0gZWxzZSB7ICJmYWlsZWQgKGV4aXQgJGxhc3RFeGl0KSIgfQogICAgICAgICAgICAgICAgJG1zZyA9ICJDb21tYW5kICRzdGF0dXMgYWZ0ZXIgJChbaW50XSRlbGFwc2VkLlRvdGFsU2Vjb25kcylzIgogICAgICAgICAgICAgICAgJHhtbCA9IFtXaW5kb3dzLkRhdGEuWG1sLkRvbS5YbWxEb2N1bWVudCwgV2luZG93cy5EYXRhLlhtbC5Eb20sIENvbnRlbnRUeXBlPVdpbmRvd3NSdW50aW1lXTo6bmV3KCkKICAgICAgICAgICAgICAgICR4bWwuTG9hZFhtbCgiPHRvYXN0Pjx2aXN1YWw+PGJpbmRpbmcgdGVtcGxhdGU9J1RvYXN0VGV4dDAxJz48dGV4dCBpZD0nMSc+JG1zZzwvdGV4dD48L2JpbmRpbmc+PC92aXN1YWw+PC90b2FzdD4iKQogICAgICAgICAgICAgICAgJHRvYXN0ID0gW1dpbmRvd3MuVUkuTm90aWZpY2F0aW9ucy5Ub2FzdE5vdGlmaWNhdGlvbiwgV2luZG93cy5VSS5Ob3RpZmljYXRpb25zLCBDb250ZW50VHlwZT1XaW5kb3dzUnVudGltZV06Om5ldygkeG1sKQogICAgICAgICAgICAgICAgW1dpbmRvd3MuVUkuTm90aWZpY2F0aW9ucy5Ub2FzdE5vdGlmaWNhdGlvbk1hbmFnZXIsIFdpbmRvd3MuVUkuTm90aWZpY2F0aW9ucywgQ29udGVudFR5cGU9V2luZG93c1J1bnRpbWVdOjpDcmVhdGVUb2FzdE5vdGlmaWVyKCRhcHBJZCkuU2hvdygkdG9hc3QpCiAgICAgICAgICAgIH0gY2F0Y2ggewogICAgICAgICAgICAgICAgdHJ5IHsKICAgICAgICAgICAgICAgICAgICBpZiAoJHRvYXN0KSB7CiAgICAgICAgICAgICAgICAgICAgICAgICRhcHBJZDIgPSAnTWljcm9zb2Z0LldpbmRvd3NUZXJtaW5hbF84d2VreWIzZDhiYndlIUFwcCcKICAgICAgICAgICAgICAgICAgICAgICAgW1dpbmRvd3MuVUkuTm90aWZpY2F0aW9ucy5Ub2FzdE5vdGlmaWNhdGlvbk1hbmFnZXIsIFdpbmRvd3MuVUkuTm90aWZpY2F0aW9ucywgQ29udGVudFR5cGU9V2luZG93c1J1bnRpbWVdOjpDcmVhdGVUb2FzdE5vdGlmaWVyKCRhcHBJZDIpLlNob3coJHRvYXN0KQogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgIH0gY2F0Y2ggeyB9CiAgICAgICAgICAgIH0KICAgICAgICB9CiAgICB9CiAgICAkZ2xvYmFsOl9XZXpQcm9tcHRUaW1lciA9IEdldC1EYXRlCiAgICAkZ2xvYmFsOkxBU1RFWElUQ09ERSA9ICRsYXN0RXhpdAogICAgaWYgKCRnbG9iYWw6X1dlek9yaWdQcm9tcHQpIHsgJiAkZ2xvYmFsOl9XZXpPcmlnUHJvbXB0IH0gZWxzZSB7ICJQUyAkKCRleGVjdXRpb25Db250ZXh0LlNlc3Npb25TdGF0ZS5QYXRoLkN1cnJlbnRMb2NhdGlvbikkKCc+JyAqICgkbmVzdGVkUHJvbXB0TGV2ZWwgKyAxKSkgIiB9Cn0='
 >>"%SCRIPT%" echo     $profBlock = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($profB64))
 >>"%SCRIPT%" echo     Add-Content -Path $PROFILE -Value $profBlock -Encoding UTF8
->>"%SCRIPT%" echo     Write-Host "WezTerm notification block added to PowerShell profile." -ForegroundColor Green
->>"%SCRIPT%" echo } else { Write-Host "WezTerm notification already in PS profile, skipping..." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if ((Get-Content $PROFILE -Raw -ErrorAction SilentlyContinue) -match '# WezTerm bell notification') { Write-Host "WezTerm notification block in $PROFILE" -ForegroundColor Green }
+>>"%SCRIPT%" echo else { Write-Host "WezTerm notification block is NOT in $PROFILE" -ForegroundColor Red; Add-Failure "PowerShell profile $PROFILE" }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo $rufusExe = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Rufus.Rufus_Microsoft.Winget.Source_8wekyb3d8bbwe\rufus.exe"
->>"%SCRIPT%" echo if (Test-Path $rufusExe) {
+>>"%SCRIPT%" echo # Resolved, not hardcoded: winget's package folder name carries a source suffix that can change.
+>>"%SCRIPT%" echo $rufusExe = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\Rufus.Rufus_*\rufus*.exe') -ErrorAction SilentlyContinue ^| Select-Object -First 1 -ExpandProperty FullName
+>>"%SCRIPT%" echo if ($rufusExe) {
 >>"%SCRIPT%" echo     $rufusShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "Rufus.lnk"
 >>"%SCRIPT%" echo     $wshShell = New-Object -ComObject WScript.Shell
 >>"%SCRIPT%" echo     $shortcut = $wshShell.CreateShortcut($rufusShortcut)
@@ -366,14 +407,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $shortcut.WorkingDirectory = Split-Path $rufusExe
 >>"%SCRIPT%" echo     $shortcut.IconLocation = "$rufusExe,0"
 >>"%SCRIPT%" echo     $shortcut.Save()
->>"%SCRIPT%" echo     Write-Host "Rufus desktop shortcut created." -ForegroundColor Green
->>"%SCRIPT%" echo } else { Write-Host "Rufus executable not found; skipping desktop shortcut." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     if (Test-Path -LiteralPath $rufusShortcut) { Write-Host "Rufus desktop shortcut created." -ForegroundColor Green } else { Write-Host "Rufus desktop shortcut was not created." -ForegroundColor Red; Add-Failure 'Rufus desktop shortcut' }
+>>"%SCRIPT%" echo } elseif (Test-WingetApp 'Rufus.Rufus') { Write-Host "Rufus is installed but rufus*.exe was not found in the winget package folder." -ForegroundColor Red; Add-Failure 'Rufus desktop shortcut' }
+>>"%SCRIPT%" echo else { Write-Host "Rufus is not installed (see the winget failures above); no shortcut." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
 >>"%SCRIPT%" echo if (-not ($userPath -split ';' ^| Where-Object { $_ -eq "$env:USERPROFILE\.local\bin" })) {
 >>"%SCRIPT%" echo     [Environment]::SetEnvironmentVariable('PATH', $userPath + ";$env:USERPROFILE\.local\bin", 'User')
 >>"%SCRIPT%" echo     $env:PATH = $env:PATH + ";$env:USERPROFILE\.local\bin"
 >>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if (-not ([Environment]::GetEnvironmentVariable('PATH', 'User') -split ';' ^| Where-Object { $_ -eq "$env:USERPROFILE\.local\bin" })) { Write-Host ".local\bin is not on the User PATH." -ForegroundColor Red; Add-Failure '.local\bin on PATH' }
 >>"%SCRIPT%" echo # Tested by file, not Get-Command: the --yolo wrapper below is also called `claude`.
 >>"%SCRIPT%" echo $claudeExe = "$env:USERPROFILE\.local\bin\claude.exe"
 >>"%SCRIPT%" echo if (Test-Path -LiteralPath $claudeExe) { Write-Host "Claude Code already installed, skipping..." -ForegroundColor Yellow }
@@ -390,11 +433,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     if ($LASTEXITCODE -ne 0) { Add-Failure 'claude --yolo (Windows)' }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo if (Get-Command wsl -ErrorAction SilentlyContinue) { Write-Host "WSL already installed, skipping..." -ForegroundColor Yellow }
->>"%SCRIPT%" echo else {
->>"%SCRIPT%" echo     Write-Host "Installing WSL..." -ForegroundColor Cyan
->>"%SCRIPT%" echo     ^& wsl --install --no-launch
->>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # WSL and the Ubuntu distro belong to 0-init-prereqs.bat (installed and verified there). This
+>>"%SCRIPT%" echo # script used to run its own unchecked `wsl --install` too; it only checks now.
 >>"%SCRIPT%" echo $wslReady = $false
 >>"%SCRIPT%" echo $wslSkipReason = $null
 >>"%SCRIPT%" echo $linuxDistros = @()
@@ -426,7 +466,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     if ($LASTEXITCODE -ne 0) { Write-Host "claude is not on PATH in an interactive WSL shell." -ForegroundColor Red; Add-Failure 'Claude Code (WSL PATH)' }
 >>"%SCRIPT%" echo     ^& "%~dp0sources\install-claude-yolo.ps1" -WslDistro $wslDistro
 >>"%SCRIPT%" echo     if ($LASTEXITCODE -ne 0) { Add-Failure 'claude --yolo (WSL)' }
->>"%SCRIPT%" echo } else { if ($wslSkipReason) { Write-Host "$wslSkipReason - skipping WSL setup." -ForegroundColor Yellow } else { Write-Host "WSL not ready yet - skipping WSL setup." -ForegroundColor Yellow } }
+>>"%SCRIPT%" echo } else {
+>>"%SCRIPT%" echo     if (-not $wslSkipReason) { $wslSkipReason = 'WSL is not installed' }
+>>"%SCRIPT%" echo     # A pending reboot is the one legitimate reason (step 0 set the flag; the run resumes after it).
+>>"%SCRIPT%" echo     # Anything else means Claude Code in WSL was not installed: a failure, pointing at step 0.
+>>"%SCRIPT%" echo     if (Test-Path -LiteralPath (Join-Path $env:ProgramData 'PCSetup\reboot-required.flag')) { Write-Host "$wslSkipReason - a reboot is pending; Claude Code in WSL is installed when the setup resumes." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     else { Write-Host "$wslSkipReason - run 0-init-prereqs.bat first; Claude Code in WSL was NOT installed." -ForegroundColor Red; Add-Failure 'Claude Code (WSL): no Linux distro - run 0-init-prereqs.bat' }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {

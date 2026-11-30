@@ -78,13 +78,18 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Icons OK: $ok of $($urlFiles.Count)  (newly downloaded: $downloaded)" -ForegroundColor Cyan
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo if ($downloaded -gt 0) {
->>"%SCRIPT%" echo     Write-Host "Clearing icon cache..." -ForegroundColor Yellow
->>"%SCRIPT%" echo     Remove-Item "$env:LOCALAPPDATA\IconCache.db" -Force -ErrorAction SilentlyContinue
->>"%SCRIPT%" echo     Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache*" -Force -ErrorAction SilentlyContinue
->>"%SCRIPT%" echo     Write-Host "Restarting Explorer..." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     # Explorer first, then the cache: Explorer holds iconcache_*.db open, so deleting it while
+>>"%SCRIPT%" echo     # Explorer ran failed silently and the old icons stayed. Verified afterwards.
+>>"%SCRIPT%" echo     Write-Host "Stopping Explorer and clearing the icon cache..." -ForegroundColor Yellow
 >>"%SCRIPT%" echo     Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo     Start-Sleep -Seconds ^2
+>>"%SCRIPT%" echo     $cacheFiles = @(Get-Item "$env:LOCALAPPDATA\IconCache.db" -Force -ErrorAction SilentlyContinue) + @(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Windows\Explorer" -Filter 'iconcache*' -Force -ErrorAction SilentlyContinue)
+>>"%SCRIPT%" echo     foreach ($c in $cacheFiles) { Remove-Item -LiteralPath $c.FullName -Force -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo     $stillThere = @($cacheFiles ^| Where-Object { Test-Path -LiteralPath $_.FullName })
 >>"%SCRIPT%" echo     if (-not (Get-Process explorer -ErrorAction SilentlyContinue) -and (Test-Path "$env:SystemRoot\explorer.exe")) { Start-Process explorer.exe }
+>>"%SCRIPT%" echo     $stillNames = ($stillThere ^| ForEach-Object { $_.Name }) -join ', '
+>>"%SCRIPT%" echo     if ($stillThere.Count -gt 0) { Write-Host "Icon cache files still in use (sign out and back in to refresh): $stillNames" -ForegroundColor Red; $null = $failed.Add('icon cache') }
+>>"%SCRIPT%" echo     else { Write-Host "Icon cache cleared ($($cacheFiles.Count) files)." -ForegroundColor Green }
 >>"%SCRIPT%" echo } else {
 >>"%SCRIPT%" echo     # Restarting Explorer closes the user's windows; only worth it if icons changed.
 >>"%SCRIPT%" echo     Write-Host "No icons changed; leaving the icon cache and Explorer alone." -ForegroundColor Yellow

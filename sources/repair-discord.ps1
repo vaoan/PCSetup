@@ -1,6 +1,13 @@
 # repair-discord.ps1
+# THE way Discord / Discord Canary get installed and kept healthy (2026-11-30): 2-setup-windows.bat
+# calls this per channel with -SkipLaunchWhenHealthy, and optional\repair-discord.bat runs it by
+# hand. A missing install is just the most broken case: Update.exe missing -> installed below, the
+# same signed normal-mode way as a repair. Script 2 used to install with -s itself, which is
+# precisely what leaves installer.db unregistered (problem 2 below), so it kept producing broken
+# installs that only this script then fixed.
+#
 # Repairs a Discord install that opens and closes itself, or dies at first launch with
-# "A fatal Javascript error occured" (InconsistentInstallerState). Launched by repair-discord.bat.
+# "A fatal Javascript error occured" (InconsistentInstallerState).
 #
 # Both failures were seen on this PC on 2026-09-18 and neither is fixed by a plain reinstall:
 #
@@ -25,6 +32,8 @@
 #   -Channel    stable (default), canary or ptb
 #   -Reinstall  force the reinstall even when installer.db looks registered
 #   -NoLaunch   repair only; do not launch Discord afterwards (skips the 30 s watch)
+#   -SkipLaunchWhenHealthy  launch + watch only after something was repaired or installed; an
+#               install that needed nothing is not opened (the setup runs this on every run)
 #
 # Discord must not run elevated (drag-and-drop and the overlay break), so the installer and the
 # app are launched through explorer.exe, which runs them at the desktop's normal integrity level
@@ -34,7 +43,8 @@ param(
     [ValidateSet('stable', 'canary', 'ptb')]
     [string]$Channel = 'stable',
     [switch]$Reinstall,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$SkipLaunchWhenHealthy
 )
 
 # Auto-elevate to Administrator (forwarding any parameters)
@@ -42,16 +52,18 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Channel $Channel"
     if ($Reinstall) { $fwd += " -Reinstall" }
     if ($NoLaunch)  { $fwd += " -NoLaunch" }
+    if ($SkipLaunchWhenHealthy) { $fwd += " -SkipLaunchWhenHealthy" }
     Start-Process PowerShell -ArgumentList $fwd -Verb RunAs
     exit
 }
 
 $ErrorActionPreference = 'Stop'
 
-$logDir = Join-Path $env:LOCALAPPDATA 'PCSetup'
-New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-$logFile = Join-Path $logDir 'repair-discord.log'
-try { Start-Transcript -Path $logFile -Append | Out-Null } catch { }
+# Logged like every setup script (C:\PCSetup-logs). Run from script 2, PCSETUP_LOG is that run's
+# file and the transcript there is held by the caller, so this one quietly does not start and the
+# caller records the output it relays.
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'start-log.ps1')) { . (Join-Path $PSScriptRoot 'start-log.ps1') }
+$logFile = $env:PCSETUP_LOG
 
 # ---------------------------------------------------------------------------------------------
 # Channel layout
@@ -69,7 +81,9 @@ $setupName   = [IO.Path]::GetFileNameWithoutExtension($layout.Setup)
 $settingsPath = Join-Path $userData 'settings.json'
 $pinnedPath   = Join-Path $userData 'pinned_update.json'
 $dbPath       = Join-Path $installDir 'installer.db'
-$installerUrl = "https://discord.com/api/downloads/distributions/app/installers/latest?channel=$Channel&platform=win&arch=x64"
+# Only the distributions endpoint honours the architecture (api/download?platform=win serves x86).
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+$installerUrl = "https://discord.com/api/downloads/distributions/app/installers/latest?channel=$Channel&platform=win&arch=$arch"
 # An unregistered installer.db is 12 KB (one empty schema); a registered one is several hundred KB.
 $dbRegisteredMinBytes = 65536
 
@@ -287,6 +301,10 @@ else {
 Write-Step "launch check"
 if ($NoLaunch) {
     Write-Info "-NoLaunch: skipped"
+}
+elseif ($SkipLaunchWhenHealthy -and $actions.Count -eq 0 -and $failures.Count -eq 0) {
+    # Settings clean and the host registered: the two failure modes this script knows are absent.
+    Write-Ok "nothing was repaired, so Discord is not opened just to watch it (-SkipLaunchWhenHealthy)"
 }
 elseif ($failures.Count -gt 0) {
     Write-Warn "skipped because a repair step failed"

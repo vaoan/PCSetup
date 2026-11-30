@@ -23,7 +23,11 @@ set "SCRIPT=%TEMP%\temp-restore-ffxiv.ps1"
 if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
->>"%SCRIPT%" echo ^& "%~dp0sources\restore-ffxiv-profiles.ps1" -SkipWhenNoToken
+>>"%SCRIPT%" echo # A PowerShell-level failure in the helper (a throw, not an exit) leaves $LASTEXITCODE at whatever
+>>"%SCRIPT%" echo # native command it ran last - often git's 0. Catch it and fail explicitly instead.
+>>"%SCRIPT%" echo $global:LASTEXITCODE = 0
+>>"%SCRIPT%" echo try { ^& "%~dp0sources\restore-ffxiv-profiles.ps1" -SkipWhenNoToken } catch { Write-Host "FFXIV restore stopped: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+>>"%SCRIPT%" echo if (-not $?) { exit 1 }
 >>"%SCRIPT%" echo exit $LASTEXITCODE
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"

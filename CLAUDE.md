@@ -79,6 +79,37 @@ adding one, keep all five:
    and tools that write LF (including agents) reintroduce it silently: check with
    `git ls-files '*.bat' | ...` or just look for lone `\n`.
 
+### Ownership and self-verification (2026-11-30, the owner's rule)
+
+Every file is independent: it runs on its own, does **one** job, and verifies that what it
+installed or configured really ended up right, so later files can trust it. Concretely:
+- **One owner per thing.** Nothing is installed or configured by two files. If a script needs
+  something another script owns, it **checks** for it and fails with a pointer to that script. It
+  does not install it "just in case".
+
+  | Thing | Owner |
+  |---|---|
+  | git, gh, Chocolatey, Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, Python, VC++, .NET runtimes, Java, nvm/Node, WSL + Ubuntu, power settings | step 0 |
+  | the `games` bucket | 6 |
+  | execution policy | 4 |
+  | `PCSETUP_DOCUMENTS` (on every run, moved or not) | 5 |
+  | the Windows AI options (`$Win11DebloatAiOptions`) | 99; 11 leaves them out of its defaults |
+  | fetching the repo and running `run-all.bat` | `remote-call.ps1`, with no CI install path |
+- **A failure is anything not in the state the script promised.** A yellow "skipping" that leaves
+  something uninstalled is a failure that names the way out. The few deliberate exceptions are:
+  - a pending reboot;
+  - Chrome as default browser (Windows blocks it);
+  - .NET 3.5 (nothing depends on it);
+  - plugins no repo lists.
+- **A check that could not run is a failure, not a pass.** This covers a Driver Booster scan that
+  could not query tasks or WMI, unreadable winget, choco or npm output, and Appx enumeration that
+  is unavailable.
+- **Collect helper results with `@(...)`; helpers return unrolled.** See `sources\win11debloat.ps1`.
+
+The audit that produced these fixes covered every numbered script, `run-all`, `remote-call`,
+`update-all` and the `sources\` they call. They were verified by parsing every generated script
+under 5.1 and by a full `run-all.bat` on this machine.
+
 ### CMD escaping inside generated lines — the rules that actually apply
 
 These bit repeatedly and are not intuitive:
@@ -89,6 +120,7 @@ These bit repeatedly and are not intuitive:
 | `^` **inside** double quotes | *not* consumed — `"Settings ^> Apps"` prints a literal caret, and `"... ^&^& ..."` stores literal carets |
 | `>` `&` inside double quotes | already literal; no escape needed |
 | `%` | always needs `%%` (`%%V` to emit `%V`) |
+| `\|` of a regex alternation in a PowerShell **single**-quoted string (`'a\|b'`) | CMD does not know PowerShell quotes: outside double quotes it is a pipe. `'No installed package\|No available upgrade'` split the line and CMD ran `No` (2026-11-30, `update-all.bat`). Needs `^\|` |
 | standalone digit before `>`/`>>` | parsed as a file handle |
 
 Quote **parity** decides which case applies, and it differs line by line — the same `^&^&` came
@@ -129,9 +161,10 @@ special character ever reaches CMD's parser.
   `powershell -NoProfile -Command "Get-ExecutionPolicy -Scope CurrentUser"`.
 - **`4-fix-execution-policy.bat`** — verifies the value stuck *and* reports the **effective** policy,
   since a Group Policy scope outranks CurrentUser and the write can succeed while the effective
-  policy stays Restricted. Note `2-setup-windows.bat` sets CurrentUser/LocalMachine to `Bypass` and
-  this script then sets CurrentUser to `RemoteSigned` — they intentionally disagree, and script 4
-  runs later so `RemoteSigned` wins for CurrentUser.
+  policy stays Restricted. It is the **only** script that sets the execution policy. Until
+  2026-11-30 `2-setup-windows.bat` also set CurrentUser and LocalMachine to `Bypass`, unchecked,
+  so two scripts disagreed about one setting. That was removed under the one-owner rule (see
+  "Ownership and self-verification" below).
 - **`7-context-menu-terminal-install.bat`** — Git Bash and WezTerm paths are resolved at runtime
   (`scoop prefix`, then Program Files). The old hardcoded `C:\Program Files\Git\git-bash.exe` is
   dead on any machine where Scoop is the only Git. Entries are read back after writing.
@@ -719,8 +752,15 @@ prerequisites.
 > Machine Platform", which `wsl --install` also prints while enabling the feature. A WMI
 > pre-check cannot do this job: this Hyper-V host and the VirtualBox guest both report
 > `HypervisorPresent=True` and `VMMonitorModeExtensions=False`, so only wsl.exe's own error
-> tells them apart. WSL stays a **warning** in step 0 (exit 0), as it was; script 2 then
-> skips its WSL section with "No Linux WSL distro is installed yet".
+> tells them apart. **Since 2026-11-30 a WSL that does not end up installed is a failure of step 0
+> (exit 1), unless a reboot is pending.** That covers a feature that failed to enable, a missing
+> `wsl.exe` with no reboot pending, and `Ubuntu-24.04` not registered at the end. With a reboot
+> pending, the flag makes remote-call reboot and resume, so that is not a failure. Before this it
+> was yellow text, and step 0 exited 0 on machines with no Ubuntu. Script 2 then fails its WSL
+> section with a pointer to step 0, unless the reboot flag is present. A VM that cannot start WSL2
+> at all therefore reports step 0 as failed, which is the truth about that machine.
+> `Install-WslDistro` also stopped returning `$true` for "Ubuntu app installed but not
+> registered".
 >
 > **winget prints nothing while captured, so every winget install runs behind the line too.**
 > winget draws its progress bar only on a console it owns; with stdout redirected it emits
@@ -831,7 +871,7 @@ that failed is listed at the end, with the script exiting non-zero.
 > Read `dalamud.log` by counting lines per `[Plugin]` per minute; the multi-MB size is Dalamud's
 > `TROUBLESHOOTING:` blob repeated per plugin load, not an error.
 
-**Direct download:** Discord, Discord Canary (both `-s`, silent and no launch), Chrome Remote Desktop, IceDrive (+ Dokan)
+**Direct download:** Discord, Discord Canary (both through `sources\repair-discord.ps1`, see below), Chrome Remote Desktop, IceDrive (+ Dokan)
 
 > **IceDrive goes in before Dokan, and its installer is never run twice.** IceDrive bundles its own
 > (older) Dokan driver and copies `dokan2.sys` with the shell copy UI, so when script 2 installed
@@ -881,7 +921,24 @@ that failed is listed at the end, with the script exiting non-zero.
 > `if (^& $check)` — an unescaped `&` made CMD split the line and the generated function read
 > `if ($`, a parse error that shipped for one round; the test pins the caret.
 
-> **Discord and Discord Canary are direct downloads run with `-s`, not winget packages.** winget's
+> **Discord and Discord Canary are installed by `sources\repair-discord.ps1`, no longer with `-s`
+> (2026-11-30, the owner's report that "Discord usually ends up badly installed").** The `-s`
+> install described below lays the files down but **never registers the host in `installer.db`**.
+> That is exactly the `InconsistentInstallerState` crash in the repair-discord section. So script 2
+> kept producing installs that only `optional\repair-discord.bat`, run by hand, fixed. Script 2 now
+> runs the helper per channel (`-Channel stable` / `canary`, `-SkipLaunchWhenHealthy`) as a child
+> process with its own log (`<run log>-discord-<channel>.log`), and records a failure for a
+> channel that does not end up healthy. The helper behaves like this:
+> - **Missing install** ("Update.exe is missing"): installs in normal mode, with the signature
+>   checked, started unelevated through `explorer.exe`, then verifies the registration.
+> - **Broken install:** repairs it the same way.
+> - **Healthy install:** only checks it and does not open Discord.
+> - **After a repair:** opens Discord and watches it for 30 s.
+>
+> Verified on this PC: both channels healthy, both checked in about 1 s each, nothing opened, exit
+> 0. The paragraph below is kept for the winget and URL findings, which still hold.
+>
+> **(History) Discord and Discord Canary were direct downloads run with `-s`, not winget packages.** winget's
 > manifests for both carry **no** switches: the maintainers removed `--silent` (winget-pkgs
 > #77956, "no longer plays nicely"), so winget runs `DiscordSetup.exe` with no arguments — the
 > installer UI shows and Discord is launched at the end, and launched from an elevated setup that
@@ -1038,7 +1095,7 @@ Game-related applications setup. Installs gaming platforms, launchers, and tools
 verified after install (`scoop prefix`, `winget list`, or a known install path) rather than trusted
 to have worked, and the script exits non-zero listing whatever failed.
 
-**Installed packages:** Steam, Epic Games Launcher, Prism Launcher, CurseForge and PURPLE (NCSOFT, `NCSoft.Purple`) via winget, Temurin JDK 17/8, XIVLauncher (Custom FFXIV Launcher), TexTools (FFXIV Modding Tool), FFLogs Uploader
+**Installed packages:** Steam, Epic Games Launcher, Prism Launcher, CurseForge and PURPLE (NCSOFT, `NCSoft.Purple`) via winget, XIVLauncher (Custom FFXIV Launcher), TexTools (FFXIV Modding Tool), FFLogs Uploader. Java (Temurin 17/8) is **not** here; step 0 owns it.
 
 > **The `games` Scoop bucket is added here, not by `0-init-prereqs.bat`.** `steam`,
 > `epic-games-launcher`, and `prismlauncher` live only in `games`; without it Scoop cannot resolve
@@ -1098,7 +1155,20 @@ Enables Windows long paths support and adds "Take Ownership" to the context menu
 ### 10-setup-exclusions.bat
 Adds Windows Security (Defender) folder exclusions to prevent false positives and DLL blocking for trusted applications. Run after installing applications that need exclusions.
 
-**Exclusions added:** XIVLauncher/Dalamud (`%APPDATA%\XIVLauncher`), FINAL FANTASY XIV game folder, WezTerm (`%PROGRAMFILES%\WezTerm`)
+**Exclusions added:**
+- the stock XIVLauncher/Dalamud folders (`%APPDATA%\XIVLauncher` + addon/runtime, `%LOCALAPPDATA%\XIVLauncher`);
+- **`Documents\Juegos\FFXIV\Profiles`**, which holds every profile's roaming XIVLauncher, Me's Dalamud included;
+- the game folder from each profile's `launcherConfigV3.json` `GamePath`, and from every Steam library in `libraryfolders.vdf`;
+- the stock Square Enix folder;
+- WezTerm;
+- the real Steam (from `HKCU\Software\Valve\Steam`).
+
+> **Until 2026-11-30 neither the Dalamud that loads nor the game had an exclusion.** The list was
+> hardcoded, even though its comment said the paths were resolved. Me's XIVLauncher runs with
+> `--roamingPath Documents\Juegos\FFXIV\Profiles\Me\XIVLauncher`, and the game sat in
+> `Z:\SteamLibrary\steamapps\common\FINAL FANTASY XIV Online`. Script 10 runs **before** script 12
+> restores the profiles, so the Profiles folder is excluded whether it exists yet or not; Defender
+> accepts that. A missing Chrome is now a failure that points to script 2, not a silent skip.
 
 ### WezTerm configuration
 
@@ -1207,10 +1277,23 @@ in `%ProgramFiles%\Patch My PC\Patch My PC Home Updater\`). Order and verificati
 | npm | `npm install -g <pkg>@latest` per outdated package | `npm outdated -g --json` entries whose current differs from latest |
 | Patch My PC | `PatchMyPC-HomeUpdater.exe /s` (silent, no GUI, exits when done) | non-zero exit code |
 
-The window closes on its own, so the summary is also appended to
-`%LOCALAPPDATA%\PCSetup\update-all.log` (a transcript). Exit code is non-zero if anything is still
+The window closes on its own, so the run is logged to `C:\PCSetup-logs\update-all-<stamp>.log`
+through `sources\start-log.ps1`, like every setup script. It used to keep its own transcript in
+`%LOCALAPPDATA%\PCSetup\update-all.log`. Exit code is non-zero if anything is still
 outdated afterwards; a Scoop app that is running will show up there, since Scoop refuses to replace
 a running app.
+
+> **Since 2026-11-30 a step that could not look is a failure, not "up to date".** These used to be
+> notes, and the script exited 0:
+> - a missing Scoop, winget, Chocolatey, npm or Patch My PC (each now names the script that installs it);
+> - `winget upgrade` output with no `Name Id Version` table and no "no upgrade" message (another
+>   display language, or a winget error);
+> - `choco outdated` exiting with anything but 0 or 2;
+> - `npm outdated -g --json` output that is not JSON.
+>
+> Patch My PC is still checked by its exit code only. It updates whatever it recognises, so there is
+> no list to re-check, and it can also touch apps winget owns. It is the deliberate sweep for apps
+> no manager owns.
 
 > **Not `winget upgrade --all`, on purpose.** The list is parsed and each app is upgraded by ID so
 > the `$wingetSkip` table is honoured. It holds `Microsoft.WSL`: upgrading WSL restarts the VM,
@@ -1726,7 +1809,7 @@ Verified in a real console through a harness that runs the script and then dumps
 made scrolling up impossible. Now nothing is drawn while the pair's rows are out of view, and the
 next draw after scrolling back catches up. A width change (conhost re-wraps the buffer, breaking
 the padded rows) starts the pair afresh below the cursor. Tested in a spawned conhost: scrolled to
-row 10 and drawn five times, the view stayed at 10 (the old code snapped it back to 172). The tools refresh with ``,
+row 10 and drawn five times, the view stayed at 10 (the old code snapped it back to 172). The tools refresh with `\r`,
 but through PowerShell's pipe every refresh arrives as its own line, so the window used to scroll
 hundreds of `[download]` / `[STATUS]` lines. Recognised shapes were captured from the real tools
 under 5.1: TwitchDownloaderCLI `[STATUS] - Downloading 45% [2/4]` (some stages carry no `%`),
@@ -1836,6 +1919,23 @@ folder is cloned, and a non-empty foreign folder is **moved** to `<dest>.before-
 first (2026-11-19: the game's boot updater had already put `FFXIV_BOOT.cfg` and `downloads\` in
 the FFXIVConfig folder). `-Only <names>` restores a subset.
 
+> **What counts as a failure (2026-11-30):**
+> - a plugin repo that does not answer;
+> - a plugin download that fails, or a package without `<Name>.dll`;
+> - a dev plugin DLL still missing after the prebuilt-zip extract, or with no zip at all ("build it from its repo");
+> - a fork whose remotes are not `origin` = upstream and `fork` = ours after the rename;
+> - a failed upstream fetch;
+> - `Set-RepoKey.ps1` failing. Its output is still discarded because it names the account, but
+>   its result is now checked. "OK, tied to key" used to print regardless.
+> - node or gh missing (they come from step 0);
+> - `PCSETUP_DOCUMENTS` not pointing at this Documents.
+>
+> A plugin that **no** repo lists any more stays a note, because nothing can install it.
+> `PCSETUP_DOCUMENTS` belongs to script 5, which sets it on every run, including a skip or a
+> missing drive. This script only checks it, and still restores the repos when it is wrong. The
+> script self-elevates (it creates `C:\MINION`) and forwards its parameters. The `.bat` catches a
+> PowerShell-level failure of the helper, so it can no longer exit with the last git command's 0.
+
 > **git runs with `http.version=HTTP/1.1`.** Over HTTP/2 the XIVLauncher clone crawled at
 > 6-13 KiB/s for 20 minutes while the line did ~25 MB/s to GitHub releases; the same clone over
 > HTTP/1.1 ran at ~9 MiB/s. Shallow, all five repos are ~11 GB on disk and took ~10 minutes.
@@ -1932,8 +2032,10 @@ is why `run`/`runAll`/`model`/`sharedPassword` are package-private.
 ### optional/repair-discord.bat
 Repairs a Discord install that **opens and closes itself** or dies at first launch with
 **"A fatal Javascript error occured"**. Double-click it; arguments pass through to
-`repair-discord.ps1` (`-Channel canary|ptb`, `-Reinstall`, `-NoLaunch`). Output is also appended to
-`%LOCALAPPDATA%\PCSetupepair-discord.log`. Both failures were seen on this PC on 2026-09-18 and
+`sources\repair-discord.ps1` (`-Channel canary|ptb`, `-Reinstall`, `-NoLaunch`,
+`-SkipLaunchWhenHealthy`). It moved to `sources\` on 2026-11-30, because `2-setup-windows.bat` now
+installs both channels through it. Output goes to `C:\PCSetup-logs` like every script (it was
+`%LOCALAPPDATA%\PCSetup\repair-discord.log`). Both failures were seen on this PC on 2026-09-18 and
 **a plain reinstall fixes neither**:
 
 | Symptom | Cause | Repair (only when the symptom is present) |

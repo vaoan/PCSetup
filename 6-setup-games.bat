@@ -50,9 +50,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Add-ScoopBucket([string]$bucket) {
 >>"%SCRIPT%" echo     $names = @(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name })
->>"%SCRIPT%" echo     if ($names -contains $bucket) { return }
+>>"%SCRIPT%" echo     if ($names -contains $bucket) { return $true }
 >>"%SCRIPT%" echo     Write-Host "Adding Scoop bucket: $bucket" -ForegroundColor Cyan
 >>"%SCRIPT%" echo     ^& scoop bucket add $bucket
+>>"%SCRIPT%" echo     # Verify by listing again: a failed add used to show up only as three install failures later.
+>>"%SCRIPT%" echo     if (@(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name }) -contains $bucket) { return $true }
+>>"%SCRIPT%" echo     Write-Host "Scoop bucket $bucket is not listed after 'scoop bucket add'." -ForegroundColor Red
+>>"%SCRIPT%" echo     $null = $failures.Add("Scoop bucket $bucket")
+>>"%SCRIPT%" echo     return $false
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Install-ScoopApp([string]$package, [string]$displayName, [string]$bucket) {
@@ -64,7 +69,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     else { Write-Host "$displayName FAILED to install." -ForegroundColor Red; $null = $failures.Add($displayName) }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # Without winget, `winget list` throws CommandNotFound and leaves $LASTEXITCODE at the previous
+>>"%SCRIPT%" echo # native call (scoop prefix, 0), so missing apps read as "already installed". Check winget first.
+>>"%SCRIPT%" echo $wingetReady = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+>>"%SCRIPT%" echo if (-not $wingetReady) { Write-Host "winget is missing (App Installer); the winget apps below cannot be installed." -ForegroundColor Red }
 >>"%SCRIPT%" echo function Test-WingetApp([string]$id) {
+>>"%SCRIPT%" echo     if (-not $wingetReady) { return $false }
 >>"%SCRIPT%" echo     ^& winget list --id $id -e --accept-source-agreements ^> $null 2^>^&1
 >>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0)
 >>"%SCRIPT%" echo }
@@ -81,6 +91,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Install-WingetApp([string]$id, [string]$displayName) {
+>>"%SCRIPT%" echo     if (-not $wingetReady) { Write-Host "$displayName FAILED: winget is missing." -ForegroundColor Red; $null = $failures.Add($displayName); return }
 >>"%SCRIPT%" echo     if (Test-WingetApp $id) { Write-Host "$displayName already installed, skipping..." -ForegroundColor Yellow; return }
 >>"%SCRIPT%" echo     Write-Host "Installing $displayName via winget..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo     $null = Invoke-CommandWithStatus -Label "Installing $displayName (winget)" -FilePath winget.exe -ArgumentList "install", "--id", $id, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" -WatchProcess msiexec -WatchService msiserver
@@ -90,7 +101,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # steam/epic-games-launcher/prismlauncher live in the "games" bucket, which
 >>"%SCRIPT%" echo # 0-init-prereqs.bat does not add. Without it Scoop cannot resolve them at all.
->>"%SCRIPT%" echo Add-ScoopBucket "games"
+>>"%SCRIPT%" echo $null = Add-ScoopBucket "games"
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Install game platforms via Scoop. Java is installed by 0-init-prereqs.bat.
 >>"%SCRIPT%" echo # Bucket-qualified: "steam" also exists in the versions bucket, and an ambiguous
@@ -121,6 +132,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     return $null
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo if (Get-PurpleLauncher) { Write-Host "PURPLE (NCSOFT) already installed, skipping..." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo elseif (-not $wingetReady) { Write-Host "PURPLE (NCSOFT) FAILED: winget is missing." -ForegroundColor Red; $null = $failures.Add("PURPLE (NCSOFT)") }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     Write-Host "Installing PURPLE (NCSOFT) via winget..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo     $null = Invoke-CommandWithStatus -Label "Installing PURPLE (winget)" -FilePath winget.exe -ArgumentList "install", "--id", "NCSoft.Purple", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"
@@ -170,8 +182,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # FFLogs Uploader - not on any package manager. Its electron-builder installer lands in
 >>"%SCRIPT%" echo # "Programs\FF Logs Uploader"; checking only the old paths re-downloaded 178 MB every run.
->>"%SCRIPT%" echo $ffDirs = @("$env:LOCALAPPDATA\Programs\FF Logs Uploader", "$env:LOCALAPPDATA\Programs\fflogs", "$env:LOCALAPPDATA\FFLogs")
->>"%SCRIPT%" echo if ($ffDirs ^| Where-Object { Test-Path $_ }) { Write-Host "FFLogs already installed, skipping..." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo # Checked by the executable, not the folder: an empty or half-written folder counted as installed
+>>"%SCRIPT%" echo # and was never retried. "FF Logs Uploader.exe" is what the installer writes (seen 2026-11-30).
+>>"%SCRIPT%" echo function Get-FFLogsExe {
+>>"%SCRIPT%" echo     foreach ($d in @("$env:LOCALAPPDATA\Programs\FF Logs Uploader", "$env:LOCALAPPDATA\Programs\fflogs", "$env:LOCALAPPDATA\FFLogs")) {
+>>"%SCRIPT%" echo         $exe = Get-ChildItem -LiteralPath $d -Filter '*.exe' -ErrorAction SilentlyContinue ^| Where-Object { $_.Name -notlike 'Uninstall*' } ^| Select-Object -First 1
+>>"%SCRIPT%" echo         if ($exe) { return $exe.FullName }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     return $null
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if (Get-FFLogsExe) { Write-Host "FFLogs already installed, skipping..." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     Write-Host "Installing FFLogs Uploader..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo     try {
@@ -182,7 +202,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         curl.exe -L --progress-bar -o $ffFile $ffAsset.browser_download_url
 >>"%SCRIPT%" echo         $null = Invoke-CommandWithStatus -Label "Installing FFLogs Uploader" -FilePath $ffFile -ArgumentList "/S"
 >>"%SCRIPT%" echo     } catch { Write-Host "FFLogs install error: $($_.Exception.Message)" -ForegroundColor Yellow }
->>"%SCRIPT%" echo     if ($ffDirs ^| Where-Object { Test-Path $_ }) { Write-Host "FFLogs Uploader installed." -ForegroundColor Green }
+>>"%SCRIPT%" echo     if (Wait-InstalledCheck { [bool](Get-FFLogsExe) } 60) { Write-Host "FFLogs Uploader installed: $(Get-FFLogsExe)" -ForegroundColor Green }
 >>"%SCRIPT%" echo     else { Write-Host "FFLogs Uploader FAILED to install." -ForegroundColor Red; $null = $failures.Add("FFLogs Uploader") }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.

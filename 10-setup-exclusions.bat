@@ -36,8 +36,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Paths are resolved, not hardcoded: XIVLauncher and the game can live in several
->>"%SCRIPT%" echo # places, and Defender silently accepts an exclusion for a path that does not exist.
+>>"%SCRIPT%" echo # The stock locations, plus the ones this setup actually uses - resolved, because on 2026-11-30
+>>"%SCRIPT%" echo # neither the Dalamud that loads nor the game had an exclusion: Me's XIVLauncher runs with
+>>"%SCRIPT%" echo # --roamingPath Documents\Juegos\FFXIV\Profiles\Me\XIVLauncher (12-restore-ffxiv-profiles puts it
+>>"%SCRIPT%" echo # there), and the game lived in a Steam library on Z:, not in Program Files.
 >>"%SCRIPT%" echo $exclusions = @(
 >>"%SCRIPT%" echo     "$env:APPDATA\XIVLauncher",
 >>"%SCRIPT%" echo     "$env:APPDATA\XIVLauncher\addon",
@@ -46,6 +48,25 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     "${env:ProgramFiles(x86)}\SquareEnix\FINAL FANTASY XIV - A Realm Reborn",
 >>"%SCRIPT%" echo     "$env:ProgramFiles\WezTerm"
 >>"%SCRIPT%" echo )
+>>"%SCRIPT%" echo # Every profile's roaming XIVLauncher (Dalamud, its hooks and plugins) sits under this folder.
+>>"%SCRIPT%" echo # Its location is fixed by script 12, which runs AFTER this one on a fresh machine, so the folder
+>>"%SCRIPT%" echo # is excluded whether or not it exists yet (Defender accepts that).
+>>"%SCRIPT%" echo $profilesRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Juegos\FFXIV\Profiles'
+>>"%SCRIPT%" echo $exclusions += $profilesRoot
+>>"%SCRIPT%" echo # The game: wherever each profile's launcher config says it is...
+>>"%SCRIPT%" echo foreach ($cfg in @(Get-ChildItem -Path (Join-Path $profilesRoot '*\XIVLauncher\launcherConfigV3.json') -ErrorAction SilentlyContinue)) {
+>>"%SCRIPT%" echo     try { $gp = [string](Get-Content -LiteralPath $cfg.FullName -Raw ^| ConvertFrom-Json).GamePath } catch { $gp = '' }
+>>"%SCRIPT%" echo     if ($gp -and (Test-Path -LiteralPath $gp)) { $exclusions += (Get-Item -LiteralPath $gp).FullName }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # ...and the Steam edition in any Steam library (libraryfolders.vdf lists them).
+>>"%SCRIPT%" echo $steamRoot = [string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath -replace '/', '\'
+>>"%SCRIPT%" echo $vdf = if ($steamRoot) { Join-Path $steamRoot 'steamapps\libraryfolders.vdf' } else { $null }
+>>"%SCRIPT%" echo if ($vdf -and (Test-Path -LiteralPath $vdf)) {
+>>"%SCRIPT%" echo     foreach ($m in [regex]::Matches((Get-Content -LiteralPath $vdf -Raw), '"path"\s+"([^"]+)"')) {
+>>"%SCRIPT%" echo         $game = Join-Path ($m.Groups[1].Value -replace '\\\\', '\') 'steamapps\common\FINAL FANTASY XIV Online'
+>>"%SCRIPT%" echo         if (Test-Path -LiteralPath $game) { $exclusions += (Get-Item -LiteralPath $game).FullName }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo # Whatever Scoop actually installed lands under one root; exclude the real one.
 >>"%SCRIPT%" echo if (Get-Command scoop -ErrorAction SilentlyContinue) {
 >>"%SCRIPT%" echo     foreach ($app in 'steam', 'wezterm') {
@@ -60,7 +81,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if ($steamReg -and (Test-Path -LiteralPath $steamReg)) { $exclusions += (Get-Item -LiteralPath $steamReg).FullName }
 >>"%SCRIPT%" echo # Drop exclusions this script added earlier for a Steam that no longer exists (the old Scoop copy).
 >>"%SCRIPT%" echo foreach ($old in @((Get-MpPreference).ExclusionPath)) {
->>"%SCRIPT%" echo     if ($old -and $old -match '\\scoop\\apps\\steam\\' -and -not (Test-Path -LiteralPath $old)) { Write-Host "Removing stale exclusion: $old" -ForegroundColor Yellow; Remove-MpPreference -ExclusionPath $old -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo     if ($old -and $old -match '\\scoop\\apps\\steam\\' -and -not (Test-Path -LiteralPath $old)) {
+>>"%SCRIPT%" echo         Write-Host "Removing stale exclusion: $old" -ForegroundColor Yellow
+>>"%SCRIPT%" echo         try { Remove-MpPreference -ExclusionPath $old -ErrorAction Stop } catch { Write-Host "  error: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         if (@((Get-MpPreference).ExclusionPath) -contains $old) { Write-Host "  still excluded: $old" -ForegroundColor Red; Add-Failure "remove stale exclusion: $old" }
+>>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $existing = @((Get-MpPreference).ExclusionPath)
@@ -98,7 +123,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo if ((Get-HttpDefaultProgId) -eq 'ChromeHTML') { Write-Host "Chrome is already the default handler, skipping." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo elseif (-not (Get-Command chrome -ErrorAction SilentlyContinue) -and -not (Test-Path "$env:ProgramFiles\Google\Chrome\Application\chrome.exe") -and -not (Test-Path "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")) {
->>"%SCRIPT%" echo     Write-Host "Chrome is not installed; skipping default-app associations." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     # Chrome is 2-setup-windows.bat's job; this script does not install it, it says so.
+>>"%SCRIPT%" echo     Write-Host "Chrome is not installed - run 2-setup-windows.bat; default-app associations NOT set." -ForegroundColor Red
+>>"%SCRIPT%" echo     Add-Failure 'Chrome default apps (Chrome missing - run 2-setup-windows.bat)'
 >>"%SCRIPT%" echo } else {
 >>"%SCRIPT%" echo     # PS-SFTA is a GitHub repo containing SFTA.ps1, NOT a PowerShell Gallery module.
 >>"%SCRIPT%" echo     # "Install-Module PS-SFTA" always failed with "No match was found ... module name

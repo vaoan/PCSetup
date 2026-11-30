@@ -87,7 +87,10 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'Canonical\.Ubuntu\.2404'
         $script | Should -Match 'ubuntu2404\.exe'
         $script | Should -Match "install', '--root"
-        $script | Should -Match 'hypervisorlaunchtype auto'
+        # Set and read back from `bcdedit /enum {current}`; a hypervisorlaunchtype that does not stick is a failure.
+        $script | Should -Match "foreach \(\`$setting in 'hypervisorlaunchtype', 'vsmlaunchtype'\)"
+        $script | Should -Match 'bcdedit /set \$setting auto'
+        $script | Should -Match "Failures\.Add\('bcdedit hypervisorlaunchtype=auto'\)"
         $script | Should -Match "--install', '--no-distribution"
         $script | Should -Match "--install'\)"
     }
@@ -519,7 +522,9 @@ Describe "2-setup-windows" {
         $code.IndexOf('Invoke-CommandWithStatus -Label "Installing IceDrive"') | Should -BeLessThan $code.IndexOf('Dokan missing after IceDrive install; installing it separately')
         $code | Should -Not -Match 'Installing IceDrive \(retry\)'
         $code | Should -Match 'elseif \(Test-DokanInstalled\) \{'
-        $code | Should -Match 'IceDrive skipped: a Dokan driver is already installed'
+        # Not installed is a failure (named, with the way out), no longer a yellow "skipped".
+        $code | Should -Match 'IceDrive NOT installed: a Dokan driver is already present'
+        $code | Should -Match "Add-Failure 'IceDrive \(Dokan already present"
         $code | Should -Match 'Wait-InstalledCheck \{ Test-IceDriveInstalled \}'
         $opt = Get-Content (Join-Path $PSScriptRoot "..\optional\setup-optional-software.bat") -Raw
         $opt | Should -Match 'call :install_icedrive'
@@ -545,16 +550,16 @@ Describe "2-setup-windows" {
         $bat | Should -Match 'elseif \(\$optional\) \{ Write-Host "\$displayName did not install; optional, continuing\."'
         $bat | Should -Match 'Install-WingetApp \$entry\.Id \$entry\.Name \$entry\.Source \$entry\.RequiresGpu \(\[bool\]\$entry\.Optional\)'
     }
-    It "Discord and Discord Canary install silently with -s from Discord's x64 endpoint, not through winget" {
-        # winget runs Discord's installer with NO switches (its maintainers removed -s), so it shows
-        # the installer UI and launches Discord at the end - from an elevated setup that comes with a
-        # UAC prompt. DiscordCanarySetup.exe -s was verified in the VM: installs in ~13 s, creates
-        # shortcuts + the uninstall entry, launches nothing, and the app runs on first start (its
-        # updater builds the version database then). The generic api/download URL serves the x86
-        # build even with arch=x64; only the distributions endpoint honours the architecture.
+    It "Discord and Discord Canary are installed and verified by sources\repair-discord.ps1, never with -s or winget" {
+        # -s lays the files down without registering the host in installer.db, so Discord usually
+        # came out broken (InconsistentInstallerState). winget runs the installer with no switches
+        # from the elevated setup. The helper installs in normal mode, unelevated, signature checked,
+        # and verifies; script 2 records a failure for a channel that does not end up healthy.
         $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
-        $bat | Should -Match 'Install-DirectExe "Discord" "https://discord\.com/api/downloads/distributions/app/installers/latest\?channel=stable&platform=win&arch=\$discordArch" "-s" "\$env:LOCALAPPDATA\\Discord"'
-        $bat | Should -Match 'Install-DirectExe "Discord Canary" "https://discord\.com/api/downloads/distributions/app/installers/latest\?channel=canary&platform=win&arch=\$discordArch" "-s" "\$env:LOCALAPPDATA\\DiscordCanary"'
+        $bat | Should -Match "Channel = 'stable'; Name = 'Discord' \}, @\{ Channel = 'canary'; Name = 'Discord Canary' \}"
+        $bat | Should -Match 'sources\\repair-discord\.ps1" -Channel \$discord\.Channel -SkipLaunchWhenHealthy'
+        $bat | Should -Match 'Add-Failure \$discord\.Name'
+        $bat | Should -Not -Match 'Install-DirectExe "Discord'
         $bat | Should -Not -Match "Id = 'Discord\.Discord"
         $bat | Should -Not -Match 'discord\.com/api/download\?platform=win|api/download/canary\?platform=win'
         # winget still recognises the installed app and would "upgrade" it interactively; Discord
@@ -1019,7 +1024,10 @@ Describe "11-setup-win11debloat" {
     }
     It "verifies the default options in the registry instead of trusting Win11Debloat's exit 0" {
         $bat = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat") -Raw
-        $bat | Should -Match '\$defaults = @\(Get-Win11DebloatDefaultFeatures -Root \$root\)'
+        # The defaults go in one by one, minus the AI options (script 99 owns those).
+        $bat | Should -Match '\$defaults = @\(Get-Win11DebloatDefaultFeatures -Root \$root \^\| Where-Object \{ \$Win11DebloatAiOptions -notcontains \$_ \}\)'
+        $bat | Should -Not -Match "Arguments @\('-RunDefaults'\)"
+        $bat | Should -Match "\`$defaultArgs \+= @\('-RemoveApps', '-Apps', 'Default'\)"
         $bat | Should -Match '\$mismatch = @\(Test-Win11DebloatFeature -Root \$root -FeatureId \$defaults\)'
         $bat | Should -Match "Add-Failure 'Win11Debloat defaults'"
     }
@@ -1264,7 +1272,12 @@ Describe "99-remove-windows-ai" {
     }
     It "removes Windows AI unattended through Win11Debloat's AI options, and verifies the settings" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\99-remove-windows-ai.bat") -Raw
-        foreach ($opt in 'DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI') { $script | Should -Match "'$opt'" }
+        # One list of AI options, in the helper, shared with 11 (which leaves exactly these out).
+        $script | Should -Match '\$aiFeatures = \$Win11DebloatAiOptions'
+        $helper = Get-Content (Join-Path $PSScriptRoot "..\sources\win11debloat.ps1") -Raw
+        foreach ($opt in 'DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI') { $helper | Should -Match "'$opt'" }
+        # Not being able to enumerate Appx packages is a failure now, as it is in 11.
+        $script | Should -Match "failed\.Add\('AI packages \(cannot enumerate\)'\)"
         $script | Should -Match 'Invoke-Win11Debloat -Root \$root -Arguments \$aiArgs'
         $script | Should -Match 'Remove-AppxProvisionedPackage'
         # Packages alone are half of it: the policies are checked against Win11Debloat's .reg files.
@@ -1908,20 +1921,22 @@ Describe "download-video" {
 Describe "repair-discord" {
     BeforeAll {
         $script:bat = Get-Content (Join-Path $PSScriptRoot "..\optional\repair-discord.bat") -Raw
-        $script:ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\repair-discord.ps1") -Raw
-        $script:ps1Path = Join-Path $PSScriptRoot "..\optional\repair-discord.ps1"
+        # In sources\ since 2026-11-30: shared by the optional launcher and 2-setup-windows.bat.
+        $script:ps1 = Get-Content (Join-Path $PSScriptRoot "..\sources\repair-discord.ps1") -Raw
+        $script:ps1Path = Join-Path $PSScriptRoot "..\sources\repair-discord.ps1"
         $script:ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     }
 
     It "launcher elevates, clears PSModulePath and forwards its arguments" {
         $bat | Should -Match 'net session >nul 2>&1'
         $bat | Should -Match 'set "PSModulePath="'
-        $bat | Should -Match 'repair-discord\.ps1" %\*'
+        $bat | Should -Match '%~dp0\.\.\\sources\\repair-discord\.ps1" %\*'
     }
 
     It "reinstalls with the x64 installer in normal mode, launched unelevated, never with -s" {
         # -s is exactly what leaves installer.db unregistered (the InconsistentInstallerState crash).
-        $ps1 | Should -Match 'arch=x64'
+        $ps1 | Should -Match "arch = if \(\`$env:PROCESSOR_ARCHITECTURE -eq 'ARM64'\) \{ 'arm64' \} else \{ 'x64' \}"
+        $ps1 | Should -Match 'installers/latest\?channel=\$Channel&platform=win&arch=\$arch'
         $ps1 | Should -Match 'Start-Unelevated -Path \$installer'
         $ps1 | Should -Not -Match "ArgumentList\s+'-s'"
         $ps1 | Should -Match 'explorer\.exe'
@@ -1975,6 +1990,12 @@ Describe "repair-discord" {
             $LASTEXITCODE | Should -Be 0 -Because $out
             $out | Should -Match 'Nothing needed repairing'
             (Get-ChildItem $userData -Filter 'settings.json.bak-*').Count | Should -Be 1
+
+            # What script 2 runs every time: a healthy install is checked but NOT opened.
+            $out = & $ps51 -NoProfile -ExecutionPolicy Bypass -File $ps1Path -SkipLaunchWhenHealthy 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $out | Should -Match 'Discord is not opened just to watch it'
+            $out | Should -Not -Match 'starting Discord\.exe'
 
             # A pin whose file exists is valid and must be left alone.
             [IO.File]::WriteAllText($settings, '{"USE_PINNED_UPDATE_MANIFEST":true}', (New-Object Text.UTF8Encoding $false))

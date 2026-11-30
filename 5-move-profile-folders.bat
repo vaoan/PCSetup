@@ -64,7 +64,8 @@ if /I not "%PCSETUP_GENERATE_ONLY%"=="1" if exist "%PF_MENU%" (
 )
 if /I "!PF_ACTION!"=="SKIP" (
     echo SKIP: profile folder relocation skipped - folders stay where they are.
-    exit /b 0
+    call :set_docs_var
+    exit /b !errorlevel!
 )
 set "PCSETUP_TARGET_BASE=%TARGET_DRIVE%\Users\%TARGET_PROFILE_FOLDER%"
 set "PCSETUP_MOVE_FILES=%MOVE_FILES%"
@@ -78,7 +79,8 @@ if not exist "%TARGET_DRIVE%\" (
     echo SKIP: target drive %TARGET_DRIVE% is not present on this machine.
     echo       Profile folders stay where they are. Attach the drive, or change TARGET_DRIVE
     echo       in profile-folders.config, and re-run 5-move-profile-folders.bat to relocate them.
-    exit /b 0
+    call :set_docs_var
+    exit /b !errorlevel!
 )
 
 set "SCRIPT=%TEMP%\temp-move-profile.ps1"
@@ -183,7 +185,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo             }
 >>"%SCRIPT%" echo         }
 >>"%SCRIPT%" echo         $left = @(Get-ChildItem -LiteralPath $src -Recurse -Force -File -ErrorAction SilentlyContinue)
->>"%SCRIPT%" echo         if ($left.Count -gt 0) { Write-Host "    $($left.Count) file(s) still in $src (kept, not deleted)" -ForegroundColor Yellow; $left ^| Select-Object -First 10 ^| ForEach-Object { Write-Host "      $($_.FullName)" } }
+>>"%SCRIPT%" echo         # A failure, not a note: the registry below points the folder at $dst, so these files are
+>>"%SCRIPT%" echo         # left where the shell no longer looks (and a re-run reads the NEW location as the source).
+>>"%SCRIPT%" echo         if ($left.Count -gt 0) { Write-Host "    $($left.Count) file(s) still in $src (kept, not deleted) - close what holds them and move them to $dst" -ForegroundColor Red; $left ^| Select-Object -First 10 ^| ForEach-Object { Write-Host "      $($_.FullName)" }; Add-Failure "files left in $src" }
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
@@ -196,7 +200,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $back = (Get-ItemProperty -Path $userKey -Name $f.User -ErrorAction SilentlyContinue).($f.User)
 >>"%SCRIPT%" echo     if ($back -ne $dst) { Write-Host "  $($f.User) did not persist" -ForegroundColor Red; Add-Failure "reg $($f.User)" }
 >>"%SCRIPT%" echo     if ($f.Legacy) {
->>"%SCRIPT%" echo         try { New-ItemProperty -Path $legacyKey -Name $f.Legacy -Value $dst -PropertyType String -Force -ErrorAction Stop ^| Out-Null } catch { }
+>>"%SCRIPT%" echo         try { New-ItemProperty -Path $legacyKey -Name $f.Legacy -Value $dst -PropertyType String -Force -ErrorAction Stop ^| Out-Null } catch { Write-Host "  legacy $($f.Legacy): $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         # Old apps still read "Shell Folders"; a stale value there sends them to the old place.
+>>"%SCRIPT%" echo         $legacyBack = (Get-ItemProperty -Path $legacyKey -Name $f.Legacy -ErrorAction SilentlyContinue).($f.Legacy)
+>>"%SCRIPT%" echo         if ($legacyBack -ne $dst) { Write-Host "  legacy $($f.Legacy) did not persist" -ForegroundColor Red; Add-Failure "reg legacy $($f.Legacy)" }
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo # Shortcuts made by this repo and by the FFXIV profiles anchor on %%PCSETUP_DOCUMENTS%% instead of
@@ -239,3 +246,12 @@ if %PF_EXIT% neq 0 (
     del "%SCRIPT%" >nul 2>&1
 )
 endlocal & exit /b %PF_EXIT%
+
+:: PCSETUP_DOCUMENTS belongs to this script on EVERY run, moved or not: the FFXIV launchers and
+:: the repo's shortcuts run "%PCSETUP_DOCUMENTS%\...", so a machine that skips the move (no Z:,
+:: or Skip in the menu) still needs it pointing at its Documents. Read back; exit 1 if it did not
+:: stick. GENERATE_ONLY (tests) leaves the user's environment alone.
+:set_docs_var
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = [Environment]::GetFolderPath('MyDocuments').TrimEnd('\'); [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $d, 'User'); if ([Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User') -ne $d) { Write-Host 'PCSETUP_DOCUMENTS did not persist' -ForegroundColor Red; exit 1 }; Write-Host ('PCSETUP_DOCUMENTS = ' + $d)"
+exit /b %errorlevel%

@@ -37,19 +37,27 @@ $startupFolders = @(
     [Environment]::GetFolderPath('CommonStartup')
 )
 
+# A scan that cannot run (Task Scheduler module not loaded, WMI broken) must not read as "nothing
+# found": it used to print "nothing to remove" and exit 0 on a machine it had never looked at.
+$script:ScanErrors = New-Object System.Collections.Generic.List[string]
+function Invoke-Scan([string]$what, [scriptblock]$query) {
+    try { return @(& $query) }
+    catch { if (-not $script:ScanErrors.Contains($what)) { $script:ScanErrors.Add($what) }; Write-Host "  cannot scan $what : $($_.Exception.Message)" -ForegroundColor Red; return @() }
+}
+
 function Get-IObitAutostarts {
     $items = New-Object System.Collections.ArrayList
 
-    foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+    foreach ($task in (Invoke-Scan 'scheduled tasks' { Get-ScheduledTask -ErrorAction Stop })) {
         $exes = @($task.Actions | ForEach-Object { $_.Execute }) -join ' '
         if ((Test-IObitPath $exes) -or $task.TaskName -match 'Driver Booster|IObit') {
             $null = $items.Add([pscustomobject]@{ Kind = 'Task'; Name = $task.TaskPath + $task.TaskName; Ref = $task })
         }
     }
-    foreach ($svc in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+    foreach ($svc in (Invoke-Scan 'services' { Get-CimInstance Win32_Service -ErrorAction Stop })) {
         if (Test-IObitPath $svc.PathName) { $null = $items.Add([pscustomobject]@{ Kind = 'Service'; Name = $svc.Name; Ref = $svc }) }
     }
-    foreach ($drv in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue)) {
+    foreach ($drv in (Invoke-Scan 'drivers' { Get-CimInstance Win32_SystemDriver -ErrorAction Stop })) {
         if (Test-IObitPath $drv.PathName) { $null = $items.Add([pscustomobject]@{ Kind = 'Driver'; Name = $drv.Name; Ref = $drv }) }
     }
     foreach ($key in $runKeys) {
@@ -98,6 +106,10 @@ function Remove-IObitItem($item) {
 # Background processes go first: the scheduler and updater would otherwise re-register what is
 # being removed while this runs.
 $found = Get-IObitAutostarts
+if ($script:ScanErrors.Count -gt 0) {
+    Write-Host "Driver Booster: could not scan $($script:ScanErrors -join ', '); cannot tell whether IObit autostarts remain." -ForegroundColor Red
+    exit 1
+}
 if ($found.Count -eq 0) {
     Write-Host "Driver Booster: no IObit tasks, services, autostarts or background processes - nothing to remove." -ForegroundColor Green
     exit 0
@@ -114,6 +126,7 @@ Start-Sleep -Seconds 2
 # Verify. A service/driver that is gone or Disabled is done (a loaded driver only disappears at
 # reboot); everything else must be gone.
 $left = Get-IObitAutostarts
+if ($script:ScanErrors.Count -gt 0) { $null = $failures.Add("re-scan ($($script:ScanErrors -join ', '))") }
 foreach ($item in $left) {
     if ($item.Kind -in 'Service', 'Driver' -and $item.Ref.StartMode -eq 'Disabled') {
         Write-Host "IObit $($item.Kind.ToLower()) $($item.Name) disabled; removed at the next reboot." -ForegroundColor Yellow

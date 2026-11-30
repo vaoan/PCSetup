@@ -8,7 +8,11 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     else {
         # Under irm | iex there is no file to re-run ($PSCommandPath is empty), so the elevated
         # copy fetches the entry point again. -EncodedCommand: no quote or pipe has to survive.
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("irm i.ffxiv.be | iex"))
+        # With the branch: the worker passes -Branch in, and re-fetching plain i.ffxiv.be turned a
+        # branch run into a main run without saying so.
+        $entry = "irm i.ffxiv.be | iex"
+        if ($Branch -and $Branch -ne 'main') { $entry = "irm 'https://i.ffxiv.be/?branch=" + [uri]::EscapeDataString($Branch) + "' | iex" }
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($entry))
         Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" -Verb RunAs
     }
     exit
@@ -20,6 +24,9 @@ $resumeTaskName = "PCSetup-resume"
 try { Unregister-ScheduledTask -TaskName $resumeTaskName -Confirm:$false -ErrorAction Stop } catch { }
 # Older versions resumed through HKCU RunOnce, which needed someone to accept a UAC prompt.
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "PCSetup-resume" -ErrorAction SilentlyContinue
+# Verified: a resume entry that survives starts the whole setup again at the next sign-in.
+$resumeLeftover = [bool](Get-ScheduledTask -TaskName $resumeTaskName -ErrorAction SilentlyContinue) -or
+    ($null -ne (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "PCSetup-resume" -ErrorAction SilentlyContinue))
 
 $ErrorActionPreference = "Stop"
 
@@ -230,6 +237,10 @@ try {
                 Write-Host "  Rebooting automatically in 60 seconds (cancel: shutdown /a)." -ForegroundColor Yellow
                 Write-Host "  The setup continues by itself after you sign in, no prompts." -ForegroundColor Yellow
                 & shutdown.exe /r /t 60 /c "PCSetup: reboot to finish WSL/Ubuntu. The setup resumes after sign-in."
+                # Checked: the banner above is a promise. 1190 = a shutdown is already scheduled (fine).
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1190) {
+                    Write-Host "  Could not schedule the reboot (shutdown exit $LASTEXITCODE). Reboot by hand; the setup still resumes after sign-in." -ForegroundColor Red
+                }
             }
             Write-Host "==================================================================" -ForegroundColor Yellow
         }
@@ -240,6 +251,9 @@ try {
     }
     else {
         Remove-Item -LiteralPath $resumeCountFile -Force -ErrorAction SilentlyContinue
+        if ($resumeLeftover) {
+            Write-Host "The $resumeTaskName task / RunOnce entry could not be removed, so the setup will start again at the next sign-in. Remove it: Unregister-ScheduledTask $resumeTaskName" -ForegroundColor Red
+        }
     }
 
     if ($proc.ExitCode -ne 0) {

@@ -30,7 +30,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo function Get-AiPackageCount {
 >>"%SCRIPT%" echo     if (-not (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) { return -1 }
 >>"%SCRIPT%" echo     $names = 'Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider', 'MicrosoftWindows.Client.CoPilot', 'MicrosoftWindows.Client.AIX'
->>"%SCRIPT%" echo     return @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue ^| Where-Object { $n = $_.Name; $names ^| Where-Object { $n -like "$_*" } }).Count
+>>"%SCRIPT%" echo     $installed = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue ^| Where-Object { $n = $_.Name; $names ^| Where-Object { $n -like "$_*" } }).Count
+>>"%SCRIPT%" echo     # Provisioned copies too: they come back for every new account and were removed, never counted.
+>>"%SCRIPT%" echo     $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Where-Object { $n = $_.DisplayName; $names ^| Where-Object { $n -like "$_*" } }).Count
+>>"%SCRIPT%" echo     return ($installed + $provisioned)
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $before = Get-AiPackageCount
@@ -46,7 +49,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
 >>"%SCRIPT%" echo . "%~dp0sources\win11debloat.ps1"
 >>"%SCRIPT%" echo $failed = New-Object System.Collections.ArrayList
->>"%SCRIPT%" echo $aiFeatures = 'DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI'
+>>"%SCRIPT%" echo # The one list of AI options, shared with script 11 (which leaves exactly these out of its defaults).
+>>"%SCRIPT%" echo $aiFeatures = $Win11DebloatAiOptions
 >>"%SCRIPT%" echo Write-Host "Removing Windows AI with Win11Debloat's AI options + direct package removal..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo $root = Get-Win11Debloat
 >>"%SCRIPT%" echo if ($root) {
@@ -63,7 +67,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $after = Get-AiPackageCount
 >>"%SCRIPT%" echo Write-Host ""
->>"%SCRIPT%" echo if ($before -lt 0) { Write-Host "Could not enumerate Appx packages; cannot verify them." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo # Not verifiable is not verified: a failure (script 11 already exits 1 in the same situation).
+>>"%SCRIPT%" echo if ($before -lt 0) { Write-Host "Could not enumerate Appx packages (Get-AppxPackage unavailable); the AI packages were NOT checked." -ForegroundColor Red; $null = $failed.Add('AI packages (cannot enumerate)') }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     Write-Host "Windows AI packages present after: $after (was $before)" -ForegroundColor Cyan
 >>"%SCRIPT%" echo     if ($after -gt 0) { Write-Host "Some AI packages are still installed. A reboot then a re-run usually clears them." -ForegroundColor Yellow; $null = $failed.Add('AI packages') }
@@ -72,12 +77,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # policies. Win11Debloat exits 0 either way, so check each option against its .reg file.
 >>"%SCRIPT%" echo if ($root) {
 >>"%SCRIPT%" echo     $mismatch = @(Test-Win11DebloatFeature -Root $root -FeatureId $aiFeatures)
+>>"%SCRIPT%" echo     $unchecked = @(Get-Win11DebloatUncheckedFeature -Root $root -FeatureId $aiFeatures)
 >>"%SCRIPT%" echo     if ($mismatch.Count -gt 0) {
->>"%SCRIPT%" echo         Write-Host "Windows AI settings that did not apply:" -ForegroundColor Yellow
->>"%SCRIPT%" echo         foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         Write-Host "Windows AI settings that did not apply:" -ForegroundColor Red
+>>"%SCRIPT%" echo         foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Red }
 >>"%SCRIPT%" echo         $null = $failed.Add('AI settings')
 >>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     else { Write-Host "Windows AI settings verified in the registry: $($aiFeatures.Count) options." -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "Windows AI settings verified in the registry: $($aiFeatures.Count - $unchecked.Count) of $($aiFeatures.Count) options." -ForegroundColor Green }
+>>"%SCRIPT%" echo     if ($unchecked.Count -gt 0) { Write-Host "  Applied without a registry trace, so not checkable this way: $($unchecked -join ', ')" -ForegroundColor DarkGray }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo if ($failed.Count -gt 0) { Write-Host "Windows AI removal finished with problems: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
 >>"%SCRIPT%" echo Write-Host "Done! No Windows AI packages remain and every AI setting is applied." -ForegroundColor Green

@@ -18,8 +18,9 @@
 # Regfiles\<file>), so the check follows upstream instead of a list kept by hand.
 
 function Get-Win11Debloat {
-    # Downloads + verifies + extracts the latest release once per tag. Returns the folder holding
-    # Win11Debloat.ps1, or $null after three failed attempts (never prompts).
+    # Downloads + verifies + extracts the latest release on every call (760 KB). A folder left by an
+    # earlier call is not trusted - its hash was checked once, its files could have changed since.
+    # Returns the folder holding Win11Debloat.ps1, or $null after three failed attempts (never prompts).
     param([string]$WorkRoot = (Join-Path $env:TEMP 'PCSetup-Win11Debloat'))
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
     for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -28,7 +29,6 @@ function Get-Win11Debloat {
             $tag = [string]$rel.tag_name
             if ($tag -notmatch '^[\w.\-]+$') { throw "unexpected release tag '$tag'" }
             $dest = Join-Path $WorkRoot $tag
-            if (Test-Path -LiteralPath (Join-Path $dest 'Win11Debloat.ps1')) { return $dest }
 
             $zipAsset = @($rel.assets | Where-Object { $_.name -ceq 'Win11Debloat.zip' }) | Select-Object -First 1
             $sumAsset = @($rel.assets | Where-Object { $_.name -ceq 'SHA256SUMS' }) | Select-Object -First 1
@@ -174,6 +174,24 @@ function Test-Win11DebloatFeature {
         foreach ($m in @(Get-RegFileMismatch -Path $reg)) { $bad.Add("${id}: $m") }
     }
     return $bad.ToArray()
+}
+
+# The Windows AI options are 99-remove-windows-ai.bat's job, and only its job: script 11 removes
+# them from its defaults (four of them - Copilot, Recall, Click to Do, the AI service - are in
+# Win11Debloat's -RunDefaults set, so both scripts used to apply them). One list, used by both.
+$script:Win11DebloatAiOptions = @('DisableCopilot', 'DisableRecall', 'DisableClickToDo', 'DisableAISvcAutoStart', 'DisablePaintAI', 'DisableNotepadAI', 'DisableEdgeAI')
+
+function Get-Win11DebloatUncheckedFeature {
+    # The options among $FeatureId that Test-Win11DebloatFeature cannot check because Win11Debloat
+    # applies them with no .reg file (a restore point, the Store search database, removing widget
+    # packages). Callers name them instead of counting them as verified. Collect with @(...).
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string[]]$FeatureId)
+    $features = @((Get-Content -LiteralPath (Join-Path $Root 'Config\Features.json') -Raw | ConvertFrom-Json).Features)
+    $out = foreach ($id in $FeatureId) {
+        $f = $features | Where-Object { $_.FeatureId -eq $id } | Select-Object -First 1
+        if ($f -and -not $f.RegistryKey) { $id }
+    }
+    return @($out)
 }
 
 function Get-Win11DebloatDefaultFeatures {

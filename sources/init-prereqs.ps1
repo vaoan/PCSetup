@@ -1,4 +1,10 @@
-﻿# Transcript into C:\PCSetup-logs first, so even a failure on the next line is on record.
+﻿# Auto-elevate to Administrator (0-init-prereqs.bat already does; this makes the file runnable alone).
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    exit
+}
+
+# Transcript into C:\PCSetup-logs first, so even a failure on the next line is on record.
 $startLog = Join-Path $PSScriptRoot 'start-log.ps1'
 if (Test-Path -LiteralPath $startLog) { . $startLog }
 
@@ -246,7 +252,11 @@ function Install-ScoopPackage {
 
     & scoop install $Package
     Refresh-SetupEnvironment
-    return ($LASTEXITCODE -eq 0)
+    # Verify the real state, never the exit code: a failed Scoop install exits 0 now and then and
+    # leaves a copy without a `current` junction, which Test-ScoopPackageInstalled rejects.
+    if (Test-ScoopPackageInstalled $Package) { return $true }
+    Write-Host "$Package is not installed after 'scoop install' (exit $LASTEXITCODE)." -ForegroundColor Red
+    return $false
 }
 
 function Install-FirstAvailableScoopPackage {
@@ -279,10 +289,14 @@ function Install-WingetPackage {
     )
 
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Write-Host "winget is not available; skipping $Name." -ForegroundColor Yellow
+        Write-Host "winget is not available; cannot install $Name." -ForegroundColor Red
         return $false
     }
 
+    if (Test-WingetPackageInstalled $Id) {
+        Write-Host "$Name already installed (winget), skipping..." -ForegroundColor Yellow
+        return $true
+    }
     Write-Host "Installing/checking $Name via winget..." -ForegroundColor Cyan
     # winget draws its bar only on a console it owns; captured, it prints nothing at all during
     # a download (a 600 MB WSL package looked hung for minutes). Behind the status line the net
@@ -290,23 +304,43 @@ function Install-WingetPackage {
     $r = Invoke-CommandWithStatus -Label "Installing $Name (winget)" -FilePath 'winget.exe' `
         -ArgumentList @('install', '--id', $Id, '-e', '--accept-source-agreements', '--accept-package-agreements', '--silent', '--disable-interactivity') `
         -WatchProcess @('msiexec', 'WindowsPackageManagerServer') -WatchService @('msiserver')
-    if ($r.ExitCode -ne 0) {
-        $tail = @(($r.Output + $r.Error) -split "`r?`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3)
-        if ($tail) { Write-Host ($tail -join "`n") -ForegroundColor DarkGray }
-    }
-    return ($r.ExitCode -eq 0)
+    # Verify with `winget list`, never the exit code (nonzero for benign states, and some
+    # installers register a moment after they return - poll like Wait-InstalledCheck in script 2).
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    do {
+        if (Test-WingetPackageInstalled $Id) { return $true }
+        Start-Sleep -Seconds 5
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $tail = @(($r.Output + $r.Error) -split "`r?`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 3)
+    if ($tail) { Write-Host ($tail -join "`n") -ForegroundColor DarkGray }
+    Write-Host "$Name is not installed after winget (exit $($r.ExitCode))." -ForegroundColor Red
+    return $false
+}
+
+function Test-WingetPackageInstalled {
+    param([string]$Id)
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+    $out = & winget list --id $Id -e --accept-source-agreements --disable-interactivity 2>$null | Out-String
+    # The table repeats the id; the "no installed package" message does not.
+    return ($out -match [regex]::Escape($Id))
 }
 
 function Ensure-HypervisorBoot {
+    # Check -> act -> verify against `bcdedit /enum {current}` (the setting names and the value
+    # "Auto" are not localized). hypervisorlaunchtype is what WSL2 needs; a failure is recorded.
+    # vsmlaunchtype stays a warning: it is not present on every edition.
     Write-Host "Ensuring Windows hypervisor launch settings..." -ForegroundColor Cyan
-    & bcdedit /set hypervisorlaunchtype auto | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not set hypervisorlaunchtype=auto. WSL2 may require manual boot configuration." -ForegroundColor Yellow
-    }
-
-    & bcdedit /set vsmlaunchtype auto | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not set vsmlaunchtype=auto. Continuing." -ForegroundColor Yellow
+    foreach ($setting in 'hypervisorlaunchtype', 'vsmlaunchtype') {
+        $current = (& bcdedit /enum '{current}' 2>$null | Out-String)
+        if ($current -match "(?im)^\s*$setting\s+Auto\s*$") { continue }
+        & bcdedit /set $setting auto | Out-Null
+        $current = (& bcdedit /enum '{current}' 2>$null | Out-String)
+        if ($current -match "(?im)^\s*$setting\s+Auto\s*$") { Write-Host "  $setting = Auto" -ForegroundColor Green }
+        elseif ($setting -eq 'hypervisorlaunchtype') {
+            Write-Host "Could not set hypervisorlaunchtype=auto; WSL2 cannot start its VM until it is." -ForegroundColor Red
+            $script:Failures.Add('bcdedit hypervisorlaunchtype=auto')
+        }
+        else { Write-Host "Could not set $setting=auto. Continuing." -ForegroundColor Yellow }
     }
 }
 
@@ -550,8 +584,10 @@ function Install-WslDistro {
         if (Register-UbuntuDistro) {
             return $true
         }
+        # The app alone is not the distro: Test-WslDistroRegistered still says no, so this is not
+        # success (it used to return $true here, and step 0 reported a distro that did not exist).
         Write-Host "Ubuntu 24.04 app is installed, but WSL could not register it in this boot." -ForegroundColor Yellow
-        return $true
+        return $false
     }
 
     Write-Host "$DistroName is not ready. Reboot if WSL was just enabled, then rerun 0-init-prereqs.bat." -ForegroundColor Yellow
@@ -1219,7 +1255,8 @@ function Enable-WslPrerequisites {
             continue
         }
         if ($result -eq 'Failed') {
-            Write-Host "Failed to enable $featureName. Enable it manually, reboot, then rerun 0-init-prereqs.bat." -ForegroundColor Yellow
+            Write-Host "Failed to enable $featureName. Enable it manually, reboot, then rerun 0-init-prereqs.bat." -ForegroundColor Red
+            $script:Failures.Add("Windows feature $featureName")
             continue
         }
 
@@ -1228,6 +1265,7 @@ function Enable-WslPrerequisites {
 
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
         Write-Host "wsl.exe is not available yet. Reboot Windows, then rerun 0-init-prereqs.bat." -ForegroundColor Yellow
+        if ($requiresReboot) { Set-RebootRequiredFlag } else { $script:Failures.Add('wsl.exe missing with no reboot pending') }
         return
     }
 
@@ -1285,14 +1323,34 @@ function Enable-WslPrerequisites {
 
     if ($requiresReboot) {
         Write-Host "WSL prerequisites were changed. Reboot Windows before installing the Cloudflare console stack." -ForegroundColor Yellow
-        # remote-call.ps1 reads this, reboots and resumes the setup at logon (task PCSetup-resume).
-        # Without it, four runs in a row on 2026-11-17/18 skipped Ubuntu and nobody knew why.
-        try { Set-Content -LiteralPath $script:RebootFlagPath -Value (Get-Date -Format o) -Encoding ASCII } catch { }
+        # A pending reboot is not a failure: the flag makes remote-call.ps1 reboot and resume.
+        Set-RebootRequiredFlag
         return
     }
 
+    # No reboot pending, so WSL had every chance in this boot: the distro must exist now. Script 2
+    # (Claude Code in WSL) and the Cloudflare console rely on it. This used to be yellow text only,
+    # and step 0 exited 0 on a machine with no Ubuntu.
     if (-not (Test-WslDistroRegistered -DistroName $DistroName)) {
         Install-WslDistro -DistroName $DistroName | Out-Null
+    }
+    if (Test-WslDistroRegistered -DistroName $DistroName) {
+        Write-Host "WSL distro $DistroName is registered (verified)." -ForegroundColor Green
+    }
+    else {
+        Write-Host "WSL distro $DistroName is NOT registered after this run." -ForegroundColor Red
+        $script:Failures.Add("WSL distro $DistroName")
+    }
+}
+
+function Set-RebootRequiredFlag {
+    # remote-call.ps1 reads this, reboots and resumes the setup at logon (task PCSetup-resume).
+    # Without it, four runs in a row on 2026-11-17/18 skipped Ubuntu and nobody knew why - so a
+    # flag that could not be written is a failure, not an empty catch.
+    try { Set-Content -LiteralPath $script:RebootFlagPath -Value (Get-Date -Format o) -Encoding ASCII -ErrorAction Stop } catch { }
+    if (-not (Test-Path -LiteralPath $script:RebootFlagPath)) {
+        Write-Host "Could not write $($script:RebootFlagPath); the automatic reboot + resume will not happen." -ForegroundColor Red
+        $script:Failures.Add('reboot-required flag')
     }
 }
 
@@ -1302,6 +1360,11 @@ $script:Failures = New-Object System.Collections.Generic.List[string]
 $script:RebootFlagPath = Join-Path $env:ProgramData 'PCSetup\reboot-required.flag'
 $null = New-Item -ItemType Directory -Path (Split-Path -Parent $script:RebootFlagPath) -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $script:RebootFlagPath -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $script:RebootFlagPath) {
+    # A stale flag would make remote-call.ps1 reboot for nothing at the end of this run.
+    Write-Host "Could not remove the old $($script:RebootFlagPath)." -ForegroundColor Red
+    $script:Failures.Add('stale reboot-required flag')
+}
 
 Write-Host "Starting PCSetup prerequisite initialization..." -ForegroundColor Cyan
 # A click inside the window must not be able to pause an unattended run (QuickEdit selection
@@ -1472,40 +1535,63 @@ if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
     Refresh-SetupEnvironment
 }
 
-if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
-    throw 'Scoop is not available after installation.'
+# From here on one failed item never aborts the rest (convention 4): each is verified against the
+# real state and recorded in $script:Failures, and the script exits 1 listing them at the end.
+# The throws used to stop everything at the first hiccup - a Temurin download error left nvm,
+# Node, the .NET 3.5 collection and all of WSL undone, and script 3 then said "run step 0 first"
+# about a step 0 that had run. Only true dependencies are gated: nothing installs through Scoop
+# without Scoop, and Node needs nvm.
+$scoopReady = [bool](Get-Command scoop -ErrorAction SilentlyContinue)
+if (-not $scoopReady) {
+    Write-Host 'Scoop is not available after installation; every Scoop package below is skipped.' -ForegroundColor Red
+    $script:Failures.Add('Scoop')
 }
 
-$null = & scoop config aria2-enabled false
-Write-Host "Updating Scoop..." -ForegroundColor Cyan
-& scoop update
-if ($LASTEXITCODE -ne 0) {
-    throw 'Scoop update failed.'
-}
+if ($scoopReady) {
+    $null = & scoop config aria2-enabled false
+    Write-Host "Updating Scoop..." -ForegroundColor Cyan
+    & scoop update
+    if ($LASTEXITCODE -ne 0) {
+        # Not fatal for the installs below (they work from the buckets already on disk).
+        Write-Host 'Scoop update failed; continuing with the buckets already on disk.' -ForegroundColor Yellow
+        $script:Failures.Add('scoop update')
+    }
 
-if (-not (Invoke-Logged 'Git' { Install-ScoopPackage 'git' @('git') })) { throw 'Git Scoop install failed.' }
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw 'Git is not available after Scoop install.'
-}
+    if (-not (Invoke-Logged 'Git' { Install-ScoopPackage 'git' @('git') })) { $script:Failures.Add('Git (Scoop)') }
 
-foreach ($bucket in 'extras', 'versions', 'java', 'nerd-fonts') {
-    $buckets = & scoop bucket list 2>$null | Out-String
-    if ($buckets -notmatch "(?m)^\s*$bucket\s+") {
+    foreach ($bucket in 'extras', 'versions', 'java', 'nerd-fonts') {
+        $buckets = & scoop bucket list 2>$null | Out-String
+        if ($buckets -match "(?m)^\s*$bucket\s+") { continue }
         Write-Host "Adding Scoop bucket: $bucket" -ForegroundColor Cyan
         & scoop bucket add $bucket
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to add Scoop bucket: $bucket"
+        # Verify by listing again, not by the exit code.
+        if ((& scoop bucket list 2>$null | Out-String) -notmatch "(?m)^\s*$bucket\s+") {
+            Write-Host "Scoop bucket $bucket is not listed after 'scoop bucket add'." -ForegroundColor Red
+            $script:Failures.Add("Scoop bucket $bucket")
         }
+    }
+
+    foreach ($pkg in @(
+        @{ Name = '7-Zip'; Package = '7zip'; Commands = @('7z') },
+        @{ Name = 'GitHub CLI'; Package = 'gh'; Commands = @('gh') },
+        @{ Name = 'Python'; Package = 'python'; Commands = @('python') },
+        @{ Name = 'Temurin Java 17'; Package = 'temurin17-jdk'; Commands = @() },
+        @{ Name = 'Temurin Java 8'; Package = 'temurin8-jdk'; Commands = @() }
+    )) {
+        $p = $pkg
+        if (-not (Invoke-Logged $p.Name { Install-ScoopPackage $p.Package $p.Commands })) { $script:Failures.Add($p.Name) }
     }
 }
 
-if (-not (Invoke-Logged '7-Zip' { Install-ScoopPackage '7zip' @('7z') })) { throw '7-Zip Scoop install failed.' }
-if (-not (Invoke-Logged 'GitHub CLI' { Install-ScoopPackage 'gh' @('gh') })) { throw 'GitHub CLI Scoop install failed.' }
-if (-not (Invoke-Logged 'Python' { Install-ScoopPackage 'python' @('python') })) { throw 'Python Scoop install failed.' }
-
-if (-not (Install-FirstAvailableScoopPackage 'Visual C++ redistributables' @('vcredist-aio', 'vcredist2022', 'vcredist') @())) {
-    Install-WingetPackage 'Microsoft.VCRedist.2015+.x64' 'Visual C++ Redistributable x64' | Out-Null
-    Install-WingetPackage 'Microsoft.VCRedist.2015+.x86' 'Visual C++ Redistributable x86' | Out-Null
+# Visual C++: Scoop first, winget as the fallback; a failure means neither verified.
+$vcredistOk = $scoopReady -and (Install-FirstAvailableScoopPackage 'Visual C++ redistributables' @('vcredist-aio', 'vcredist2022', 'vcredist') @())
+if (-not $vcredistOk) {
+    foreach ($vc in @(
+        @{ Id = 'Microsoft.VCRedist.2015+.x64'; Name = 'Visual C++ Redistributable x64' },
+        @{ Id = 'Microsoft.VCRedist.2015+.x86'; Name = 'Visual C++ Redistributable x86' }
+    )) {
+        if (-not (Install-WingetPackage $vc.Id $vc.Name)) { $script:Failures.Add($vc.Name) }
+    }
 }
 
 foreach ($runtime in @(
@@ -1513,44 +1599,45 @@ foreach ($runtime in @(
     @{ Id = 'Microsoft.DotNet.DesktopRuntime.8'; Name = '.NET 8 Desktop Runtime' },
     @{ Id = 'Microsoft.DotNet.DesktopRuntime.9'; Name = '.NET 9 Desktop Runtime' }
 )) {
-    Install-WingetPackage $runtime.Id $runtime.Name | Out-Null
+    if ($env:PCSETUP_CI -eq '1' -and -not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        # Server Core has no App Installer and it cannot be added: nothing can install these there.
+        Write-Host "SKIP: CI mode - $($runtime.Name) needs winget, which Server Core cannot have." -ForegroundColor Yellow
+        continue
+    }
+    if (-not (Install-WingetPackage $runtime.Id $runtime.Name)) { $script:Failures.Add($runtime.Name) }
 }
 
-if (-not (Invoke-Logged 'Temurin Java 17' { Install-ScoopPackage 'temurin17-jdk' @() })) { throw 'Temurin Java 17 Scoop install failed.' }
-if (-not (Invoke-Logged 'Temurin Java 8' { Install-ScoopPackage 'temurin8-jdk' @() })) { throw 'Temurin Java 8 Scoop install failed.' }
-
-if (-not (Invoke-Logged 'nvm' { Install-ScoopPackage 'nvm' @('nvm') })) { throw 'nvm Scoop install failed.' }
-Refresh-SetupEnvironment
-
-if (-not (Get-Command nvm -ErrorAction SilentlyContinue)) {
-    throw 'nvm is not available after Scoop install.'
+$nodeReady = $false
+if ($scoopReady -and (Invoke-Logged 'nvm' { Install-ScoopPackage 'nvm' @('nvm') })) {
+    Refresh-SetupEnvironment
+    Write-Host "Installing/checking Node.js LTS via nvm..." -ForegroundColor Cyan
+    & nvm install lts
+    Refresh-SetupEnvironment
+    Write-Host "Activating Node.js LTS via nvm..." -ForegroundColor Cyan
+    & nvm use lts
+    Refresh-SetupEnvironment
+    # Verify what scripts 3 and later rely on rather than nvm's exit codes. nvm 2.0 (scoop main
+    # bucket since September 2026) is shim-based and has no npm.cmd on PATH; asking for "npm"
+    # lets PATHEXT pick the .exe shim or 1.x's .cmd - asking for npm.cmd failed every fresh
+    # install the day the bucket moved to 2.0.
+    $nodeVersion = ''
+    if (Get-Command node -ErrorAction SilentlyContinue) { $nodeVersion = [string](& node --version 2>$null) }
+    if ($nodeVersion -notmatch '^v\d+') {
+        Write-Host 'node does not run after nvm install/use lts.' -ForegroundColor Red
+        $script:Failures.Add('Node.js LTS (nvm)')
+    }
+    elseif (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        Write-Host 'npm is not on PATH after nvm use lts.' -ForegroundColor Red
+        $script:Failures.Add('npm (nvm)')
+    }
+    else {
+        $nodeReady = $true
+        Write-Host ("Node.js {0}; npm resolved to {1}" -f $nodeVersion.Trim(), (Get-Command npm).Source) -ForegroundColor Green
+    }
 }
-
-Write-Host "Installing/checking Node.js LTS via nvm..." -ForegroundColor Cyan
-& nvm install lts
-if ($LASTEXITCODE -ne 0) {
-    throw 'Node.js LTS install via nvm failed.'
+elseif ($scoopReady) {
+    $script:Failures.Add('nvm')
 }
-Refresh-SetupEnvironment
-Write-Host "Activating Node.js LTS via nvm..." -ForegroundColor Cyan
-& nvm use lts
-if ($LASTEXITCODE -ne 0) {
-    throw 'Node.js LTS activation via nvm failed.'
-}
-Refresh-SetupEnvironment
-
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    throw 'node is not available after nvm use lts.'
-}
-
-# nvm 2.0 (scoop main bucket since September 2026) is shim-based: node/npm/npx are Zig-built
-# npm.exe-style shims in scoop\persist\nvm\.nodejs, and there is no npm.cmd anywhere on PATH.
-# nvm 1.x had npm.cmd inside the NVM_SYMLINK folder. Asking for "npm" lets PATHEXT pick either;
-# asking for npm.cmd failed every fresh install the day the bucket moved to 2.0.
-if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-    throw 'npm is not available after nvm use lts.'
-}
-Write-Host ("npm resolved to {0}" -f (Get-Command npm).Source) -ForegroundColor Green
 
 # Collect the .NET Framework 3.5 enable started at the top. If DISM is still busy, the status
 # line attaches to it here and this is where the wait shows; if it already finished, only the

@@ -33,11 +33,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo $ErrorActionPreference = 'Continue'
 >>"%SCRIPT%" echo $failures = New-Object System.Collections.ArrayList
 >>"%SCRIPT%" echo $notes = New-Object System.Collections.ArrayList
->>"%SCRIPT%" echo $logDir = Join-Path $env:LOCALAPPDATA 'PCSetup'
->>"%SCRIPT%" echo New-Item -ItemType Directory -Path $logDir -Force ^| Out-Null
->>"%SCRIPT%" echo $logPath = Join-Path $logDir 'update-all.log'
->>"%SCRIPT%" echo # The window closes on its own when done, so the transcript is the only durable record.
->>"%SCRIPT%" echo try { Start-Transcript -Path $logPath -Append ^| Out-Null } catch { Write-Host "Transcript unavailable: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo # The window closes on its own when done, so the transcript is the only durable record. Same
+>>"%SCRIPT%" echo # place and helper as every setup script (C:\PCSetup-logs, update-all-^<stamp^>.log) - it used
+>>"%SCRIPT%" echo # to keep its own transcript in %%LOCALAPPDATA%%\PCSetup, where nobody looked for it.
+>>"%SCRIPT%" echo if (-not $env:PCSETUP_LOG) { $env:PCSETUP_LOG = Join-Path $env:SystemDrive ('PCSetup-logs\update-all-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log') }
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
+>>"%SCRIPT%" echo $logPath = $env:PCSETUP_LOG
 >>"%SCRIPT%" echo $started = Get-Date
 >>"%SCRIPT%" echo Write-Host "Starting update-all at $started" -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host "Log: $logPath" -ForegroundColor DarkGray
@@ -65,7 +66,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # removed upstream (nothing to update to), and a held package is held on purpose.
 >>"%SCRIPT%" echo function Get-ScoopOutdated { @(scoop status 6^>$null ^| Where-Object { $_.'Latest Version' -and ($_.Info -notmatch 'Held') }) }
 >>"%SCRIPT%" echo Write-Section "Scoop"
->>"%SCRIPT%" echo if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { Add-Note "Scoop not installed; skipping (0-init-prereqs.bat installs it)." }
+>>"%SCRIPT%" echo # A missing package manager is a failure, not a note: everything it owns went un-updated.
+>>"%SCRIPT%" echo if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { Add-Failure "Scoop is not installed - run 0-init-prereqs.bat; nothing Scoop owns was updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         scoop update 2^>^&1 ^| Out-Host
@@ -123,10 +125,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo function Get-WingetOutdated {
 >>"%SCRIPT%" echo     $lines = @(^& winget upgrade --accept-source-agreements 2^>$null)
 >>"%SCRIPT%" echo     $rows = ConvertFrom-WingetTable $lines
+>>"%SCRIPT%" echo     # No table header and no "nothing to upgrade" message means the output could not be read
+>>"%SCRIPT%" echo     # (another display language, a winget error): that must not pass as "everything up to date".
+>>"%SCRIPT%" echo     $text = $lines -join ' '
+>>"%SCRIPT%" echo     if (@($rows).Count -eq 0 -and $text -notmatch 'Name\s+Id\s+Version' -and $text -notmatch 'No installed package^|No available upgrade^|No applicable upgrade') { throw "could not read the 'winget upgrade' output (no Name/Id/Version table)" }
 >>"%SCRIPT%" echo     return @($rows)
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Section "winget"
->>"%SCRIPT%" echo if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Add-Note "winget not available; skipping." }
+>>"%SCRIPT%" echo if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Add-Failure "winget is not available (App Installer); nothing winget owns was updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         $outdated = @(Get-WingetOutdated)
@@ -161,10 +167,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # the character so no pipe literal has to survive CMD's parser on the way into this file.
 >>"%SCRIPT%" echo function Get-ChocoOutdated {
 >>"%SCRIPT%" echo     $rows = @(^& choco outdated --limit-output 2^>$null)
+>>"%SCRIPT%" echo     # 0 = nothing outdated, 2 = outdated found (enhanced exit codes); anything else is an error
+>>"%SCRIPT%" echo     # that used to read as "everything up to date".
+>>"%SCRIPT%" echo     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "choco outdated failed (exit $LASTEXITCODE)" }
 >>"%SCRIPT%" echo     @($rows ^| ForEach-Object { $parts = $_.Split([char]124); if ($parts.Count -ge 4 -and $parts[3] -eq 'false') { $parts[0] } })
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Section "Chocolatey"
->>"%SCRIPT%" echo if (-not (Get-Command choco -ErrorAction SilentlyContinue)) { Add-Note "Chocolatey not installed; skipping (0-init-prereqs.bat installs it)." }
+>>"%SCRIPT%" echo if (-not (Get-Command choco -ErrorAction SilentlyContinue)) { Add-Failure "Chocolatey is not installed - run 0-init-prereqs.bat; nothing Chocolatey owns was updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         $before = Get-ChocoOutdated
@@ -184,13 +193,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # of a CLI would never arrive. Each outdated package is reinstalled at @latest instead.
 >>"%SCRIPT%" echo function Get-NpmOutdated {
 >>"%SCRIPT%" echo     $json = (^& cmd.exe /c "npm outdated -g --json" 2^>$null ^| Out-String).Trim()
+>>"%SCRIPT%" echo     # Empty output = nothing outdated. Output that is not JSON is an npm error, not "up to date".
 >>"%SCRIPT%" echo     if (-not $json) { return @() }
->>"%SCRIPT%" echo     try { $obj = $json ^| ConvertFrom-Json } catch { return @() }
+>>"%SCRIPT%" echo     try { $obj = $json ^| ConvertFrom-Json } catch { throw "could not read 'npm outdated -g --json': $($json.Substring(0, [Math]::Min(200, $json.Length)))" }
 >>"%SCRIPT%" echo     @($obj.PSObject.Properties ^| Where-Object { $_.Value.current -ne $_.Value.latest } ^| ForEach-Object { $_.Name })
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Section "npm global packages"
 >>"%SCRIPT%" echo Refresh-SetupEnvironment
->>"%SCRIPT%" echo if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Add-Note "npm not installed; skipping (0-init-prereqs.bat installs nvm and Node)." }
+>>"%SCRIPT%" echo if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Add-Failure "npm is not installed - run 0-init-prereqs.bat; the npm CLIs were not updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         $before = Get-NpmOutdated
@@ -223,7 +233,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Section "Patch My PC (sweep for direct-download apps)"
 >>"%SCRIPT%" echo $patchMyPc = Resolve-PatchMyPC
->>"%SCRIPT%" echo if (-not $patchMyPc) { Add-Note "Patch My PC not installed; skipping the sweep (2-setup-windows.bat installs it)." }
+>>"%SCRIPT%" echo if (-not $patchMyPc) { Add-Failure "Patch My PC is not installed - run 2-setup-windows.bat; the direct-download apps were not updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         Write-Host "Running Patch My PC silently: $patchMyPc /s" -ForegroundColor Cyan
@@ -259,7 +269,7 @@ if %UPDATE_EXIT% neq 0 (
     echo.
     echo update-all failed with exit code %UPDATE_EXIT%.
     echo Generated script: %SCRIPT%
-    echo Log: %LOCALAPPDATA%\PCSetup\update-all.log
+    echo Log: %SystemDrive%\PCSetup-logs\update-all-*.log
 ) else (
     del "%SCRIPT%" >nul 2>&1
 )

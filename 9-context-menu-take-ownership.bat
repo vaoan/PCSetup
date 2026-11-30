@@ -45,7 +45,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     return $v
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo function Remove-HkcrKey([string]$subKey) {
->>"%SCRIPT%" echo     try { [Microsoft.Win32.Registry]::ClassesRoot.DeleteSubKeyTree($subKey, $false) } catch { }
+>>"%SCRIPT%" echo     try { [Microsoft.Win32.Registry]::ClassesRoot.DeleteSubKeyTree($subKey, $false) } catch { Write-Host "  remove $subKey : $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     $left = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey($subKey)
+>>"%SCRIPT%" echo     if ($left) { $left.Close(); Write-Host "  HKCR\$subKey could not be removed" -ForegroundColor Red; Add-Failure "remove $subKey" }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Enabling Long Paths support..." -ForegroundColor Cyan
@@ -65,8 +67,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $null = Set-HkcrValue "$key\command" '' $command
 >>"%SCRIPT%" echo     $null = Set-HkcrValue "$key\command" 'IsolatedCommand' $command
 >>"%SCRIPT%" echo     $back = Get-HkcrValue "$key\command" ''
+>>"%SCRIPT%" echo     # Every value read back, not only the command: HasLUAShield (the shield, i.e. elevation),
+>>"%SCRIPT%" echo     # AppliesTo (the system-folder exclusion) and IsolatedCommand were written unchecked before.
+>>"%SCRIPT%" echo     $bad = @()
+>>"%SCRIPT%" echo     foreach ($n in $values.Keys) { if ((Get-HkcrValue $key $n) -ne $values[$n]) { $bad += $(if ($n) { $n } else { '(default)' }) } }
+>>"%SCRIPT%" echo     if ((Get-HkcrValue "$key\command" 'IsolatedCommand') -ne $command) { $bad += 'IsolatedCommand' }
 >>"%SCRIPT%" echo     if ($back -ne $command) { Write-Host "  $key\command did not persist intact" -ForegroundColor Red; Add-Failure "$key\command" }
 >>"%SCRIPT%" echo     elseif ($back -notmatch 'icacls') { Write-Host "  $key\command is missing the icacls half" -ForegroundColor Red; Add-Failure "$key\command" }
+>>"%SCRIPT%" echo     elseif ($bad.Count -gt 0) { Write-Host "  HKCR\$key values did not persist: $($bad -join ', ')" -ForegroundColor Red; Add-Failure "$key values" }
 >>"%SCRIPT%" echo     else { Write-Host "  HKCR\$key OK" -ForegroundColor Green }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.

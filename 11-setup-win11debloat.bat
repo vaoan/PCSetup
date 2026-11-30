@@ -35,7 +35,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     # ,@() keeps an EMPTY result an array. A bare @() is unrolled to $null on return, which the
 >>"%SCRIPT%" echo     # caller read as "Get-AppxPackage unavailable" - so every run after a successful debloat
 >>"%SCRIPT%" echo     # failed (2026-11-19).
->>"%SCRIPT%" echo     return ,@(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue ^| Where-Object { $targets -contains $_.Name } ^| ForEach-Object { $_.Name } ^| Select-Object -Unique)
+>>"%SCRIPT%" echo     # Provisioned copies count too: a surviving one comes back for every new account, and it was
+>>"%SCRIPT%" echo     # removed below but never checked.
+>>"%SCRIPT%" echo     $installed = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue ^| Where-Object { $targets -contains $_.Name } ^| ForEach-Object { $_.Name })
+>>"%SCRIPT%" echo     $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue ^| Where-Object { $targets -contains $_.DisplayName } ^| ForEach-Object { $_.DisplayName + ' (provisioned)' })
+>>"%SCRIPT%" echo     return ,@($installed + $provisioned ^| Select-Object -Unique)
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $before = Get-RemainingTargets
@@ -49,8 +53,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo . "%~dp0sources\win11debloat.ps1"
 >>"%SCRIPT%" echo $root = Get-Win11Debloat
 >>"%SCRIPT%" echo if (-not $root) { Write-Host "Could not download Win11Debloat from GitHub (3 attempts); nothing was changed." -ForegroundColor Red; exit 1 }
->>"%SCRIPT%" echo Write-Host "Running Win11Debloat defaults (RunDefaults + Silent)..." -ForegroundColor Cyan
->>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments @('-RunDefaults') -Label 'Win11Debloat defaults'
+>>"%SCRIPT%" echo # The defaults are passed one by one instead of -RunDefaults, WITHOUT the Windows AI options:
+>>"%SCRIPT%" echo # those belong to 99-remove-windows-ai.bat ($Win11DebloatAiOptions in the helper). -RunDefaults
+>>"%SCRIPT%" echo # includes Copilot, Recall, Click to Do and the AI service, so both scripts applied them.
+>>"%SCRIPT%" echo # The app half of Win11Debloat's default mode is its default app list, passed as RemoveApps + Apps=Default.
+>>"%SCRIPT%" echo $defaults = @(Get-Win11DebloatDefaultFeatures -Root $root ^| Where-Object { $Win11DebloatAiOptions -notcontains $_ })
+>>"%SCRIPT%" echo $defaultArgs = @()
+>>"%SCRIPT%" echo foreach ($d in $defaults) { $defaultArgs += "-$d" }
+>>"%SCRIPT%" echo $defaultArgs += @('-RemoveApps', '-Apps', 'Default')
+>>"%SCRIPT%" echo Write-Host "Running Win11Debloat defaults (AI options left to script 99): $($defaults -join ', ')" -ForegroundColor Cyan
+>>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments $defaultArgs -Label 'Win11Debloat defaults'
 >>"%SCRIPT%" echo # Our app list needs a SECOND pass. With -RunDefaults, Win11Debloat's Show-CliDefaultModeOptions
 >>"%SCRIPT%" echo # overwrites -Apps with 'Default' (Add-Parameter replaces the value), so the list passed alongside
 >>"%SCRIPT%" echo # it was silently ignored: on 2026-11-18 Photos, Camera, Media Player and Phone Link survived
@@ -77,8 +89,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Get-AppxPackage -AllUsers Microsoft.OneDrive -ErrorAction SilentlyContinue ^| Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive'
->>"%SCRIPT%" echo if (-not (Test-Path $policyPath)) { New-Item -Path $policyPath -Force ^| Out-Null }
->>"%SCRIPT%" echo New-ItemProperty -Path $policyPath -Name 'DisableFileSyncNGSC' -PropertyType DWord -Value 1 -Force ^| Out-Null
+>>"%SCRIPT%" echo try { if (-not (Test-Path $policyPath)) { New-Item -Path $policyPath -Force -ErrorAction Stop ^| Out-Null }; New-ItemProperty -Path $policyPath -Name 'DisableFileSyncNGSC' -PropertyType DWord -Value 1 -Force -ErrorAction Stop ^| Out-Null } catch { Write-Host "OneDrive policy: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo if ((Get-ItemProperty -Path $policyPath -Name 'DisableFileSyncNGSC' -ErrorAction SilentlyContinue).DisableFileSyncNGSC -ne 1) { Write-Host "DisableFileSyncNGSC did not persist; OneDrive can reinstall itself." -ForegroundColor Red; Add-Failure 'OneDrive reinstall policy' }
 >>"%SCRIPT%" echo foreach ($runPath in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run')) {
 >>"%SCRIPT%" echo     Remove-ItemProperty -Path $runPath -Name 'OneDrive' -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo     # A new account also gets 'OneDriveSetup = OneDriveSetup.exe /thfirstsetup', which reinstalls
@@ -94,8 +106,17 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Start-Sleep -Seconds ^2
 >>"%SCRIPT%" echo Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' -Recurse -Force -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' -Recurse -Force -ErrorAction SilentlyContinue
->>"%SCRIPT%" echo foreach ($folder in @("$env:UserProfile\OneDrive", "$env:LocalAppData\Microsoft\OneDrive", "$env:ProgramData\Microsoft OneDrive", "$env:SystemDrive\OneDriveTemp")) {
->>"%SCRIPT%" echo     if (Test-Path $folder) { Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo # The program's own folders go; %%UserProfile%%\OneDrive is the user's synced files, so it goes
+>>"%SCRIPT%" echo # only when it holds no file at all (a fresh account's empty placeholder). It was deleted with
+>>"%SCRIPT%" echo # -Recurse -Force whatever was in it, and nothing checked any of these.
+>>"%SCRIPT%" echo foreach ($folder in @("$env:LocalAppData\Microsoft\OneDrive", "$env:ProgramData\Microsoft OneDrive", "$env:SystemDrive\OneDriveTemp")) {
+>>"%SCRIPT%" echo     if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo     if (Test-Path -LiteralPath $folder) { Write-Host "Could not remove $folder" -ForegroundColor Red; Add-Failure "OneDrive leftover $folder" }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $userOneDrive = Join-Path $env:UserProfile 'OneDrive'
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath $userOneDrive) {
+>>"%SCRIPT%" echo     if (Get-ChildItem -LiteralPath $userOneDrive -Recurse -Force -File -ErrorAction SilentlyContinue ^| Select-Object -First 1) { Write-Host "$userOneDrive holds files; kept (they are yours)." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     else { Remove-Item -LiteralPath $userOneDrive -Recurse -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $userOneDrive) { Write-Host "Could not remove the empty $userOneDrive" -ForegroundColor Red; Add-Failure 'empty OneDrive folder' } }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Start-Sleep -Seconds ^1
 >>"%SCRIPT%" echo if (-not (Get-Process explorer -ErrorAction SilentlyContinue) -and (Test-Path "$env:SystemRoot\explorer.exe")) { Start-Process explorer.exe }
@@ -106,17 +127,27 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Target apps still present: $(if ($after.Count) { $after -join ', ' } else { 'none' })" -ForegroundColor Cyan
 >>"%SCRIPT%" echo if ($after.Count -gt 0) { Write-Host "Some apps survived removal - they are often reprovisioned until the next reboot." -ForegroundColor Yellow; foreach ($a in $after) { Add-Failure $a } }
 >>"%SCRIPT%" echo if (Test-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe')) { Write-Host "OneDrive.exe is still present." -ForegroundColor Yellow; Add-Failure 'OneDrive' }
->>"%SCRIPT%" echo $odRun = @((Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties ^| Where-Object { $_.Name -notlike 'PS*' -and [string]$_.Value -match 'OneDrive(Setup)?\.exe' })
->>"%SCRIPT%" echo if ($odRun.Count -gt 0) { Write-Host "OneDrive still starts at sign-in: $($odRun[0].Name)" -ForegroundColor Yellow; Add-Failure 'OneDrive Run entry' }
->>"%SCRIPT%" echo # Win11Debloat exits 0 whatever happened: check every default option against its .reg file.
->>"%SCRIPT%" echo $defaults = @(Get-Win11DebloatDefaultFeatures -Root $root)
+>>"%SCRIPT%" echo # Both Run keys, not only HKCU: the HKLM entries were removed above and never checked.
+>>"%SCRIPT%" echo foreach ($runPath in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run')) {
+>>"%SCRIPT%" echo     $odRun = @((Get-ItemProperty -Path $runPath -ErrorAction SilentlyContinue).PSObject.Properties ^| Where-Object { $_.Name -notlike 'PS*' -and [string]$_.Value -match 'OneDrive(Setup)?\.exe' })
+>>"%SCRIPT%" echo     if ($odRun.Count -gt 0) { Write-Host "OneDrive still starts at sign-in ($runPath): $($odRun[0].Name)" -ForegroundColor Red; Add-Failure "OneDrive Run entry $runPath" }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $odTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue ^| Where-Object { $_.TaskName -like 'OneDrive*' } ^| ForEach-Object { $_.TaskName })
+>>"%SCRIPT%" echo if ($odTasks.Count -gt 0) { Write-Host "OneDrive scheduled tasks remain: $($odTasks -join ', ')" -ForegroundColor Red; Add-Failure 'OneDrive scheduled tasks' }
+>>"%SCRIPT%" echo foreach ($nsKey in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}')) {
+>>"%SCRIPT%" echo     if (Test-Path -LiteralPath $nsKey) { Write-Host "OneDrive is still in the Explorer navigation pane: $nsKey" -ForegroundColor Red; Add-Failure 'OneDrive navigation pane entry' }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Win11Debloat exits 0 whatever happened: check every default option against its .reg file,
+>>"%SCRIPT%" echo # and name the ones it applies without one instead of counting them as verified.
 >>"%SCRIPT%" echo $mismatch = @(Test-Win11DebloatFeature -Root $root -FeatureId $defaults)
+>>"%SCRIPT%" echo $unchecked = @(Get-Win11DebloatUncheckedFeature -Root $root -FeatureId $defaults)
 >>"%SCRIPT%" echo if ($mismatch.Count -gt 0) {
->>"%SCRIPT%" echo     Write-Host "Win11Debloat defaults that did not apply:" -ForegroundColor Yellow
->>"%SCRIPT%" echo     foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     Write-Host "Win11Debloat defaults that did not apply:" -ForegroundColor Red
+>>"%SCRIPT%" echo     foreach ($m in $mismatch) { Write-Host "  $m" -ForegroundColor Red }
 >>"%SCRIPT%" echo     Add-Failure 'Win11Debloat defaults'
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo else { Write-Host "Win11Debloat defaults verified in the registry: $($defaults.Count) options." -ForegroundColor Green }
+>>"%SCRIPT%" echo else { Write-Host "Win11Debloat defaults verified in the registry: $($defaults.Count - $unchecked.Count) of $($defaults.Count) options." -ForegroundColor Green }
+>>"%SCRIPT%" echo if ($unchecked.Count -gt 0) { Write-Host "  Applied without a registry trace, so not checkable this way: $($unchecked -join ', ')" -ForegroundColor DarkGray }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {
 >>"%SCRIPT%" echo     Write-Host "Debloat finished with leftovers: $($failures -join ', ')" -ForegroundColor Red

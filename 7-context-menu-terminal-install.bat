@@ -40,15 +40,17 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo function Remove-ShellEntry([string]$root, [string]$key) {
 >>"%SCRIPT%" echo     $base = "HKCR:\$root\shell\$key"
 >>"%SCRIPT%" echo     if (Test-Path $base) { Remove-Item $base -Recurse -Force -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo     if (Test-Path $base) { Write-Host "  $root\$key could not be removed" -ForegroundColor Red; Add-Failure "remove $root\$key" }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $roots = @('Directory\Background', 'Directory', 'Drive')
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Enabling classic context menu (always show full menu)..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo $classicKey = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
->>"%SCRIPT%" echo New-Item -Path $classicKey -Force ^| Out-Null
->>"%SCRIPT%" echo Set-ItemProperty -Path $classicKey -Name '(default)' -Value '' -Force
->>"%SCRIPT%" echo if (-not (Test-Path $classicKey)) { Write-Host "Classic context menu key missing." -ForegroundColor Red; Add-Failure 'classic context menu' }
+>>"%SCRIPT%" echo try { New-Item -Path $classicKey -Force -ErrorAction Stop ^| Out-Null; Set-ItemProperty -Path $classicKey -Name '(default)' -Value '' -Force -ErrorAction Stop } catch { Write-Host "Classic context menu: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo # The empty (default) VALUE is what switches the full menu on; the key alone does nothing.
+>>"%SCRIPT%" echo $classicValue = (Get-ItemProperty -Path $classicKey -Name '(default)' -ErrorAction SilentlyContinue)
+>>"%SCRIPT%" echo if ($null -eq $classicValue -or $classicValue.'(default)' -ne '') { Write-Host "Classic context menu value is not set." -ForegroundColor Red; Add-Failure 'classic context menu' }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Adding 'Open in Terminal as Administrator'..." -ForegroundColor Cyan
 :: %%V (not %V) so CMD emits a literal %V for Explorer to substitute. Inside a PowerShell
@@ -82,7 +84,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $gitCommand = 'powershell -WindowStyle Hidden -Command "Start-Process ''' + $gitBash + ''' -ArgumentList ''--cd=""%%V""'' -Verb RunAs"'
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Set-ShellEntry $r 'OpenGitBashAdmin' 'Open Git Bash here as Administrator' $gitBash $gitCommand }
 >>"%SCRIPT%" echo } else {
->>"%SCRIPT%" echo     Write-Host "git-bash.exe not found; skipping the Git Bash entry." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     # Git is 0-init-prereqs.bat's job; this script does not install it, it says so.
+>>"%SCRIPT%" echo     Write-Host "git-bash.exe not found - run 0-init-prereqs.bat; the Git Bash entry was NOT added." -ForegroundColor Red
+>>"%SCRIPT%" echo     Add-Failure 'Git Bash entry (git-bash.exe missing - run 0-init-prereqs.bat)'
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Remove-ShellEntry $r 'OpenGitBashAdmin' }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
@@ -98,7 +102,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $wezCommand = 'powershell -WindowStyle Hidden -Command "Start-Process ''' + $wezTerm + ''' -ArgumentList ''start'',''--no-auto-connect'',''--cwd'',''%%V'' -Verb RunAs"'
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Set-ShellEntry $r 'OpenWezTermAdmin' 'Open in WezTerm as Administrator' $wezTerm $wezCommand }
 >>"%SCRIPT%" echo } else {
->>"%SCRIPT%" echo     Write-Host "wezterm-gui.exe not found; skipping the WezTerm entry." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     # WezTerm is 2-setup-windows.bat's job. In the CI container script 2 does not run (no winget on
+>>"%SCRIPT%" echo     # Server Core), so there it is expected to be absent; anywhere else it is a failure.
+>>"%SCRIPT%" echo     if ($env:PCSETUP_CI -eq '1') { Write-Host "wezterm-gui.exe not found (CI: script 2 does not run here); no WezTerm entry." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     else { Write-Host "wezterm-gui.exe not found - run 2-setup-windows.bat; the WezTerm entry was NOT added." -ForegroundColor Red; Add-Failure 'WezTerm entry (WezTerm missing - run 2-setup-windows.bat)' }
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Remove-ShellEntry $r 'OpenWezTermAdmin' }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.

@@ -31,6 +31,18 @@ param(
     [switch]$SkipWhenNoToken
 )
 
+# Auto-elevate to Administrator (C:\MINION is created at the drive root). After param(), which
+# must be the first statement; bound parameters are forwarded to the elevated copy.
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $forward = foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+        if ($kv.Value -is [switch]) { if ($kv.Value.IsPresent) { "-$($kv.Key)" } }
+        elseif ($kv.Value -is [array]) { "-$($kv.Key)"; "`"$($kv.Value -join ',')`"" }
+        else { "-$($kv.Key)"; "`"$($kv.Value)`"" }
+    }
+    Start-Process PowerShell -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"") + @($forward)) -Verb RunAs
+    exit
+}
+
 if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'start-log.ps1')) { . (Join-Path $PSScriptRoot 'start-log.ps1') }
 $ErrorActionPreference = 'Continue'
 
@@ -38,8 +50,11 @@ $docs = [Environment]::GetFolderPath('MyDocuments')
 $ffxiv = Join-Path $docs 'Juegos\FFXIV'
 # The profile launchers (<profile>.lnk, made by Profiles\New-ProfileShortcut.ps1) run
 # cmd /c "%PCSETUP_DOCUMENTS%\Juegos\FFXIV\Profiles\<name>\Launcher.bat": no account name in them.
-if ([Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User') -ne $docs.TrimEnd('\')) {
-    [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $docs.TrimEnd('\'), 'User')
+# PCSETUP_DOCUMENTS belongs to 5-move-profile-folders.bat (it sets it on every run, moved or not);
+# this script only checks it, and the restore still runs so the files are not held hostage by it.
+$script:docsVarWrong = ([Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User') -ne $docs.TrimEnd('\'))
+if ($script:docsVarWrong) {
+    Write-Host "PCSETUP_DOCUMENTS is not $($docs.TrimEnd('\')); the profile launchers will not start until 5-move-profile-folders.bat is run." -ForegroundColor Red
 }
 $repos = @(
     @{ Name = 'Profiles';    Branch = 'main';   Dest = (Join-Path $ffxiv 'Profiles') },
@@ -69,7 +84,7 @@ function Get-GhToken {
     return $null
 }
 
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Host 'git is not installed.' -ForegroundColor Red; exit 1 }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Host 'git is not installed - run 0-init-prereqs.bat first.' -ForegroundColor Red; exit 1 }
 $token = Get-GhToken
 if (-not $token) {
     if ($SkipWhenNoToken) { Write-Host 'SKIP: no GH_TOKEN in any <drive>:\secrets.txt / .secrets - FFXIV profiles not restored.' -ForegroundColor Yellow; exit 0 }
@@ -103,9 +118,16 @@ function Restore-PluginRepos {
     if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command gh -ErrorAction SilentlyContinue)) {
         # GH_TOKEN (this run's own-account key) is what sync-secrets.mjs authenticates gh with.
         & node $sync 2>&1 | ForEach-Object { Write-Host "    $_" }
-        if ($LASTEXITCODE -ne 0) { Write-Host "  key sync failed (exit $LASTEXITCODE); using the existing .secrets if any" -ForegroundColor Yellow }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "  key sync failed (exit $LASTEXITCODE); using the existing .secrets if any" -ForegroundColor Red
+            $null = $failures.Add('plugin key sync')
+        }
     }
-    else { Write-Host '  node or gh missing; using the existing .secrets if any' -ForegroundColor Yellow }
+    else {
+        # Not this script's job to install them: node and gh come from 0-init-prereqs.bat.
+        Write-Host '  node or gh missing - run 0-init-prereqs.bat; using the existing .secrets if any' -ForegroundColor Red
+        $null = $failures.Add('plugin key sync (node/gh missing)')
+    }
     $keys = @{}
     if (Test-Path -LiteralPath $keysFile) {
         foreach ($l in Get-Content -LiteralPath $keysFile) { if ($l -match '^\s*([A-Z0-9_]+)\s*=\s*(.+?)\s*$') { $keys[$Matches[1]] = $Matches[2] } }
@@ -160,8 +182,20 @@ function Restore-PluginRepos {
                 if ($remotes -notcontains 'fork') { & git -C $dest remote rename origin fork 2>$null }
                 if (@(& git -C $dest remote 2>$null) -contains 'origin') { & git -C $dest remote set-url origin $e.upstream } else { & git -C $dest remote add origin $e.upstream }
             }
-            $code = Invoke-Git @('-C', $dest, 'fetch', '--quiet', '--tags', 'origin')
-            if ($code -ne 0) { Write-Host "    upstream fetch failed (exit $code)" -ForegroundColor Yellow }
+            # Verify the layout instead of trusting the three git calls above.
+            $o = (& git -C $dest remote get-url origin 2>$null)
+            $f = (& git -C $dest remote get-url fork 2>$null)
+            if (($o -replace '\.git$', '') -ine ([string]$e.upstream -replace '\.git$', '') -or ($f -replace '\.git$', '') -ine ($e.url -replace '\.git$', '')) {
+                Write-Host "    FAILED: remotes are not origin = upstream, fork = ours" -ForegroundColor Red
+                $null = $failures.Add("$($e.folder) remotes")
+            }
+            # --no-recurse-submodules: this fetch exists for the upstream refs (ForkWatch). With the
+            # default on-demand recursion git also fetched the submodule commits upstream points at,
+            # and a fork whose submodule remote lacks one failed the whole step with
+            # "upload-pack: not our ref <sha>" (2026-11-30) - a normal fork divergence, not a broken
+            # restore. The checked-out submodules are restored on their own just below.
+            $code = Invoke-Git @('-C', $dest, 'fetch', '--quiet', '--tags', '--no-recurse-submodules', 'origin')
+            if ($code -ne 0) { Write-Host "    upstream fetch failed (exit $code)" -ForegroundColor Red; $null = $failures.Add("$($e.folder) upstream fetch") }
         }
         # ECommons, PunishLib, the own shared libraries...: without them nothing builds (CS0246, 2026-11-20).
         # The -c credential helper reaches the submodule clones too, so private ones use the same key.
@@ -171,9 +205,16 @@ function Restore-PluginRepos {
         }
         # Pushes from this clone then use the same key; its output names the account, so it stays out of the log.
         if (Test-Path -LiteralPath $setRepoKey) {
-            try { & $setRepoKey -Repo $dest -Key $e.key *> $null; Write-Host "    OK, tied to key $($e.key)" -ForegroundColor Green }
-            catch { Write-Host "    cloned, but Set-RepoKey failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+            # Output discarded (it names the account), but the result is checked: "OK" used to be
+            # printed whatever Set-RepoKey did.
+            $global:LASTEXITCODE = 0
+            $keyOk = $true
+            try { & $setRepoKey -Repo $dest -Key $e.key *> $null; if (-not $? -or $LASTEXITCODE -ne 0) { $keyOk = $false } }
+            catch { $keyOk = $false }
+            if ($keyOk) { Write-Host "    OK, tied to key $($e.key)" -ForegroundColor Green }
+            else { Write-Host "    cloned, but Set-RepoKey failed - pushes from it will not use key $($e.key)" -ForegroundColor Red; $null = $failures.Add("$($e.folder) key") }
         }
+        else { Write-Host "    FAILED: $setRepoKey is missing" -ForegroundColor Red; $null = $failures.Add("$($e.folder) key") }
     }
     Remove-Variable keys
     Restore-DevPluginDlls
@@ -218,12 +259,16 @@ function Restore-DevPluginDlls {
                     $dir = Split-Path -Parent $dll
                     $null = New-Item -ItemType Directory -Force -Path $dir
                     [IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, $dir)
-                    Write-Host "    $name : extracted from $($zip.FullName)" -ForegroundColor Green
-                    $count.Placed++
                 }
-                catch { Write-Host "    $name : extract failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+                catch { Write-Host "    $name : extract failed: $($_.Exception.Message)" -ForegroundColor Red }
+                # Verify the DLL Dalamud will load is there, not that the extract call returned.
+                if (Test-Path -LiteralPath $dll) { Write-Host "    $name : extracted from $($zip.FullName)" -ForegroundColor Green; $count.Placed++ }
+                else { Write-Host "    $name : $dll is still missing after the extract" -ForegroundColor Red; $null = $failures.Add("dev plugin $name") }
             }
-            else { Write-Host "    $name : no DLL and no prebuilt zip (build it from its repo)" -ForegroundColor Yellow }
+            else {
+                Write-Host "    $name : no DLL and no prebuilt zip - build it from its repo" -ForegroundColor Red
+                $null = $failures.Add("dev plugin $name (no DLL, no prebuilt zip)")
+            }
         }
     }
     Write-Host "  dev plugins: $($count.Placed) DLL(s) placed, $($count.Repointed) path(s) re-pointed at $ffxiv"
@@ -283,7 +328,7 @@ function Restore-DalamudPlugins {
             $body = if ($resp.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($resp.Content) } else { [string]$resp.Content }
             $items = ConvertFrom-RepoJson $body
         }
-        catch { Write-Host "    repo unreachable: $s" -ForegroundColor Yellow; continue }
+        catch { Write-Host "    repo unreachable: $s" -ForegroundColor Red; $null = $failures.Add("plugin repo unreachable: $s"); continue }
         foreach ($m in @($items)) { if ($m.InternalName -and -not $index.ContainsKey($m.InternalName)) { $index[$m.InternalName] = @{ Repo = $s; M = $m } } }
     }
     $dest = Join-Path $xl 'installedPlugins'
@@ -315,14 +360,18 @@ function Restore-DalamudPlugins {
             $local['Testing'] = $testing
             $local['ScheduledForDeletion'] = $false
             [IO.File]::WriteAllText((Join-Path $dir "$name.json"), ($local | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
+            # Dalamud loads <dir>\<Name>.dll next to its manifest: both must be there.
+            if (-not (Test-Path -LiteralPath (Join-Path $dir "$name.dll"))) { throw "$name.dll is not in the downloaded package" }
             $installed++
         }
         catch { $failed += "$name ($($_.Exception.Message))" }
         finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
     }
-    Write-Host "  plugins: $installed installed, $present already there, $($notFound.Count) in no repo, $($failed.Count) failed" -ForegroundColor Green
-    if ($notFound.Count) { Write-Host "    in no repo any more: $($notFound -join ', ')" -ForegroundColor Yellow }
-    foreach ($f in $failed) { Write-Host "    failed: $f" -ForegroundColor Yellow }
+    $color = if ($failed.Count) { 'Red' } else { 'Green' }
+    Write-Host "  plugins: $installed installed, $present already there, $($notFound.Count) in no repo, $($failed.Count) failed" -ForegroundColor $color
+    # A plugin that no repo lists any more cannot be installed by anyone - a note, not a failure.
+    if ($notFound.Count) { Write-Host "    in no repo any more (nothing can install them): $($notFound -join ', ')" -ForegroundColor Yellow }
+    foreach ($f in $failed) { Write-Host "    failed: $f" -ForegroundColor Red; $null = $failures.Add("plugin $(($f -split ' ')[0])") }
 }
 
 $failures = New-Object System.Collections.ArrayList
@@ -382,6 +431,7 @@ finally {
 }
 
 Write-Host ""
+if ($script:docsVarWrong) { $null = $failures.Add('PCSETUP_DOCUMENTS (run 5-move-profile-folders.bat)') }
 if ($failures.Count -gt 0) { Write-Host "FFXIV restore finished with failures: $($failures -join ', ')" -ForegroundColor Red; exit 1 }
 Write-Host 'FFXIV profiles restored.' -ForegroundColor Green
 exit 0
