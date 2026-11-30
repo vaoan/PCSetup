@@ -171,136 +171,16 @@ try {
     Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
 
     $env:PCSETUP_REMOTE_CALL = "1"
-    if ($env:PCSETUP_CI -eq '1') {
-        Write-Host "CI mode detected. Installing container-safe toolchain prerequisites..." -ForegroundColor Cyan
 
-        function Refresh-ProcessPath {
-            $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-            $pathParts = @($machinePath, $userPath) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-            $env:Path = ($pathParts -join ';')
-        }
-
-        if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-            Write-Host "Installing Chocolatey..." -ForegroundColor Cyan
-            $chocoInstallScript = (Invoke-WebRequest -Uri 'https://community.chocolatey.org/install.ps1' -UseBasicParsing -TimeoutSec 180).Content
-            Invoke-Expression $chocoInstallScript
-            Refresh-ProcessPath
-        }
-
-        Write-Host "Installing CI packages..." -ForegroundColor Cyan
-        & choco install git python gh nvm -y --no-progress
-        if ($LASTEXITCODE -ne 0) {
-            throw "Chocolatey package install failed with exit code $LASTEXITCODE."
-        }
-        Refresh-ProcessPath
-
-        $nvmCandidates = @(
-            (Get-Command nvm -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-            (Join-Path $env:APPDATA 'nvm\nvm.exe'),
-            'C:\ProgramData\nvm\nvm.exe'
-        ) | Where-Object { $_ } | Select-Object -Unique
-
-        $nvmExe = $nvmCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if (-not $nvmExe) {
-            throw "nvm was not installed successfully."
-        }
-
-        $nvmHome = [Environment]::GetEnvironmentVariable('NVM_HOME', 'Machine')
-        $nvmSymlink = [Environment]::GetEnvironmentVariable('NVM_SYMLINK', 'Machine')
-        if ([string]::IsNullOrWhiteSpace($nvmHome)) {
-            $nvmHome = Split-Path $nvmExe -Parent
-        }
-        if ([string]::IsNullOrWhiteSpace($nvmSymlink)) {
-            $nvmSymlink = 'C:\nvm4w\nodejs'
-        }
-
-        $env:NVM_HOME = $nvmHome
-        $env:NVM_SYMLINK = $nvmSymlink
-
-        if (-not (Test-Path $env:NVM_HOME)) {
-            New-Item -ItemType Directory -Path $env:NVM_HOME -Force | Out-Null
-        }
-
-        $nvmSymlinkParent = Split-Path $env:NVM_SYMLINK -Parent
-        if (-not [string]::IsNullOrWhiteSpace($nvmSymlinkParent) -and -not (Test-Path $nvmSymlinkParent)) {
-            New-Item -ItemType Directory -Path $nvmSymlinkParent -Force | Out-Null
-        }
-        if ((Test-Path $env:NVM_SYMLINK) -and (Get-Item $env:NVM_SYMLINK).PSIsContainer) {
-            Remove-Item $env:NVM_SYMLINK -Recurse -Force
-        }
-
-        $nvmSettingsPath = Join-Path $env:NVM_HOME 'settings.txt'
-        if (-not (Test-Path $nvmSettingsPath)) {
-            @(
-                "root: $env:NVM_HOME"
-                "path: $env:NVM_SYMLINK"
-                "arch: 64"
-                "proxy: none"
-            ) | Set-Content -Path $nvmSettingsPath -Encoding ASCII
-        }
-
-        $pathSegments = @(
-            $env:NVM_HOME,
-            $env:NVM_SYMLINK,
-            [Environment]::GetEnvironmentVariable('Path', 'Machine'),
-            [Environment]::GetEnvironmentVariable('Path', 'User')
-        ) |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-            ForEach-Object { $_ -split ';' } |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-            Select-Object -Unique
-        $env:Path = $pathSegments -join ';'
-
-        $nodeVersion = '22.19.0'
-        Push-Location $env:NVM_HOME
-        try {
-            $nvmInstallSucceeded = $false
-            for ($attempt = 1; $attempt -le 3; $attempt++) {
-                & $nvmExe install $nodeVersion
-                if ($LASTEXITCODE -eq 0) {
-                    $nvmInstallSucceeded = $true
-                    break
-                }
-
-                if ($attempt -lt 3) {
-                    Start-Sleep -Seconds (5 * $attempt)
-                }
-            }
-
-            if (-not $nvmInstallSucceeded) {
-                throw "nvm install $nodeVersion failed after 3 attempts. Last exit code: $LASTEXITCODE."
-            }
-            & $nvmExe use $nodeVersion
-            if ($LASTEXITCODE -ne 0) {
-                $versionDir = Join-Path $env:NVM_HOME ("v{0}" -f $nodeVersion)
-                $nodeExePath = Join-Path $versionDir 'node.exe'
-                # nvm 1.x keeps npm.cmd next to node.exe; nvm 2.x has no npm.cmd (npm is an .exe shim).
-                $npmCmdPath = Join-Path $versionDir 'npm.cmd'
-                if (-not (Test-Path $nodeExePath) -or -not ((Test-Path $npmCmdPath) -or (Get-Command npm -ErrorAction SilentlyContinue))) {
-                    throw "nvm use $nodeVersion failed with exit code $LASTEXITCODE."
-                }
-
-                $env:Path = (@($versionDir, $env:Path) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ';'
-            }
-        }
-        finally {
-            Pop-Location
-        }
-        Refresh-ProcessPath
-
-        foreach ($commandName in 'choco', 'git', 'python', 'gh', 'nvm', 'node', 'npm') {
-            if (-not (Get-Command $commandName -ErrorAction SilentlyContinue)) {
-                throw "Required CI command '$commandName' was not available after bootstrap."
-            }
-        }
-    }
-
-    # CI used to `return` here, so the container installed a handful of packages and never ran a
-    # single numbered script - the "full install" test asserted against a machine that had only
-    # been bootstrapped. The bootstrap above is a prerequisite for the run, not a substitute for
-    # it, so both paths now fall through to the runner. Scripts that cannot work in Server Core
-    # (2, 5, 6, 10, 11, 99) skip their own bodies on PCSETUP_CI=1.
+    # No CI special case here: CI and a real machine both go straight to run-all.bat, and step 0
+    # installs the toolchain (git, gh, Chocolatey, Scoop, Python, nvm, Node) in both. Until
+    # 2026-11-30 a ~120-line PCSETUP_CI branch here installed its own Chocolatey git/python/gh/nvm
+    # and a pinned Node 22.19.0 first. That duplicated step 0 and made the container NOT the
+    # machine being tested: two nvms (choco + scoop) and two Nodes. It also added failure points
+    # the real install does not have: a Chocolatey feed 503/504 killed a build there before any
+    # setup script ran. (Before that, the branch had even `return`ed without running run-all at
+    # all.) Scripts that cannot work in Server Core (2, 5, 6, 10, 11, 99) skip their own bodies on
+    # PCSETUP_CI=1.
     $runAllPath = Join-Path $workDir "run-all.bat"
     if (-not (Test-Path $runAllPath)) {
         throw "run-all.bat was not found in the remote archive."

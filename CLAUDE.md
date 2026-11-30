@@ -369,9 +369,11 @@ anyone noticing.
 > inside the container, so the job skips those rather than failing misleadingly. It also means a
 > local commit proves nothing until it is pushed.
 
-The `PCSETUP_CI=1` env var is set inside the container. `remote-call.ps1` installs the container
-prerequisites, then runs `run-all.bat` — so **every numbered script executes**. Six skip their own
-body on that flag because Server Core physically cannot run them:
+The `PCSETUP_CI=1` env var is set inside the container. `remote-call.ps1` does exactly what it does
+on a real machine, which is to run `run-all.bat`. Step 0 installs the toolchain there too, so
+**every numbered script executes**. The only CI decision left in `remote-call.ps1` is not to
+reboot. Six scripts skip their own body on that flag because Server Core physically cannot run
+them:
 
 | Skipped in CI | Why |
 |---|---|
@@ -391,6 +393,14 @@ Scripts **0, 1, 3, 4, 7, 8 and 9 run for real**, and `container.tests.ps1` asser
 > machine that had never run a single setup script, which is why "Scoop installed" was red and why
 > none of the `run-all.bat` defects (empty `PSModulePath`, stale `%errorlevel%`, always exiting 0)
 > were ever caught here. The bootstrap is a prerequisite for the run, not a substitute for it.
+>
+> **And then the bootstrap itself was removed (2026-11-30): `remote-call.ps1` has no CI branch.**
+> It still installed Chocolatey git/python/gh/nvm and a pinned Node 22.19.0 before `run-all.bat`.
+> That is step 0's job, and step 0 already did it in the container (exit 0, 3m07s). So the CI
+> machine had two nvms (choco + scoop) and two Nodes, which is not the machine being tested. The
+> branch also had failure points of its own: a Chocolatey feed 503/504 killed a build there before
+> any setup script ran. Do not add a CI-only install path back. If the container needs something,
+> step 0 needs it too.
 
 > **Keep the CI guards asserted.** `container.tests.ps1` checks that each of the six still contains
 > its `PCSETUP_CI` skip block. Delete one by accident and the container build starts failing for
@@ -612,7 +622,7 @@ prerequisites.
 > scoop install itself had already printed `shim maintenance skipped: reshim failed` (harmless —
 > `nvm install` writes the shims). Every call site now says `npm`, never `npm.cmd`, and PATHEXT
 > resolves the .cmd on 1.x or the .exe shim on 2.x (asserted for step 0, script 3, `update-all`,
-> `verify-public-routes` and the remote-call CI bootstrap). Second consequence: `npm prefix -g`
+> `verify-public-routes`). Second consequence: `npm prefix -g`
 > is that version folder, so `npm install -g` put `codex.cmd`/`copilot.cmd` somewhere no new
 > terminal could see — script 3 now adds the prefix to the **User** PATH once (a no-op on 1.x,
 > where the prefix is the `NVM_SYMLINK` folder that is already there). `versions/nvm1` is the

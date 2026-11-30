@@ -1050,6 +1050,17 @@ Describe "run log and resume" {
         Get-Content (Join-Path $PSScriptRoot "..\run-all.bat") -Raw | Should -Match '%SystemDrive%\\PCSetup-logs\\'
         Get-Content (Join-Path $PSScriptRoot "..\remote-call.ps1") -Raw | Should -Match 'PCSetup-logs'
     }
+    # remote-call.ps1 only fetches the repo and runs run-all.bat, in CI as on a real machine. Its
+    # old PCSETUP_CI bootstrap (choco git/python/gh/nvm + a pinned Node) duplicated step 0, gave
+    # the container two nvms and two Nodes, and failed builds on Chocolatey 5xx (2026-11-30).
+    It "remote-call.ps1 has no CI-only install path" {
+        $code = (Get-Content (Join-Path $PSScriptRoot "..\remote-call.ps1") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match 'choco(\.exe)?\s+install'
+        $code | Should -Not -Match 'nvm(\.exe)?\S*\s+install|\$nvmExe'
+        # The one CI decision allowed: a container does not reboot.
+        @([regex]::Matches($code, 'PCSETUP_CI')).Count | Should -Be 1
+        $code | Should -Match 'PCSETUP_NO_REBOOT -eq "1" -or \$env:PCSETUP_CI -eq "1"'
+    }
     It "remote-call.ps1 resumes after the reboot step 0 asks for" {
         $remote = Get-Content (Join-Path $PSScriptRoot "..\remote-call.ps1") -Raw
         $remote | Should -Match 'reboot-required\.flag'
