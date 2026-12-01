@@ -36,7 +36,11 @@ function Log([string]$m)  { Write-Host "[build] $m" }
 
 # --- 1. JDK ----------------------------------------------------------------------------------
 $jdkBin = $null
-foreach ($candidate in @(((& scoop prefix temurin17-jdk 2>$null | Out-String).Trim()), $env:JAVA_HOME)) {
+$installed17 = Get-ChildItem (Join-Path $env:ProgramFiles 'Eclipse Adoptium\jdk-17.*') -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+$scoop17 = $null
+if (Get-Command scoop -ErrorAction SilentlyContinue) { $scoop17 = (& scoop prefix temurin17-jdk 2>$null | Out-String).Trim() }
+foreach ($candidate in @($installed17, $scoop17, [Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine'), $env:JAVA_HOME)) {
     if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'bin\javac.exe'))) { $jdkBin = Join-Path $candidate 'bin'; break }
 }
 if (-not $jdkBin) {

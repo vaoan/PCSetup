@@ -451,8 +451,9 @@ Scripts **0, 1, 3, 4, 7, 8 and 9 run for real**, and `container.tests.ps1` asser
 > **Assert against the package manager that actually installs the app.** The WinRAR/VLC/Streamlabs
 > checks hardcoded Chocolatey-era `C:\Program Files\...` paths and were never updated when the repo
 > moved to Scoop, so they were permanently red — which is exactly why VLC being genuinely
-> uninstalled went unnoticed. They now use `Test-ScoopPackageInstalled`, which is `scoop prefix`
-> based for the same reason the setup scripts are: `scoop list` still lists a failed install.
+> uninstalled went unnoticed. They then used `Test-ScoopPackageInstalled`; since those apps moved
+> to real installers (2026-12-01) they check the installed path or `winget list` instead, and the
+> WinRAR test also requires its Explorer context-menu handler, which is what was missing.
 
 ### Flow 2 — Console service verifier
 
@@ -546,9 +547,44 @@ without it. All other checks are offline.
 ### 0-init-prereqs.bat
 Runs `sources\init-prereqs.ps1`. Turns on **dark mode with a Windows Spotlight wallpaper** and
 **best-performance, never-sleep power** first, then lays down the toolchain every
-later script assumes: **portable git and gh first**, then Chocolatey, Scoop + buckets, 7-Zip,
-Python, VC++ redistributables, .NET runtimes, Temurin JDK 17/8, nvm + Node LTS, and the WSL2
-prerequisites.
+later script assumes: **portable git and gh first**, then Chocolatey, Scoop + buckets, Git
+(installer), 7-Zip, Python (installer), VC++ redistributables, .NET runtimes, Temurin JDK 17/8
+(installers), nvm + Node LTS, and the WSL2 prerequisites.
+
+> **Git, Python and Java come from their real installers, for every account (2026-12-01).**
+> `Install-InstalledOrScoop` installs `Git.Git`, `Python.Python.3.15`,
+> `EclipseAdoptium.Temurin.17.JDK` and `.8.JDK` with `--scope machine`, verifies the file in
+> Program Files, and only then retires the old Scoop copy (`Remove-ScoopCopy`). Without winget
+> (the CI container) or when the installer does not verify, it falls back to the Scoop package
+> as before **and** records a failure, so step 0 never ends with less than it had.
+> What stays portable on purpose: the MinGit/gh bootstrap (needed before anything exists), gh,
+> nvm (v2 shim mode, see below), and Scoop's helpers 7zip/innounp/dark. Details that matter:
+> - **Git is installed with `/o:UseCredentialManager=Disabled`** (an `install.iss` option the
+>   installer also remembers for upgrades), and any system `credential.helper` is removed and read
+>   back. The default would be `manager`; the Scoop Git carried `helper-selector`, which is what
+>   opened the CredentialHelperSelector window. Keys come from `.secrets`, never a store.
+> - **Temurin's MSI installs into a versioned folder** (`jdk-8.0.514.1-hotspot`) that changes on
+>   every update, so nothing points at it. Java 8 stays the default `java` and `JAVA_HOME`, as it
+>   was with Scoop (installed last, first on PATH): its MSI gets `FeatureJavaHome` +
+>   `FeatureEnvironment`, so the MSI itself moves both on upgrade. Java 17 gets `FeatureMain`
+>   only; a second `java` on PATH could swap order on an upgrade. `unlock-pdf` builds with 17
+>   from its folder and its shortcuts target `%JAVA_HOME%\bin\javaw.exe` **unexpanded** (a .lnk
+>   keeps an env-var target and expands it at launch; checked).
+> - **Python 3.15 is a pinned line.** winget upgrades within 3.15; 3.16 is a new package id.
+>   The Scoop Python had only `pip` installed and no venv on this PC pointed at it.
+> - Script 7's "Git Bash here as Administrator" entries held the Scoop path; script 7 resolves Git
+>   at run time and must run after step 0 (run-all does). The WezTerm "Git Bash" profile always
+>   pointed at `Program Files\Git` and only started working with this change.
+> - **`Start-Process` quotes nothing.** It joins `-ArgumentList` with plain spaces, so
+>   `--custom 'PrependPath=1 Include_launcher=1'` reached winget as two arguments and the first
+>   real run reported the Python installer as failed (Scoop fallback, exit 1) while a hand-typed
+>   command worked. `Install-WingetPackage` now quotes extra arguments that contain whitespace;
+>   verified by calling the real function under 5.1 (winget downloaded and ran the installer).
+> - Migrated on this PC 2026-12-01 by running step 0 twice: Scoop now holds only 7zip, dark, gh,
+>   innounp, JetBrainsMono-NF, nvm, ontopreplica, vcredist-aio. A fresh shell resolves `git`,
+>   `python`, `py` and `java` (8) to Program Files; Unlock PDF's shortcuts were repointed.
+> - Like the rest of step 0 since then, a failed install is recorded in `$script:Failures`
+>   and the script goes on (no `throw`); without Scoop the fallback is skipped and that is the failure.
 
 > **Dark mode works on unactivated Windows, and it is the first thing the script does.**
 > Activation only greys out Settings > Personalization; the page itself just writes
@@ -828,8 +864,49 @@ Apps are declared in two tables — `$scoopApps` and `$wingetApps` (a row is `Id
 optional `Source` for msstore-only packages). Every entry is verified after install and anything
 that failed is listed at the end, with the script exiting non-zero.
 
-**Scoop:** Chrome, WinRAR, VLC, Spotify, HandBrake, ShareX, Notepad++, Telegram, qBittorrent, Cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (HKCU Run entry added, since the Scoop build has no autostart), Sourcetree, VS Code, GitHub Desktop, OnTopReplica, OnlyOffice, Streamlabs OBS, Clink (autorun-enabled), Bulk Crap Uninstaller, JetBrainsMono Nerd Font
-**winget:** K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, WezTerm, Docker Desktop, Patch My PC, Driver Booster, NVIDIA App (msstore)
+**winget (real installers):** Chrome, WinRAR, 7-Zip, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code (`--scope machine`), GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun enabled unless an AutoRun already loads it), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, WezTerm, Docker Desktop, Patch My PC, Driver Booster, NVIDIA App (msstore)
+**Scoop (only what has no installer):** OnTopReplica (zip-only, no release since 2018), JetBrainsMono Nerd Font (its manifest runs a real font install)
+
+> **GUI apps come from their real installers, never from Scoop (2026-12-01).** Scoop's GUI
+> manifests are portable: a zip, or the vendor's setup opened with 7-Zip (`setup.exe#/dl.7z`) and
+> **never run**. WinRAR "was not installed" after a full run because of it: `WinRAR.exe` existed
+> under `scoop\apps`, but there was no right-click menu (`*\shellex\ContextMenuHandlers\WinRAR`),
+> `.rar` stayed on Windows' own handler, there was no Apps entry, and the copy existed for one
+> account. The manifest's own note said "Set up context menu within settings window". The same was
+> true for every app in the old Scoop table (Chrome, Firefox, qBittorrent and Streamlabs were opened
+> with 7-Zip; the rest were portable zips), and for Steam/Epic/Prism in script 6. A row in
+> `$wingetApps` can carry `Scoop = '<package>'`: after the winget loop, `sources\remove-scoop-copy.ps1`
+> removes that Scoop copy **only if the installed one verified**. It closes only processes running
+> from that app's Scoop folder and runs `scoop uninstall` **without `-p`**, so `scoop\persist` is
+> kept. Checked before the switch on this PC: every persist folder held stock files only, Chrome's
+> profile lives in `%LOCALAPPDATA%\Google\Chrome\User Data` either way, and the Scoop Steam was
+> the unrun 7 MB setup. **Spotify comes from the Store** (`9NCBCSZSJRSB`), because its own
+> installer refuses to run elevated. Git, Python and Java moved to installers in step 0 too (see
+> `0-init-prereqs.bat`); gh, nvm and Scoop's own 7-Zip stay on Scoop by design. The 7-Zip there is Scoop's extractor; the user-facing
+> 7-Zip with its context menu is the winget row.
+>
+> **Retiring a Scoop copy broke every shortcut that pointed into it, Scoop's own excepted.** After
+> the switch, Chrome's taskbar pin was a blank icon: `scoop uninstall` deletes its `Scoop Apps`
+> Start folder, but the taskbar pin, the Chrome web-app shortcuts (WhatsApp Web, SSH Console,
+> Chrome Remote Desktop: `chrome_proxy.exe --app-id=...`), the Desktop profile shortcut and the
+> user-level Firefox/Epic entries still aimed at `scoop\apps\<app>\current\...`. 14 on this PC.
+> `Repair-ScoopShortcuts` (same file, called after every retirement loop) repoints any `.lnk`
+> whose target is missing and under `scoop\apps` to the same file name in the installed copy
+> (found through App Paths and the all-users Start shortcuts). It edits the file **in place**,
+> because pins are bound to that exact file; arguments and the web apps' AppUserModelID survive
+> (checked). Not found = yellow warning, nothing deleted. Re-take `setup-start-menu.bat backup`
+> afterwards: the committed `start-menu-shortcuts\` copies still hold the Scoop paths.
+>
+> **The real WinRAR installer still left no right-click menu here, because script 7 forces the
+> classic menu.** WinRAR 7 registers its commands only in Windows 11's new menu (the sparse package
+> `WinRAR.ShellExtension`) and leaves `HKCU\Software\WinRAR\Setup\LegacyMenu = 0`, so its classic
+> handler (`{B41DB860-64E4-11D2-9906-E49FADC173CA}`, `RarExt.dll`, registered by the installer) is
+> not under any `ContextMenuHandlers` key. Script 2 adds it under `HKLM\SOFTWARE\Classes` (`*` and
+> `Folder` context menu, `Directory`/`Drive`/`Folder` drag-drop) and sets `LegacyMenu = 1`.
+> Verified with `Shell.Application` verbs on a file: no WinRAR entries before, "Add to archive..."
+> and the rest after. **Those verbs do not list cascaded submenus**: with WinRAR's default cascaded
+> menu (and 7-Zip's), the entries are absent from `Verbs()` even when they work, so test with
+> `CascadedMenu = 0` and put it back.
 
 > **Driver Booster is installed, then stripped of everything it starts on its own.** The IObit
 > installer (14.0.1) registers three scheduled tasks, all `RunLevel Highest`: *Driver Booster
@@ -1095,13 +1172,15 @@ Game-related applications setup. Installs gaming platforms, launchers, and tools
 verified after install (`scoop prefix`, `winget list`, or a known install path) rather than trusted
 to have worked, and the script exits non-zero listing whatever failed.
 
-**Installed packages:** Steam, Epic Games Launcher, Prism Launcher, CurseForge and PURPLE (NCSOFT, `NCSoft.Purple`) via winget, XIVLauncher (Custom FFXIV Launcher), TexTools (FFXIV Modding Tool), FFLogs Uploader. Java (Temurin 17/8) is **not** here; step 0 owns it.
+**Installed packages:** Steam (`Valve.Steam`), Epic Games Launcher (`EpicGames.EpicGamesLauncher`), Prism Launcher (`PrismLauncher.PrismLauncher`), CurseForge and PURPLE (NCSOFT, `NCSoft.Purple`) via winget, XIVLauncher (Custom FFXIV Launcher), TexTools (FFXIV Modding Tool), FFLogs Uploader. Java (Temurin 17/8) is **not** here; step 0 owns it.
 
-> **The `games` Scoop bucket is added here, not by `0-init-prereqs.bat`.** `steam`,
-> `epic-games-launcher`, and `prismlauncher` live only in `games`; without it Scoop cannot resolve
-> them and the installs silently no-op. `steam` also exists in `versions`, so all three are
-> installed bucket-qualified (`games/steam`) — an unqualified ambiguous name lets Scoop pick a
-> bucket for you.
+> **Steam, Epic and Prism moved from the Scoop `games` bucket to their installers (2026-12-01).**
+> Those manifests were portable (SteamSetup.exe and the Epic MSI opened with 7-Zip, Prism's
+> portable zip): no Apps entry, no `steam://` handler, no Epic services, one account. The old
+> Scoop copies are retired with `sources\remove-scoop-copy.ps1` after the winget install verifies.
+> A Steam library on another drive is not touched; if only the Scoop copy knew it, add it once in
+> Steam > Settings > Storage. Steam is now in `Program Files (x86)\Steam`, which scripts 8 and 10
+> already resolve.
 
 > **Never let Windows PowerShell inherit PowerShell 7's `PSModulePath`.** The `.bat` files spawn
 > `powershell.exe`, which inherits the caller's environment — and WezTerm's default shell is PS7.
@@ -1123,21 +1202,18 @@ to have worked, and the script exits non-zero listing whatever failed.
 > skip when present; uninstall (`Uninstall.exe /S`) → install → verified; then skip again. The same
 > blind spot means `update-all.bat`'s winget step never sees it — the launcher updates itself.
 
-> **TexTools' installer puts it in `C:\Program Files\FFXIV TexTools\FFXIV_TexTools\`.** The
-> `Install_TexTools.exe` asset is back (v3.1.1.7), and the check only looked in the zip folder
-> `%LOCALAPPDATA%\TexTools`, so a good install was reported FAILED and reinstalled every run
-> (2026-11-18). `Get-TexToolsExe` checks both plus the uninstall entry's `InstallLocation`.
-
 > **A Steam installed by hand is not duplicated.** On 2026-11-18 a Steam installed in Program
 > Files (x86) before the setup got an empty Scoop copy beside it, which scripts 8 and 10 then
-> resolved first (`scoop prefix`), so the Defender exclusion went to the empty one. Script 6 skips
-> the Scoop install when `steam.exe` exists outside Scoop (Program Files or
-> `HKCU\Software\Valve\Steam\SteamExe`). Epic is not affected: the Scoop package only runs the MSI.
+> resolved first (`scoop prefix`), so the Defender exclusion went to the empty one. Steam now
+> comes from `Valve.Steam`, and `winget list` recognises a hand-installed Steam by its uninstall
+> entry, so it is skipped rather than installed twice; script 10 excludes the Steam Valve registers.
 
-> **TexTools ships zip-only since v3.1.1.3b.** The `Install_TexTools.exe` release asset is gone, so
-> the script prefers the installer if present and otherwise extracts the portable zip (no top-level
-> folder) to `%LOCALAPPDATA%\TexTools`. The old code piped an empty URL into curl and then tried to
-> run a file that was never downloaded.
+> **TexTools shipped zip-only from v3.1.1.3b; the installer is back in v3.1.1.7.** The script
+> prefers `Install_TexTools.exe` (`/S`, lands in `Program Files\FFXIV TexTools\FFXIV_TexTools\`)
+> and only falls back to extracting the zip into `%LOCALAPPDATA%\TexTools`. `Get-TexToolsExe`
+> checks both plus the uninstall entry's `InstallLocation`: checking only the zip path reported a
+> good install as FAILED and reinstalled it every run (2026-11-18). The old code piped an empty
+> URL into curl and then tried to run a file that was never downloaded.
 
 > **FFLogs installs to `%LOCALAPPDATA%\Programs\FF Logs Uploader`** — not `\FFLogs` or
 > `\Programs\fflogs`. Checking only those two meant the 178 MB installer was re-downloaded and
@@ -1340,9 +1416,11 @@ a running app.
 ## Optional Scripts (`optional/`)
 
 ### optional/setup-work.bat
-Work environment setup. Installs work-related applications via Chocolatey and Winget.
+Work environment setup. Installs work-related applications with their real installers via winget
+(Slack and the AWS CLI moved off Scoop on 2026-12-01; old Scoop copies are retired the same way as
+in script 2).
 
-**Installed packages:** Slack, AWS CLI, Linear, Figma
+**Installed packages:** Slack, AWS CLI, Linear, Figma, Docker Desktop, Windsurf
 
 ### optional/move-downloads-folder.bat
 Relocates the Windows Downloads folder to a different drive (default: Z:). Separated from the main profile folders script for users who prefer Downloads on the system drive.
@@ -1980,6 +2058,84 @@ XIVProfiles copies from `Me`), `XIVProfiles\New-PortableShortcut.ps1`, `optional
 > `...\PCSetup\optional` (to `Z:\Users\PC-COSITO\Documents\...`) until they are re-pinned on the
 > portable shortcuts and `backup` is taken.
 | `optional/open-rufus-latest.bat` | Opens the latest Rufus |
+
+### optional/installers/ - one installer per program, on demand
+
+One `.bat` + `.ps1` pair per program (`install-<program>.bat`), for things that are not part of the
+numbered setup but should install the same way: newest version available, **auto-elevated, for
+every Windows account**, unattended, check -> act -> verify -> record, exit non-zero on failure. Same
+conventions as the numbered scripts (CRLF `.bat`, `set "PSModulePath="`, ASCII `.ps1` that also
+auto-elevates and forwards its parameters, nothing hardcoded that the program's own records can
+tell). The `.ps1` dot-sources `..\..\sources\status-line.ps1` for the live status line.
+`setup.tests.ps1` (`optional installers`) checks every `.bat` in the folder automatically: CRLF,
+elevation, `PSModulePath`, argument forwarding, and that its `.ps1` is ASCII and parses under 5.1.
+Add a program by adding a pair; the generic tests pick it up.
+
+#### install-league-of-legends.bat
+
+Riot Client + League of Legends from Riot's own `installer/current/live.<region>.exe` (default
+`-Region LA1`), Authenticode-checked (signer *Riot Games*), run with `--skip-to-install
+--disable-auto-launch`. Not winget: its manifests pin a SHA256 on Riot's "current" URL, which goes
+stale every time Riot republishes the bootstrapper. Measured 2026-11-30: 73 MB installer, ~30 s.
+
+- **The game download cannot be unattended.** The installer installs Riot Client, registers League
+  (`%ProgramData%\Riot Games\Metadata\league_of_legends.live`) and stops at Riot Client's **login
+  screen**; the ~20 GB of game files download only after a sign-in. The script therefore ends
+  there, successfully, and says so.
+- **Riot Client is reopened unelevated.** The installer leaves it open *elevated* (it inherits the
+  script's admin token), and a game started from there would run as administrator. The script
+  closes that instance and reopens it through `explorer.exe` with the all-users shortcut
+  (verified: integrity level Medium, parent `explorer.exe`). A Riot Client that was already open
+  before the run is never closed.
+- **Never pass `--install-path`.** Riot uses it as the folder for *both* Riot Client and League:
+  `--install-path="C:\Riot Games\League of Legends"` produced `...\League of Legends\Riot Client`
+  and a League uninstall entry pointing at `...\League of Legends\League of Legends`. Without it
+  the layout is the standard `C:\Riot Games\Riot Client` + `C:\Riot Games\League of Legends`. The
+  test fails if the switch comes back.
+- **All users:** everything lives under `C:\Riot Games` and `%ProgramData%\Riot Games`; Riot's
+  installer already grants `BUILTIN\Users` Modify there and writes the shortcuts to the Public
+  Desktop and the all-users Start menu (`Riot Games\`). The script verifies both and only fixes
+  what is missing. Paths are read from `RiotClientInstalls.json` and the product settings
+  (`product_install_root` is `C:/Riot Games`; the game goes in `League of Legends` under it). The
+  uninstall entry lands in HKCU of the installing account only.
+- **Staying current:** a re-run skips the installer when Riot Client and League are registered;
+  Riot Client patches itself and the game on every start. Riot Vanguard (required anti-cheat) is
+  installed by Riot Client with the game and needs a reboot.
+- Logs: `%LOCALAPPDATA%\PCSetup\install-league-of-legends.log` and Riot's own under
+  `%LOCALAPPDATA%\PCSetup\riot-installer\`.
+
+#### install-itch.bat
+
+The itch.io app, **one copy in `%ProgramFiles%\itch` for every account**, from the URL behind
+itch.io's own download button (`itch.io/app/download?platform=windows` ->
+`broth.itch.zone/install-itch/windows-amd64/LATEST/...`), Authenticode-checked (signer *itch
+corp.*). A re-run calls the installed `itch-setup.exe --upgrade --silent`, which fetches a newer
+build if there is one and launches nothing. Measured 2026-11-30 (itch-setup 1.31.0, itch 26.22.0):
+17 MB installer, ~11 s.
+
+- **itch-setup is a per-user installer, made shared with `--install-dir`.** By default it goes to
+  `%LOCALAPPDATA%\itch`, and on every start it finds its folder through
+  `HKCU\...\Uninstall\itch` ("Registry base dir"), falling back to the per-user default. Another
+  account has no such key, so a plain `itch-setup --prefer-launch` there would install a second
+  copy into that profile. The all-users shortcuts (all-users Start menu + Public Desktop) and the
+  `itch:`/`itchio:` link handlers therefore all pass `--install-dir`; its log confirms the
+  command line wins ("Install dir from command line"). The installer's own per-user Desktop and
+  `Itch Corp\` Start-menu shortcuts are removed so this account does not see two.
+- **Link handlers machine-wide.** itch-setup registers `itch:`/`itchio:` (the website's "Install
+  with the itch app" links) in HKCU of the installing account only; the script adds them to
+  `HKLM\SOFTWARE\Classes` with the .NET registry API (the value holds quotes and `%1`).
+- **`BUILTIN\Users` get Modify on the folder**, because itch updates itself into it; without that
+  only an admin could update. The trade-off is the same as `C:\Riot Games`: any local account can
+  change those files.
+- **Opened unelevated.** The installer launches itch at the end with the script's admin token; the
+  script closes the processes running from the shared folder and reopens itch through
+  `explorer.exe` (verified: every itch process Medium, the renderer sandbox Low, none High). A
+  re-run with itch already open leaves it alone (same PIDs).
+- Each account keeps its own login and library under `%APPDATA%\itch`. If this account had an
+  older per-user copy, the script says so: its HKCU entry would win for this account.
+- Tested on this PC: fresh install through the `.bat`, then a second run (up to date, nothing
+  touched). Not tested by signing in as a second account; that relies on `--install-dir`.
+  Log: `%LOCALAPPDATA%\PCSetup\install-itch.log`, itch-setup's own `%TEMP%\itch-setup-log.txt`.
 
 ### optional/setup-makeplace-ffxiv.bat
 Downloads and installs Re:MakePlace (community-maintained fork) directly from GitHub. Re:MakePlace is a standalone FFXIV housing layout preview/editor tool that lets you design and share housing layouts. Installs to `%LOCALAPPDATA%\ReMakePlace` since the app requires write permissions. Downloads 7-Zip portable if not already installed. Does not require Chocolatey. Launches the app after installation.

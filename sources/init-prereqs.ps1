@@ -19,6 +19,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # One-line live status for long native commands (DISM, wsl --install, installers). Shared
 # with the generated scripts of 2/3/6, so it lives in its own file.
 . (Join-Path $PSScriptRoot 'status-line.ps1')
+# Remove-ScoopCopy / Repair-ScoopShortcuts: retire Scoop copies once the real installer verified.
+. (Join-Path $PSScriptRoot 'remove-scoop-copy.ps1')
 
 # Portable git/gh live here. Nothing else on the machine is assumed to exist yet.
 $script:BootstrapRoot = Join-Path $env:ProgramData 'PCSetup\bootstrap'
@@ -227,7 +229,9 @@ function Invoke-Logged {
 function Test-ScoopPackageInstalled {
     param([string]$Package)
 
-    $prefix = & scoop prefix $Package 2>$null
+    # 6>$null: "Could not find app path for 'git'" is Write-Host output, printed for every app
+    # that is (correctly) no longer a Scoop package.
+    $prefix = & scoop prefix $Package 2>$null 6>$null
     return ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prefix))
 }
 
@@ -285,7 +289,8 @@ function Install-FirstAvailableScoopPackage {
 function Install-WingetPackage {
     param(
         [string]$Id,
-        [string]$Name
+        [string]$Name,
+        [string[]]$ExtraArgs = @()
     )
 
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
@@ -301,8 +306,12 @@ function Install-WingetPackage {
     # winget draws its bar only on a console it owns; captured, it prints nothing at all during
     # a download (a 600 MB WSL package looked hung for minutes). Behind the status line the net
     # rate, the installer CPU and winget's last line ("Downloading https://...") carry it.
+    # Start-Process joins -ArgumentList with plain spaces and quotes nothing, so a value with a space
+    # ('--custom' 'PrependPath=1 Include_launcher=1') reached winget as two arguments and the Python
+    # install failed at once. Quote such values here.
+    $quoted = @($ExtraArgs | ForEach-Object { if ($_ -match '\s' -and $_ -notmatch '^".*"$') { '"' + $_ + '"' } else { $_ } })
     $r = Invoke-CommandWithStatus -Label "Installing $Name (winget)" -FilePath 'winget.exe' `
-        -ArgumentList @('install', '--id', $Id, '-e', '--accept-source-agreements', '--accept-package-agreements', '--silent', '--disable-interactivity') `
+        -ArgumentList (@('install', '--id', $Id, '-e', '--accept-source-agreements', '--accept-package-agreements', '--silent', '--disable-interactivity') + $quoted) `
         -WatchProcess @('msiexec', 'WindowsPackageManagerServer') -WatchService @('msiserver')
     # Verify with `winget list`, never the exit code (nonzero for benign states, and some
     # installers register a moment after they return - poll like Wait-InstalledCheck in script 2).
@@ -323,6 +332,112 @@ function Test-WingetPackageInstalled {
     $out = & winget list --id $Id -e --accept-source-agreements --disable-interactivity 2>$null | Out-String
     # The table repeats the id; the "no installed package" message does not.
     return ($out -match [regex]::Escape($Id))
+}
+
+# Git, Python and Java come from their real installers, for every account (2026-12-01). The Scoop
+# copies were portable: one account only, no Apps entry, no py launcher, and the WezTerm "Git Bash"
+# profile (which points at Program Files\Git) never worked. The Scoop copy is
+# retired only after the installed one verified. Without winget (the CI container) or when the
+# installer does not verify, the Scoop package is used as before, so step 0 never ends up with less
+# than it had - but a failed installer is still listed as a failure.
+# $Found returns the installed executable, or nothing.
+function Install-InstalledOrScoop {
+    param(
+        [string]$Name,
+        [string]$WingetId,
+        [string[]]$WingetArgs = @(),
+        [scriptblock]$Found,
+        [string]$ScoopPackage,
+        [string[]]$Commands = @()
+    )
+
+    $useWinget = ($env:PCSETUP_CI -ne '1') -and [bool](Get-Command winget -ErrorAction SilentlyContinue)
+    $haveScoop = [bool](Get-Command scoop -ErrorAction SilentlyContinue)
+    if ($useWinget) {
+        if (-not (& $Found)) {
+            Install-WingetPackage $WingetId $Name -ExtraArgs (@('--scope', 'machine') + $WingetArgs) | Out-Null
+            Refresh-SetupEnvironment
+        }
+        $exe = & $Found
+        if ($exe) {
+            Write-Host "$Name installed for all accounts: $exe" -ForegroundColor Green
+            if ($haveScoop -and (Test-ScoopPackageInstalled $ScoopPackage)) {
+                if (-not (Remove-ScoopCopy -Package $ScoopPackage -Name $Name)) { $script:Failures.Add("$Name (old Scoop copy)") }
+                Refresh-SetupEnvironment
+            }
+            return $true
+        }
+        Write-Host "$Name installer did not verify; using the Scoop copy so the setup can go on." -ForegroundColor Yellow
+        $script:Failures.Add("$Name installer ($WingetId) - the portable Scoop copy is used instead")
+    }
+    if (-not $haveScoop) { return $false }
+    return (Invoke-Logged $Name { Install-ScoopPackage $ScoopPackage $Commands })
+}
+
+function Get-InstalledGit {
+    $p = Join-Path $env:ProgramFiles 'Git\cmd\git.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+}
+
+function Get-InstalledPython {
+    $hit = Get-ChildItem (Join-Path $env:ProgramFiles 'Python3*\python.exe') -ErrorAction SilentlyContinue |
+        Sort-Object { [int]($_.Directory.Name -replace '\D', '') } -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+}
+
+function Get-InstalledJdk([string]$Major) {
+    # Temurin's MSI folders: jdk-17.0.21.102-hotspot, jdk-8.0.514.1-hotspot.
+    $hit = Get-ChildItem (Join-Path $env:ProgramFiles "Eclipse Adoptium\jdk-$Major.*\bin\java.exe") -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+}
+
+# Keeps the PATH ahead of Program Files entries that a Python installer may not add.
+function Ensure-MachinePathEntry([string]$Entry) {
+    $parts = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_ })
+    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $Entry.TrimEnd('\') })) {
+        [Environment]::SetEnvironmentVariable('Path', ((@($Entry) + $parts) -join ';'), 'Machine')
+    }
+}
+
+# Java 8 stays the default "java" and JAVA_HOME, as it was with Scoop. Its MSI (FeatureJavaHome,
+# FeatureEnvironment) normally sets both; this backs that up and reads it back. A user-level
+# JAVA_HOME left aiming at a removed Scoop folder would override the machine value, so it is
+# cleared. The process value is set too, so the shortcut repair below can expand %JAVA_HOME%.
+function Set-JavaDefault {
+    $java8 = Get-InstalledJdk '8'
+    if (-not $java8) { return $true }   # Scoop fallback: Scoop's own JAVA_HOME stands
+    $home8 = Split-Path (Split-Path $java8 -Parent) -Parent
+    if ([Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine') -ne $home8) {
+        [Environment]::SetEnvironmentVariable('JAVA_HOME', $home8, 'Machine')
+    }
+    $userHome = [Environment]::GetEnvironmentVariable('JAVA_HOME', 'User')
+    if ($userHome -and -not (Test-Path -LiteralPath $userHome)) { [Environment]::SetEnvironmentVariable('JAVA_HOME', $null, 'User') }
+    Ensure-MachinePathEntry (Join-Path $home8 'bin')
+    $env:JAVA_HOME = $home8
+    Refresh-SetupEnvironment
+    $ok = ([Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine') -eq $home8)
+    if (-not $ok) { Write-Host "JAVA_HOME could not be set to $home8" -ForegroundColor Yellow }
+    return $ok
+}
+
+# Git for Windows sets credential.helper=manager system-wide by default. This machine never stores
+# GitHub keys in a credential manager (repos read them from .secrets), so the installer is run with
+# /o:UseCredentialManager=Disabled, which it also remembers for every upgrade. An existing system
+# value (an older install) is removed and the result read back.
+function Clear-GitSystemCredentialHelper([string]$GitExe) {
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $current = @(& $GitExe config --system --get-all credential.helper 2>$null)
+    if ($current.Count -gt 0) {
+        & $GitExe config --system --unset-all credential.helper 2>$null
+        $current = @(& $GitExe config --system --get-all credential.helper 2>$null)
+    }
+    $ErrorActionPreference = $prev
+    if ($current.Count -gt 0) {
+        Write-Host "Git still has a system credential helper: $($current -join ', ')" -ForegroundColor Yellow
+        return $false
+    }
+    return $true
 }
 
 function Ensure-HypervisorBoot {
@@ -1556,9 +1671,18 @@ if ($scoopReady) {
         Write-Host 'Scoop update failed; continuing with the buckets already on disk.' -ForegroundColor Yellow
         $script:Failures.Add('scoop update')
     }
+}
 
-    if (-not (Invoke-Logged 'Git' { Install-ScoopPackage 'git' @('git') })) { $script:Failures.Add('Git (Scoop)') }
+# Git, Python and Java come from their real installers for every account; the Scoop package is only
+# the fallback where winget is missing (CI) or the installer did not verify (recorded as a failure).
+if (-not (Install-InstalledOrScoop -Name 'Git' -WingetId 'Git.Git' -WingetArgs @('--custom', '/o:UseCredentialManager=Disabled') `
+        -Found { Get-InstalledGit } -ScoopPackage 'git' -Commands @('git'))) { $script:Failures.Add('Git') }
+$installedGit = Get-InstalledGit
+if ($installedGit -and -not (Clear-GitSystemCredentialHelper $installedGit)) {
+    $script:Failures.Add('Git system credential helper could not be removed')
+}
 
+if ($scoopReady) {
     foreach ($bucket in 'extras', 'versions', 'java', 'nerd-fonts') {
         $buckets = & scoop bucket list 2>$null | Out-String
         if ($buckets -match "(?m)^\s*$bucket\s+") { continue }
@@ -1573,14 +1697,23 @@ if ($scoopReady) {
 
     foreach ($pkg in @(
         @{ Name = '7-Zip'; Package = '7zip'; Commands = @('7z') },
-        @{ Name = 'GitHub CLI'; Package = 'gh'; Commands = @('gh') },
-        @{ Name = 'Python'; Package = 'python'; Commands = @('python') },
-        @{ Name = 'Temurin Java 17'; Package = 'temurin17-jdk'; Commands = @() },
-        @{ Name = 'Temurin Java 8'; Package = 'temurin8-jdk'; Commands = @() }
+        @{ Name = 'GitHub CLI'; Package = 'gh'; Commands = @('gh') }
     )) {
         $p = $pkg
         if (-not (Invoke-Logged $p.Name { Install-ScoopPackage $p.Package $p.Commands })) { $script:Failures.Add($p.Name) }
     }
+}
+
+# Python.Python.3.15 = the newest release line when this was written (same as Scoop had). winget
+# upgrades within 3.15; a new minor line (3.16) is a new package id, so bump it here then.
+if (-not (Install-InstalledOrScoop -Name 'Python' -WingetId 'Python.Python.3.15' -WingetArgs @('--custom', 'PrependPath=1 Include_launcher=1') `
+        -Found { Get-InstalledPython } -ScoopPackage 'python' -Commands @('python'))) { $script:Failures.Add('Python') }
+$installedPython = Get-InstalledPython
+if ($installedPython) {
+    $pyDir = Split-Path $installedPython -Parent
+    Ensure-MachinePathEntry (Join-Path $pyDir 'Scripts')
+    Ensure-MachinePathEntry $pyDir
+    Refresh-SetupEnvironment
 }
 
 # Visual C++: Scoop first, winget as the fallback; a failure means neither verified.
@@ -1605,6 +1738,26 @@ foreach ($runtime in @(
         continue
     }
     if (-not (Install-WingetPackage $runtime.Id $runtime.Name)) { $script:Failures.Add($runtime.Name) }
+}
+
+# Temurin's MSI installs into a versioned folder (jdk-8.0.514.1-hotspot) that changes on every
+# update, so nothing may point at it directly. Java 8 is the default "java" and JAVA_HOME, as it
+# was with Scoop (8 was installed last and sat first on PATH): its MSI gets FeatureJavaHome and
+# FeatureEnvironment, so the MSI itself moves JAVA_HOME and PATH along on each upgrade. Java 17
+# gets FeatureMain only - on PATH it would be a second "java" whose order an upgrade could flip;
+# what needs 17 finds it in its own folder (Prism Launcher, unlock-pdf).
+if (-not (Install-InstalledOrScoop -Name 'Temurin Java 17' -WingetId 'EclipseAdoptium.Temurin.17.JDK' `
+        -WingetArgs @('--custom', 'ADDLOCAL=FeatureMain') `
+        -Found { Get-InstalledJdk '17' } -ScoopPackage 'temurin17-jdk')) { $script:Failures.Add('Temurin Java 17') }
+if (-not (Install-InstalledOrScoop -Name 'Temurin Java 8' -WingetId 'EclipseAdoptium.Temurin.8.JDK' `
+        -WingetArgs @('--custom', 'ADDLOCAL=FeatureMain,FeatureEnvironment,FeatureJarFileRunWith,FeatureJavaHome') `
+        -Found { Get-InstalledJdk '8' } -ScoopPackage 'temurin8-jdk')) { $script:Failures.Add('Temurin Java 8') }
+if (-not (Set-JavaDefault)) { $script:Failures.Add('JAVA_HOME (Java 8) could not be set') }
+
+# Shortcuts left pointing at the removed Scoop copies (Unlock PDF's javaw, Git Bash pins) are
+# repointed in place. javaw/java go through %JAVA_HOME%, which the Java 8 MSI keeps current.
+if ($env:PCSETUP_CI -ne '1') {
+    $null = Repair-ScoopShortcuts -TargetMap @{ 'javaw.exe' = '%JAVA_HOME%\bin\javaw.exe'; 'java.exe' = '%JAVA_HOME%\bin\java.exe' }
 }
 
 $nodeReady = $false

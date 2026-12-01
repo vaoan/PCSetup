@@ -36,39 +36,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Installing game-related applications..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
->>"%SCRIPT%" echo     Write-Host "Scoop is missing. Run 0-init-prereqs.bat first." -ForegroundColor Red
->>"%SCRIPT%" echo     exit 1
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Exact install test. Parsing "scoop list" text needs a regex whose ^^ anchor does not
->>"%SCRIPT%" echo # survive being echoed out of a batch file; "scoop prefix" just exits non-zero instead.
+>>"%SCRIPT%" echo # Scoop is only used here to find (and retire) old portable copies, so it is optional.
 >>"%SCRIPT%" echo function Test-ScoopApp([string]$package) {
->>"%SCRIPT%" echo     # 6^> too: Scoop reports "Could not find app path" via Write-Host, so 2^> alone
->>"%SCRIPT%" echo     # leaves a scary-looking line on the console for every not-yet-installed app.
+>>"%SCRIPT%" echo     if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { return $false }
+>>"%SCRIPT%" echo     # 6^> too: Scoop reports "Could not find app path" via Write-Host.
 >>"%SCRIPT%" echo     $prefix = ^& scoop prefix $package 2^>$null 6^>$null
 >>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix))
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo function Add-ScoopBucket([string]$bucket) {
->>"%SCRIPT%" echo     $names = @(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name })
->>"%SCRIPT%" echo     if ($names -contains $bucket) { return $true }
->>"%SCRIPT%" echo     Write-Host "Adding Scoop bucket: $bucket" -ForegroundColor Cyan
->>"%SCRIPT%" echo     ^& scoop bucket add $bucket
->>"%SCRIPT%" echo     # Verify by listing again: a failed add used to show up only as three install failures later.
->>"%SCRIPT%" echo     if (@(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name }) -contains $bucket) { return $true }
->>"%SCRIPT%" echo     Write-Host "Scoop bucket $bucket is not listed after 'scoop bucket add'." -ForegroundColor Red
->>"%SCRIPT%" echo     $null = $failures.Add("Scoop bucket $bucket")
->>"%SCRIPT%" echo     return $false
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo function Install-ScoopApp([string]$package, [string]$displayName, [string]$bucket) {
->>"%SCRIPT%" echo     if (Test-ScoopApp $package) { Write-Host "$displayName already installed, skipping..." -ForegroundColor Yellow; return }
->>"%SCRIPT%" echo     Write-Host "Installing $displayName via Scoop..." -ForegroundColor Cyan
->>"%SCRIPT%" echo     $spec = if ($bucket) { "$bucket/$package" } else { $package }
->>"%SCRIPT%" echo     try { ^& scoop install $spec } catch { Write-Host "$displayName install error: $($_.Exception.Message)" -ForegroundColor Yellow }
->>"%SCRIPT%" echo     if (Test-ScoopApp $package) { Write-Host "$displayName installed." -ForegroundColor Green }
->>"%SCRIPT%" echo     else { Write-Host "$displayName FAILED to install." -ForegroundColor Red; $null = $failures.Add($displayName) }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Without winget, `winget list` throws CommandNotFound and leaves $LASTEXITCODE at the previous
@@ -101,22 +74,28 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     else { Write-Host "$displayName FAILED to install." -ForegroundColor Red; $null = $failures.Add($displayName) }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # steam/epic-games-launcher/prismlauncher live in the "games" bucket, which
->>"%SCRIPT%" echo # 0-init-prereqs.bat does not add. Without it Scoop cannot resolve them at all.
->>"%SCRIPT%" echo $null = Add-ScoopBucket "games"
+>>"%SCRIPT%" echo # Game platforms come from their real installers (winget), for every account. The Scoop "games"
+>>"%SCRIPT%" echo # bucket versions were portable: SteamSetup.exe and the Epic MSI opened with 7-Zip and never run,
+>>"%SCRIPT%" echo # Prism as its portable zip - no Apps entry, no file/URL associations, no Epic services, one
+>>"%SCRIPT%" echo # account only. Java is installed by 0-init-prereqs.bat.
+>>"%SCRIPT%" echo $gameApps = @(
+>>"%SCRIPT%" echo     @{ Id = 'Valve.Steam';                 Name = 'Steam';               Scoop = 'steam' },
+>>"%SCRIPT%" echo     @{ Id = 'EpicGames.EpicGamesLauncher'; Name = 'Epic Games Launcher'; Scoop = 'epic-games-launcher' },
+>>"%SCRIPT%" echo     @{ Id = 'PrismLauncher.PrismLauncher'; Name = 'Prism Launcher';      Scoop = 'prismlauncher' }
+>>"%SCRIPT%" echo )
+>>"%SCRIPT%" echo foreach ($entry in $gameApps) { Install-WingetApp $entry.Id $entry.Name }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Install game platforms via Scoop. Java is installed by 0-init-prereqs.bat.
->>"%SCRIPT%" echo # Bucket-qualified: "steam" also exists in the versions bucket, and an ambiguous
->>"%SCRIPT%" echo # name makes Scoop pick whichever bucket sorts first.
->>"%SCRIPT%" echo # A Steam installed by hand (the normal case: it is the first thing people download) must win.
->>"%SCRIPT%" echo # Installing the Scoop copy next to it left two Steams on 2026-11-18 - the registered one in
->>"%SCRIPT%" echo # Program Files (x86), with the games, and an empty one under scoop that scripts 8 and 10
->>"%SCRIPT%" echo # then resolved first, so the Defender exclusion and the icon fix went to the wrong folder.
->>"%SCRIPT%" echo $steamOther = @("${env:ProgramFiles(x86)}\Steam\steam.exe", "$env:ProgramFiles\Steam\steam.exe", ([string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamExe -replace '/', '\')) ^| Where-Object { $_ -and $_ -notmatch '\\scoop\\' -and (Test-Path -LiteralPath $_) } ^| Select-Object -First 1
->>"%SCRIPT%" echo if ($steamOther -and -not (Test-ScoopApp "steam")) { Write-Host "Steam already installed at $steamOther, not adding a Scoop copy." -ForegroundColor Yellow }
->>"%SCRIPT%" echo else { Install-ScoopApp "steam" "Steam" "games" }
->>"%SCRIPT%" echo Install-ScoopApp "epic-games-launcher" "Epic Games Launcher" "games"
->>"%SCRIPT%" echo Install-ScoopApp "prismlauncher" "Prism Launcher" "games"
+>>"%SCRIPT%" echo # Retire the old portable Scoop copies once the installed version verified (persist data kept:
+>>"%SCRIPT%" echo # "scoop uninstall" without -p). Games in a Steam library on another drive are untouched; add the
+>>"%SCRIPT%" echo # library once in Steam ^> Settings ^> Storage if it was only known to the Scoop copy.
+>>"%SCRIPT%" echo . "%~dp0sources\remove-scoop-copy.ps1"
+>>"%SCRIPT%" echo foreach ($entry in $gameApps) {
+>>"%SCRIPT%" echo     if (-not (Test-ScoopApp $entry.Scoop)) { continue }
+>>"%SCRIPT%" echo     if (-not (Test-WingetApp $entry.Id)) { Write-Host "Keeping the Scoop copy of $($entry.Name): the installed version is missing." -ForegroundColor Yellow; continue }
+>>"%SCRIPT%" echo     if (-not (Remove-ScoopCopy -Package $entry.Scoop -Name $entry.Name)) { $null = $failures.Add("$($entry.Name) (old Scoop copy)") }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Repoint pins and shortcuts left aiming at a removed Scoop copy (warns only).
+>>"%SCRIPT%" echo $null = Repair-ScoopShortcuts
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Install-WingetApp "Overwolf.CurseForge" "CurseForge"
 >>"%SCRIPT%" echo Install-WingetApp "goatcorp.XIVLauncher" "XIVLauncher"
@@ -143,6 +122,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # FFXIV TexTools (Modding Tool) - not on any package manager
+>>"%SCRIPT%" echo # The installer (back since v3.1.1.7) puts it in Program Files\FFXIV TexTools\FFXIV_TexTools; the zip
+>>"%SCRIPT%" echo # fallback in %%LOCALAPPDATA%%\TexTools. Checking only the zip path called a good install FAILED.
 >>"%SCRIPT%" echo $ttPath = "$env:LOCALAPPDATA\TexTools"
 >>"%SCRIPT%" echo # Install_TexTools.exe (back as a release asset since v3.1.1.7) installs to
 >>"%SCRIPT%" echo # "C:\Program Files\FFXIV TexTools\FFXIV_TexTools\", not to the zip folder below. Checking only

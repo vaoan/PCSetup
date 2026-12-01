@@ -582,8 +582,8 @@ Describe "2-setup-windows" {
     It "7-Zip installed" {
         (Get-Command 7z -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
     }
-    It "Notepad++ installed" {
-        (Get-Command notepad++ -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
+    It "Notepad++ installed" -Skip:($IsCI) {
+        Test-WingetPackageInstalled -Id 'Notepad++.Notepad++' | Should -BeTrue
     }
     It "PuTTY installed" {
         (Get-Command putty -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
@@ -598,18 +598,16 @@ Describe "2-setup-windows" {
         (cloudflared --version 2>&1) | Should -Match 'cloudflared version'
     }
     # GUI/winget-only — skip in CI containers
-    # These are Scoop apps now. The old assertions hardcoded the Chocolatey-era
-    # 'C:\Program Files\...' paths, so they stayed red no matter what the setup script did -
-    # which is why VLC being genuinely uninstalled went unnoticed.
-    It "WinRAR installed" -Skip:($IsCI) {
-        $installed = (Test-ScoopPackageInstalled -Package 'winrar') -or
-            (Test-Path 'C:\Program Files\WinRAR\WinRAR.exe')
-        [bool]$installed | Should -BeTrue
+    # Real installers now (winget), not Scoop's portable copies: those had no context menu, no
+    # associations and no Apps entry - WinRAR looked "not installed" because of it.
+    It "WinRAR installed, with its Explorer context menu" -Skip:($IsCI) {
+        Test-Path "$env:ProgramFiles\WinRAR\WinRAR.exe" | Should -BeTrue
+        $k = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey('*\shellex\ContextMenuHandlers\WinRAR')
+        $k | Should -Not -BeNullOrEmpty
+        $k.Close()
     }
     It "VLC installed" -Skip:($IsCI) {
-        $installed = (Test-ScoopPackageInstalled -Package 'vlc') -or
-            (Test-Path 'C:\Program Files\VideoLAN\VLC\vlc.exe')
-        [bool]$installed | Should -BeTrue
+        Test-Path "$env:ProgramFiles\VideoLAN\VLC\vlc.exe" | Should -BeTrue
     }
     It "Firefox installed" -Skip:($IsCI) {
         $installed = (Get-Command firefox -ErrorAction SilentlyContinue) -or
@@ -619,10 +617,10 @@ Describe "2-setup-windows" {
         [bool]$installed | Should -BeTrue
     }
     It "WinSCP installed" -Skip:($IsCI) {
-        (Get-Command winscp -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
+        Test-WingetPackageInstalled -Id 'WinSCP.WinSCP' | Should -BeTrue
     }
     It "EarTrumpet installed" -Skip:($IsCI) {
-        (Get-Command EarTrumpet -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
+        Test-WingetPackageInstalled -Id 'File-New-Project.EarTrumpet' | Should -BeTrue
     }
     It "Sourcetree installed" -Skip:($IsCI) {
         $installed = (Get-Command SourceTree -ErrorAction SilentlyContinue) -or
@@ -632,7 +630,7 @@ Describe "2-setup-windows" {
         [bool]$installed | Should -BeTrue
     }
     It "GitHub Desktop installed" -Skip:($IsCI) {
-        $installed = (Get-Command GitHubDesktop -ErrorAction SilentlyContinue) -or (Test-Path "$env:LOCALAPPDATA\GitHubDesktop\GitHubDesktop.exe")
+        $installed = (Test-Path "$env:LOCALAPPDATA\GitHubDesktop\GitHubDesktop.exe") -or (Test-WingetPackageInstalled -Id 'GitHub.GitHubDesktop')
         $installed | Should -BeTrue
     }
     It "ProtonVPN installed" -Skip:($IsCI) {
@@ -651,8 +649,7 @@ Describe "2-setup-windows" {
         [bool]$installed | Should -BeTrue
     }
     It "Streamlabs OBS installed" -Skip:($IsCI) {
-        $installed = (Test-ScoopPackageInstalled -Package 'streamlabs-obs') -or
-            (Get-Command streamlabs-obs -ErrorAction SilentlyContinue) -or
+        $installed = (Get-Command streamlabs-obs -ErrorAction SilentlyContinue) -or
             (Test-Path "$env:ProgramFiles\Streamlabs OBS\Streamlabs OBS.exe") -or
             (Test-Path "$env:ProgramFiles\Streamlabs\Streamlabs Desktop\Streamlabs Desktop.exe") -or
             (Test-WingetPackageInstalled -Id 'Streamlabs.Streamlabs')
@@ -678,6 +675,83 @@ Describe "2-setup-windows" {
     }
     It "Claude Code installed" -Skip:($IsCI) {
         (Get-Command claude -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
+    }
+    It "GUI apps come from real installers; Scoop is left only for what has none" {
+        # Scoop's GUI manifests are portable (zip, or the vendor setup opened with 7-Zip and never
+        # run): no context menu, associations, Apps entry or services, one account only.
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        $bat | Should -Not -Match '\$scoopApps'
+        $scoopCalls = @([regex]::Matches($bat, "echo Install-ScoopApp '([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        ($scoopCalls | Sort-Object) -join ',' | Should -Be 'JetBrainsMono-NF,ontopreplica'
+        foreach ($pair in @("RARLab\.WinRAR';\s+Name = 'WinRAR';\s+Scoop = 'winrar'", "Google\.Chrome'", "VideoLAN\.VLC'", "Mozilla\.Firefox'", "Microsoft\.VisualStudioCode'.*Scope = 'machine'", "9NCBCSZSJRSB'.*Source = 'msstore'")) {
+            $bat | Should -Match $pair
+        }
+        # Old portable copies are retired only after the installed one verified, never purged.
+        $bat.IndexOf('. "%~dp0sources\remove-scoop-copy.ps1"') | Should -BeGreaterThan $bat.IndexOf('foreach ($entry in $wingetApps) { Install-WingetApp')
+        $bat | Should -Match 'if \(-not \(Test-WingetApp \$entry\.Id\)\)'
+        # WinRAR 7 registers only in the Win11 new menu; script 7 forces the classic one.
+        $bat | Should -Match "SOFTWARE\\Classes\\\*\\shellex\\ContextMenuHandlers\\WinRAR"
+        $bat | Should -Match "SetValue\('LegacyMenu', 1"
+        $games = Get-Content (Join-Path $PSScriptRoot "..\6-setup-games.bat") -Raw
+        $games | Should -Not -Match 'Install-ScoopApp'
+        $games | Should -Match "Id = 'Valve\.Steam'"
+        $games | Should -Match 'remove-scoop-copy\.ps1'
+        $work = Get-Content (Join-Path $PSScriptRoot "..\optional\setup-work.bat") -Raw
+        $work | Should -Not -Match "echo Install-ScoopApp '"
+        $helper = Get-Content (Join-Path $PSScriptRoot "..\sources\remove-scoop-copy.ps1") -Raw
+        $helper | Should -Match 'scoop uninstall \$Package '
+        $helper | Should -Not -Match '& scoop uninstall[^\r\n]*(-p\b|--purge)'
+        # Pins and shortcuts aiming at the removed copy are repointed (Chrome's taskbar pin broke).
+        foreach ($b in @($bat, $games, $work)) { $b | Should -Match 'echo \$null = Repair-ScoopShortcuts' }
+    }
+    It "step 0 installs Git, Python and Java with their installers, Scoop only as fallback" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        foreach ($id in 'Git.Git', 'Python.Python.3.15', 'EclipseAdoptium.Temurin.17.JDK', 'EclipseAdoptium.Temurin.8.JDK') {
+            $s | Should -Match "-WingetId '$([regex]::Escape($id))'"
+        }
+        $s | Should -Not -Match "Invoke-Logged 'Git' \{ Install-ScoopPackage"
+        $s | Should -Not -Match "Install-ScoopPackage 'temurin"
+        # No credential store: the installer option, plus a read-back removal.
+        $s | Should -Match '/o:UseCredentialManager=Disabled'
+        $s | Should -Match 'config --system --unset-all credential\.helper'
+        # Java 8 keeps JAVA_HOME through its MSI; 17 stays off PATH.
+        $s | Should -Match "Temurin\.8\.JDK'[^\r\n]*\r?\n[^\r\n]*FeatureJavaHome"
+        $s | Should -Match "Temurin\.17\.JDK'[^\r\n]*\r?\n[^\r\n]*'ADDLOCAL=FeatureMain'\)"
+        # CI has no winget: the Scoop fallback must stay.
+        $s | Should -Match "PCSETUP_CI -ne '1'\) -and \[bool\]\(Get-Command winget"
+        # The fallback still records a failure, so a portable copy never passes silently.
+        $s | Should -Match 'the portable Scoop copy is used instead'
+        $s.IndexOf("Install-InstalledOrScoop -Name 'Git'") | Should -BeGreaterThan $s.IndexOf('& scoop update')
+        $unlock = Get-Content (Join-Path $PSScriptRoot "..\optional\unlock-pdf.ps1") -Raw
+        $unlock | Should -Match "'%JAVA_HOME%\\bin\\javaw\.exe'"
+    }
+    It "Repair-ScoopShortcuts repoints a stale Scoop pin in place and keeps its arguments" -Skip:($IsCI) {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ("scoop-lnk-" + [guid]::NewGuid().ToString('N'))
+        $appData = Join-Path $root 'AppData'; $progData = Join-Path $root 'ProgramData'; $public = Join-Path $root 'Public'
+        $installed = Join-Path $root 'Program Files\FakeApp'
+        $pins = Join-Path $appData 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+        $allUsers = Join-Path $progData 'Microsoft\Windows\Start Menu\Programs'
+        foreach ($d in @($pins, $allUsers, $installed, (Join-Path $public 'Desktop'))) { New-Item -ItemType Directory -Force $d | Out-Null }
+        $leaf = "pcsetup-fake-$([guid]::NewGuid().ToString('N').Substring(0,8)).exe"
+        Set-Content (Join-Path $installed $leaf) 'x'
+        $sh = New-Object -ComObject WScript.Shell
+        $ok = $sh.CreateShortcut((Join-Path $allUsers 'FakeApp.lnk')); $ok.TargetPath = Join-Path $installed $leaf; $ok.Save()
+        $stale = Join-Path $pins 'FakeApp.lnk'
+        $s = $sh.CreateShortcut($stale)
+        $s.TargetPath = "C:\Users\nobody\scoop\apps\fakeapp\current\$leaf"
+        $s.WorkingDirectory = 'C:\Users\nobody\scoop\apps\fakeapp\current'
+        $s.Arguments = '--keep-me'
+        $s.Save()
+        $helper = Join-Path $PSScriptRoot '..\sources\remove-scoop-copy.ps1'
+        $cmd = "`$env:APPDATA='$appData'; `$env:ProgramData='$progData'; `$env:PUBLIC='$public'; . '$helper'; exit (Repair-ScoopShortcuts)"
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cmd | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $after = $sh.CreateShortcut($stale)
+            $after.TargetPath | Should -Be (Join-Path $installed $leaf)
+            $after.WorkingDirectory | Should -Be $installed
+            $after.Arguments | Should -Be '--keep-me'
+        } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     }
     It "Patch My PC declared in the winget table" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
@@ -932,10 +1006,12 @@ Describe "6-setup-games" {
         $bat | Should -Not -Match 'Test-Path \$ttExe'
     }
     # 2026-11-18: a hand-installed Steam in Program Files (x86) got an empty Scoop copy beside it.
+    # Steam now comes from winget (Valve.Steam), whose "winget list" check sees a hand-installed one,
+    # and no Scoop copy is ever installed.
     It "a Steam installed outside Scoop is not duplicated" {
         $bat = Get-Content (Join-Path $PSScriptRoot "..\6-setup-games.bat") -Raw
-        $bat | Should -Match '\$steamOther = '
-        $bat | Should -Match 'else \{ Install-ScoopApp "steam" "Steam" "games" \}'
+        $bat | Should -Match "Id = 'Valve\.Steam'"
+        $bat | Should -Not -Match '\^& scoop install'
     }
     It "Steam installed" -Skip:($IsCI) {
         $installed = (Get-Command steam -ErrorAction SilentlyContinue) -or (Test-Path "${env:ProgramFiles(x86)}\Steam\steam.exe")
@@ -2036,6 +2112,62 @@ Describe "repair-discord" {
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€\r
 # cloudflared scheduled tasks\r
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€\r
+Describe "optional installers" {
+    BeforeDiscovery {
+        $script:installerBats = @(Get-ChildItem (Join-Path $PSScriptRoot "..\optional\installers") -Filter *.bat -File |
+            ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } })
+    }
+    BeforeAll {
+        $script:ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+
+    It "<Name> is CRLF, elevates, clears PSModulePath and forwards its arguments" -ForEach $installerBats {
+        $raw = [IO.File]::ReadAllText($Path)
+        ($raw -replace "`r`n", '') | Should -Not -Match "`n"
+        $raw | Should -Match 'net session >nul 2>&1'
+        $raw | Should -Match 'set "PSModulePath="'
+        $raw | Should -Match '\.ps1" %\*'
+    }
+
+    It "<Name>'s .ps1 is ASCII, elevates and parses under Windows PowerShell 5.1" -ForEach $installerBats {
+        $ps1 = [IO.Path]::ChangeExtension($Path, '.ps1')
+        Test-Path -LiteralPath $ps1 | Should -BeTrue
+        @([IO.File]::ReadAllBytes($ps1) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+        (Get-Content -LiteralPath $ps1 -Raw) | Should -Match 'WindowsBuiltInRole\]::Administrator'
+        $out = & $ps51 -NoProfile -Command "`$e = `$null; [void][Management.Automation.Language.Parser]::ParseFile('$ps1', [ref]`$null, [ref]`$e); `$e.Count"
+        $out | Should -Be '0'
+    }
+
+    It "League of Legends comes from Riot's current installer, signature-checked, for all users" {
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-league-of-legends.ps1") -Raw
+        $ps1 | Should -Match 'installer/current/live\.'
+        $ps1 | Should -Match 'Get-AuthenticodeSignature'
+        $ps1 | Should -Match "--skip-to-install"
+        $ps1 | Should -Match "--disable-auto-launch"
+        $ps1 | Should -Match 'S-1-5-32-545'
+        $ps1 | Should -Match "CommonPrograms"
+        # --install-path is the folder for Riot Client AND League: passing the League folder nested
+        # both (League of Legends\Riot Client, League of Legends\League of Legends).
+        $ps1 | Should -Not -Match "[`"']--install-path"
+        # Riot Client must reopen unelevated, or the sign-in and every game it starts run as admin.
+        $ps1 | Should -Match 'explorer\.exe'
+    }
+
+    It "itch goes to one shared folder that every account's shortcut and link handler point at" {
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-itch.ps1") -Raw
+        $ps1 | Should -Match 'itch\.io/app/download\?platform=windows'
+        $ps1 | Should -Match 'Get-AuthenticodeSignature'
+        $ps1 | Should -Match "Join-Path \`$env:ProgramFiles 'itch'"
+        # Without --install-dir another account's itch-setup looks in ITS profile and installs a
+        # second copy there; the shortcuts and the itch: handler must carry it.
+        $ps1 | Should -Match '\$launchArgs\s*=\s*"--prefer-launch --appname itch --install-dir='
+        $ps1 | Should -Match 'Arguments = \$launchArgs'
+        $ps1 | Should -Match 'Registry\]::LocalMachine\.CreateSubKey\("SOFTWARE\\Classes\\\$proto"\)'
+        $ps1 | Should -Match 'S-1-5-32-545'
+        $ps1 | Should -Match 'explorer\.exe'
+    }
+}
+
 Describe "cloudflared scheduled tasks" {
     It "web installer uses boot plus logon triggers" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\cloudflared\install-tunnel.ps1") -Raw

@@ -98,7 +98,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     return [bool]($gpus ^| Where-Object { $_ -match $vendor })
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo function Install-WingetApp([string]$id, [string]$displayName = $id, [string]$source, [string]$requiresGpu, [bool]$optional = $false) {
+>>"%SCRIPT%" echo function Install-WingetApp([string]$id, [string]$displayName = $id, [string]$source, [string]$requiresGpu, [bool]$optional = $false, [string]$scope) {
 >>"%SCRIPT%" echo     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Write-Host "winget missing; cannot install $displayName." -ForegroundColor Red; Add-Failure $displayName; return }
 >>"%SCRIPT%" echo     if (Test-WingetApp $id) { Write-Host "$displayName already installed, skipping..." -ForegroundColor Yellow; return }
 >>"%SCRIPT%" echo     if ($requiresGpu -and -not (Test-GpuVendor $requiresGpu)) { Write-Host "$displayName skipped: no $requiresGpu GPU in this machine." -ForegroundColor Yellow; return }
@@ -107,6 +107,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     # and other benign states. Verify with winget list instead.
 >>"%SCRIPT%" echo     $wingetArgs = @('install', '--id', $id, '-e', '--accept-source-agreements', '--accept-package-agreements', '--silent', '--disable-interactivity')
 >>"%SCRIPT%" echo     if ($source) { $wingetArgs += @('--source', $source) }
+>>"%SCRIPT%" echo     if ($scope) { $wingetArgs += @('--scope', $scope) }
 >>"%SCRIPT%" echo     # winget prints nothing while captured, so the status line (net rate, installer cpu, its last line) is the only movement.
 >>"%SCRIPT%" echo     try { $null = Invoke-CommandWithStatus -Label "Installing $displayName (winget)" -FilePath winget.exe -ArgumentList $wingetArgs -WatchProcess msiexec -WatchService msiserver } catch { Write-Host "$displayName install error: $($_.Exception.Message)" -ForegroundColor Yellow }
 >>"%SCRIPT%" echo     if (Wait-InstalledCheck { Test-WingetApp $id }) { Write-Host "$displayName installed." -ForegroundColor Green }
@@ -153,45 +154,45 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo $bucketNames = @(^& scoop bucket list 2^>$null ^| ForEach-Object { $_.Name })
 >>"%SCRIPT%" echo foreach ($bucket in 'extras', 'versions', 'nerd-fonts') { if ($bucketNames -notcontains $bucket) { Write-Host "Scoop bucket $bucket is missing - run 0-init-prereqs.bat first." -ForegroundColor Red; Add-Failure "Scoop bucket $bucket (run 0-init-prereqs.bat)" } }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # winamp was removed from every Scoop bucket upstream, so it moved to winget below.
->>"%SCRIPT%" echo # discord is a direct download below (see there): Scoop's extras/discord manifest does NOT ship Discord's
->>"%SCRIPT%" echo # own build - it downloads github.com/portapps/discord-portable, a third-party portable
->>"%SCRIPT%" echo # repackage that lagged the official client by months (1.0.9232 vs 1.0.9251) and
->>"%SCRIPT%" echo # redirects Discord's data dir and self-updater. Discord force-updates and refuses to
->>"%SCRIPT%" echo # connect on stale builds, so the lag is a recurring breakage, not a cosmetic detail.
->>"%SCRIPT%" echo $scoopApps = @('googlechrome','winrar','vlc','spotify','handbrake','sharex','notepadplusplus','telegram','qbittorrent','cloudflared','firefox','putty','winscp','bleachbit','wiztree','eartrumpet','sourcetree','vscode','github','ontopreplica','onlyoffice-desktopeditors','streamlabs-obs','clink')
->>"%SCRIPT%" echo foreach ($app in $scoopApps) { Install-ScoopApp $app }
->>"%SCRIPT%" echo Install-ScoopApp 'bulk-crap-uninstaller' 'Bulk Crap Uninstaller'
+>>"%SCRIPT%" echo # Everything with a real installer is installed with it (winget table below). Scoop's GUI manifests
+>>"%SCRIPT%" echo # are portable: they unpack a zip, or open the vendor's setup with 7-Zip ("setup.exe#/dl.7z") without
+>>"%SCRIPT%" echo # running it, so the app had no right-click menu, no file associations, no Apps entry and existed for
+>>"%SCRIPT%" echo # one account only - WinRAR looked "not installed" for exactly that reason. Only two stay on Scoop:
+>>"%SCRIPT%" echo # OnTopReplica, which only ships a zip (no release since 2018), and the Nerd Font, whose Scoop manifest
+>>"%SCRIPT%" echo # runs a real font install and is newer than winget's.
+>>"%SCRIPT%" echo # winamp was removed from every Scoop bucket upstream. discord is a direct download below (see there).
+>>"%SCRIPT%" echo Install-ScoopApp 'ontopreplica' 'OnTopReplica'
 >>"%SCRIPT%" echo Install-ScoopApp 'JetBrainsMono-NF' 'JetBrainsMono Nerd Font'
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo Refresh-SetupEnvironment
->>"%SCRIPT%" echo if (Get-Command clink -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo     Write-Host "Enabling Clink autorun for cmd.exe..." -ForegroundColor Cyan
->>"%SCRIPT%" echo     ^& clink autorun install ^| Out-Null
->>"%SCRIPT%" echo     # Read back what cmd.exe actually runs at start (HKCU Command Processor AutoRun).
->>"%SCRIPT%" echo     $autoRun = [string](Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Command Processor' -Name AutoRun -ErrorAction SilentlyContinue).AutoRun
->>"%SCRIPT%" echo     if ($autoRun -match 'clink') { Write-Host "Clink autorun on." -ForegroundColor Green } else { Write-Host "Clink autorun is not set." -ForegroundColor Red; Add-Failure 'Clink autorun' }
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo else { Write-Host "Clink is not installed (see the Scoop failures above); no autorun." -ForegroundColor Red; Add-Failure 'Clink autorun' }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # EarTrumpet from Scoop has no autostart: the Store build registers its own startup task, the
->>"%SCRIPT%" echo # portable one does not, so the tray mixer was gone after every reboot. The Run value points at
->>"%SCRIPT%" echo # Scoop's 'current' junction, so it survives "scoop update". Check, act, read back.
->>"%SCRIPT%" echo $earPrefix = ^& scoop prefix eartrumpet 2^>$null 6^>$null
->>"%SCRIPT%" echo $earExe = if ($earPrefix) { Join-Path $earPrefix 'EarTrumpet.exe' } else { $null }
->>"%SCRIPT%" echo if ($earExe -and (Test-Path $earExe)) {
->>"%SCRIPT%" echo     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
->>"%SCRIPT%" echo     $earValue = '"' + $earExe + '"'
->>"%SCRIPT%" echo     if ((Get-ItemProperty -Path $runKey -Name 'EarTrumpet' -ErrorAction SilentlyContinue).EarTrumpet -ne $earValue) {
->>"%SCRIPT%" echo         Set-ItemProperty -Path $runKey -Name 'EarTrumpet' -Value $earValue
->>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     if ((Get-ItemProperty -Path $runKey -Name 'EarTrumpet' -ErrorAction SilentlyContinue).EarTrumpet -eq $earValue) { Write-Host "EarTrumpet starts at logon." -ForegroundColor Green }
->>"%SCRIPT%" echo     else { Write-Host "EarTrumpet autostart FAILED." -ForegroundColor Red; Add-Failure 'EarTrumpet autostart' }
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo else { Write-Host "EarTrumpet not installed; skipping autostart." -ForegroundColor Yellow }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Add an app by adding a row. Source is only needed for msstore-only packages.
+>>"%SCRIPT%" echo # Add an app by adding a row. Source is only needed for msstore-only packages. Scope = 'machine' where
+>>"%SCRIPT%" echo # the package offers both, so it is installed once for every account. Scoop = the old portable Scoop
+>>"%SCRIPT%" echo # package this row replaces; it is removed once the installed one is verified (persist data kept).
+>>"%SCRIPT%" echo # Spotify comes from the Store: its own installer refuses to run elevated.
 >>"%SCRIPT%" echo $wingetApps = @(
+>>"%SCRIPT%" echo     @{ Id = 'Google.Chrome';                   Name = 'Google Chrome';  Scoop = 'googlechrome' },
+>>"%SCRIPT%" echo     @{ Id = 'RARLab.WinRAR';                   Name = 'WinRAR';         Scoop = 'winrar' },
+>>"%SCRIPT%" echo     @{ Id = '7zip.7zip';                       Name = '7-Zip' },
+>>"%SCRIPT%" echo     @{ Id = 'VideoLAN.VLC';                    Name = 'VLC';            Scoop = 'vlc' },
+>>"%SCRIPT%" echo     @{ Id = '9NCBCSZSJRSB';                    Name = 'Spotify';        Scoop = 'spotify'; Source = 'msstore' },
+>>"%SCRIPT%" echo     @{ Id = 'HandBrake.HandBrake';             Name = 'HandBrake';      Scoop = 'handbrake' },
+>>"%SCRIPT%" echo     @{ Id = 'ShareX.ShareX';                   Name = 'ShareX';         Scoop = 'sharex' },
+>>"%SCRIPT%" echo     @{ Id = 'Notepad++.Notepad++';             Name = 'Notepad++';      Scoop = 'notepadplusplus' },
+>>"%SCRIPT%" echo     @{ Id = 'Telegram.TelegramDesktop';        Name = 'Telegram';       Scoop = 'telegram' },
+>>"%SCRIPT%" echo     @{ Id = 'qBittorrent.qBittorrent';         Name = 'qBittorrent';    Scoop = 'qbittorrent' },
+>>"%SCRIPT%" echo     @{ Id = 'Cloudflare.cloudflared';          Name = 'cloudflared';    Scoop = 'cloudflared' },
+>>"%SCRIPT%" echo     @{ Id = 'Mozilla.Firefox';                 Name = 'Firefox';        Scoop = 'firefox' },
+>>"%SCRIPT%" echo     @{ Id = 'PuTTY.PuTTY';                     Name = 'PuTTY';          Scoop = 'putty' },
+>>"%SCRIPT%" echo     @{ Id = 'WinSCP.WinSCP';                   Name = 'WinSCP';         Scoop = 'winscp' },
+>>"%SCRIPT%" echo     @{ Id = 'BleachBit.BleachBit';             Name = 'BleachBit';      Scoop = 'bleachbit' },
+>>"%SCRIPT%" echo     @{ Id = 'AntibodySoftware.WizTree';        Name = 'WizTree';        Scoop = 'wiztree' },
+>>"%SCRIPT%" echo     @{ Id = 'File-New-Project.EarTrumpet';     Name = 'EarTrumpet';     Scoop = 'eartrumpet' },
+>>"%SCRIPT%" echo     @{ Id = 'Atlassian.Sourcetree';            Name = 'Sourcetree';     Scoop = 'sourcetree' },
+>>"%SCRIPT%" echo     @{ Id = 'Microsoft.VisualStudioCode';      Name = 'VS Code';        Scoop = 'vscode'; Scope = 'machine' },
+>>"%SCRIPT%" echo     @{ Id = 'GitHub.GitHubDesktop';            Name = 'GitHub Desktop'; Scoop = 'github' },
+>>"%SCRIPT%" echo     @{ Id = 'ONLYOFFICE.DesktopEditors';       Name = 'OnlyOffice';     Scoop = 'onlyoffice-desktopeditors' },
+>>"%SCRIPT%" echo     @{ Id = 'Streamlabs.Streamlabs';           Name = 'Streamlabs Desktop'; Scoop = 'streamlabs-obs' },
+>>"%SCRIPT%" echo     @{ Id = 'chrisant996.Clink';               Name = 'Clink';          Scoop = 'clink' },
+>>"%SCRIPT%" echo     @{ Id = 'Klocman.BulkCrapUninstaller';     Name = 'Bulk Crap Uninstaller'; Scoop = 'bulk-crap-uninstaller' },
 >>"%SCRIPT%" echo     @{ Id = 'CodecGuide.K-LiteCodecPack.Mega'; Name = 'K-Lite Codec Pack Mega' },
 >>"%SCRIPT%" echo     @{ Id = 'pCloudAG.pCloudDrive';            Name = 'pCloud Drive' },
 >>"%SCRIPT%" echo     @{ Id = 'Devolutions.RemoteDesktopManager'; Name = 'Remote Desktop Manager' },
@@ -211,7 +212,75 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     @{ Id = 'IObit.DriverBooster';             Name = 'Driver Booster' },
 >>"%SCRIPT%" echo     @{ Id = 'XP8CLZL93F5Z4P';                  Name = 'NVIDIA App'; Source = 'msstore'; RequiresGpu = 'NVIDIA'; Optional = $true }
 >>"%SCRIPT%" echo )
->>"%SCRIPT%" echo foreach ($entry in $wingetApps) { Install-WingetApp $entry.Id $entry.Name $entry.Source $entry.RequiresGpu ([bool]$entry.Optional) }
+>>"%SCRIPT%" echo foreach ($entry in $wingetApps) { Install-WingetApp $entry.Id $entry.Name $entry.Source $entry.RequiresGpu ([bool]$entry.Optional) $entry.Scope }
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # WinRAR 7 puts its commands only in Windows 11's NEW context menu (a sparse package,
+>>"%SCRIPT%" echo # WinRAR.ShellExtension) and leaves its classic handler unregistered (HKCU\Software\WinRAR\Setup
+>>"%SCRIPT%" echo # LegacyMenu=0). 7-context-menu-terminal-install.bat forces the CLASSIC menu, so right-click showed
+>>"%SCRIPT%" echo # no WinRAR at all. Register the classic handler machine-wide (every account), set LegacyMenu=1 so
+>>"%SCRIPT%" echo # WinRAR's own settings agree, and read back. The handler CLSID itself is registered by the installer.
+>>"%SCRIPT%" echo $rarClsid = '{B41DB860-64E4-11D2-9906-E49FADC173CA}'
+>>"%SCRIPT%" echo if (Test-Path (Join-Path $env:ProgramFiles 'WinRAR\RarExt.dll')) {
+>>"%SCRIPT%" echo     $rarKeys = @('SOFTWARE\Classes\*\shellex\ContextMenuHandlers\WinRAR', 'SOFTWARE\Classes\Folder\shellex\ContextMenuHandlers\WinRAR', 'SOFTWARE\Classes\Directory\shellex\DragDropHandlers\WinRAR', 'SOFTWARE\Classes\Drive\shellex\DragDropHandlers\WinRAR', 'SOFTWARE\Classes\Folder\shellex\DragDropHandlers\WinRAR')
+>>"%SCRIPT%" echo     $rarOk = $true
+>>"%SCRIPT%" echo     foreach ($p in $rarKeys) {
+>>"%SCRIPT%" echo         $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($p)
+>>"%SCRIPT%" echo         if ([string]$k.GetValue('') -ne $rarClsid) { $k.SetValue('', $rarClsid) }
+>>"%SCRIPT%" echo         if ([string]$k.GetValue('') -ne $rarClsid) { $rarOk = $false }
+>>"%SCRIPT%" echo         $k.Close()
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\WinRAR\Setup')
+>>"%SCRIPT%" echo     $k.SetValue('LegacyMenu', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+>>"%SCRIPT%" echo     if ([int]$k.GetValue('LegacyMenu') -ne 1) { $rarOk = $false }
+>>"%SCRIPT%" echo     $k.Close()
+>>"%SCRIPT%" echo     if ($rarOk) { Write-Host "WinRAR right-click menu registered (classic menu, all accounts)." -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "WinRAR right-click menu FAILED to register." -ForegroundColor Red; Add-Failure 'WinRAR context menu' }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # Retire the portable Scoop copies, only for apps whose installed version verified. Check, act, verify.
+>>"%SCRIPT%" echo . "%~dp0sources\remove-scoop-copy.ps1"
+>>"%SCRIPT%" echo foreach ($entry in $wingetApps) {
+>>"%SCRIPT%" echo     if (-not $entry.Scoop -or -not (Test-ScoopApp $entry.Scoop)) { continue }
+>>"%SCRIPT%" echo     if (-not (Test-WingetApp $entry.Id)) { Write-Host "Keeping the Scoop copy of $($entry.Name): the installed version is missing." -ForegroundColor Yellow; continue }
+>>"%SCRIPT%" echo     if (-not (Remove-ScoopCopy -Package $entry.Scoop -Name $entry.Name)) { Add-Failure "$($entry.Name) (old Scoop copy)" }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Pins, Desktop and Start shortcuts (Chrome web apps too) still aiming at a removed Scoop copy are
+>>"%SCRIPT%" echo # repointed in place to the installed app, so the taskbar icon is not left broken. Warns only.
+>>"%SCRIPT%" echo $null = Repair-ScoopShortcuts
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # Clink: the installer puts it in Program Files without touching PATH. Inject into cmd.exe unless an
+>>"%SCRIPT%" echo # AutoRun (machine or user) already loads it, then read back.
+>>"%SCRIPT%" echo function Get-ClinkAutoRun {
+>>"%SCRIPT%" echo     foreach ($hive in [Microsoft.Win32.Registry]::LocalMachine, [Microsoft.Win32.Registry]::CurrentUser) {
+>>"%SCRIPT%" echo         $k = $hive.OpenSubKey('Software\Microsoft\Command Processor')
+>>"%SCRIPT%" echo         if ($k) { $v = [string]$k.GetValue('AutoRun'); $k.Close(); if ($v -match 'clink') { return $v } }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     return $null
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $clinkExe = @("${env:ProgramFiles(x86)}\clink\clink_x64.exe", "$env:ProgramFiles\clink\clink_x64.exe") ^| Where-Object { Test-Path $_ } ^| Select-Object -First 1
+>>"%SCRIPT%" echo if (Get-ClinkAutoRun) { Write-Host "Clink autorun already enabled." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo elseif ($clinkExe) {
+>>"%SCRIPT%" echo     Write-Host "Enabling Clink autorun for cmd.exe..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     ^& $clinkExe autorun install ^| Out-Null
+>>"%SCRIPT%" echo     if (Get-ClinkAutoRun) { Write-Host "Clink autorun enabled." -ForegroundColor Green } else { Write-Host "Clink autorun FAILED." -ForegroundColor Red; Add-Failure 'Clink autorun' }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else { Write-Host "Clink not found; skipping autorun." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # EarTrumpet is an MSIX package now. Its startup task only switches on after the app's first run, so
+>>"%SCRIPT%" echo # a fresh install would have no tray mixer after reboot. The Run value starts it through its package
+>>"%SCRIPT%" echo # app ID (the install folder is versioned and changes on every update). Check, act, read back.
+>>"%SCRIPT%" echo $earPkg = Get-AppxPackage -Name '*EarTrumpet*' -ErrorAction SilentlyContinue ^| Select-Object -First 1
+>>"%SCRIPT%" echo $runPath = 'Software\Microsoft\Windows\CurrentVersion\Run'
+>>"%SCRIPT%" echo if ($earPkg) {
+>>"%SCRIPT%" echo     $earAppId = ((Get-AppxPackageManifest $earPkg).Package.Applications.Application ^| Select-Object -First 1).Id
+>>"%SCRIPT%" echo     $earValue = 'explorer.exe shell:AppsFolder\' + $earPkg.PackageFamilyName + '!' + $earAppId
+>>"%SCRIPT%" echo     $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runPath)
+>>"%SCRIPT%" echo     if ([string]$rk.GetValue('EarTrumpet') -ne $earValue) { $rk.SetValue('EarTrumpet', $earValue) }
+>>"%SCRIPT%" echo     if ([string]$rk.GetValue('EarTrumpet') -eq $earValue) { Write-Host "EarTrumpet starts at logon." -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "EarTrumpet autostart FAILED." -ForegroundColor Red; Add-Failure 'EarTrumpet autostart' }
+>>"%SCRIPT%" echo     $rk.Close()
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else { Write-Host "EarTrumpet not installed; skipping autostart." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Driver Booster's installer registers elevated logon tasks (scheduler, auto-update, "SkipUAC")
 >>"%SCRIPT%" echo # and launches the app. Strip every IObit autostart, task, service and background process; the

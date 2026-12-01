@@ -57,21 +57,27 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Refresh-SetupEnvironment
->>"%SCRIPT%" echo if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
->>"%SCRIPT%" echo     Write-Host "Scoop is missing. Run 0-init-prereqs.bat first." -ForegroundColor Red
->>"%SCRIPT%" echo     exit 1
->>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo Install-ScoopApp 'slack' 'Slack'
->>"%SCRIPT%" echo Install-ScoopApp 'aws' 'AWS CLI'
->>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # Real installers only. Slack and the AWS CLI used to come from Scoop (portable copies); Scoop =
+>>"%SCRIPT%" echo # the old package, removed below once the installed one verified.
 >>"%SCRIPT%" echo $wingetApps = @(
+>>"%SCRIPT%" echo     @{ Id = 'SlackTechnologies.Slack'; Name = 'Slack';   Scoop = 'slack' },
+>>"%SCRIPT%" echo     @{ Id = 'Amazon.AWSCLI';         Name = 'AWS CLI'; Scoop = 'aws' },
 >>"%SCRIPT%" echo     @{ Id = 'LinearOrbit.Linear';    Name = 'Linear' },
 >>"%SCRIPT%" echo     @{ Id = 'Figma.Figma';           Name = 'Figma' },
 >>"%SCRIPT%" echo     @{ Id = 'Docker.DockerDesktop';  Name = 'Docker Desktop' },
 >>"%SCRIPT%" echo     @{ Id = 'Codeium.Windsurf';      Name = 'Windsurf' }
 >>"%SCRIPT%" echo )
 >>"%SCRIPT%" echo foreach ($entry in $wingetApps) { Install-WingetApp $entry.Id $entry.Name }
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo . "%~dp0..\sources\remove-scoop-copy.ps1"
+>>"%SCRIPT%" echo foreach ($entry in $wingetApps) {
+>>"%SCRIPT%" echo     if (-not $entry.Scoop -or -not (Get-Command scoop -ErrorAction SilentlyContinue) -or -not (Test-ScoopApp $entry.Scoop)) { continue }
+>>"%SCRIPT%" echo     if (-not (Test-WingetApp $entry.Id)) { continue }
+>>"%SCRIPT%" echo     if (-not (Remove-ScoopCopy -Package $entry.Scoop -Name $entry.Name)) { Add-Failure "$($entry.Name) (old Scoop copy)" }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Repoint pins and shortcuts left aiming at a removed Scoop copy (warns only).
+>>"%SCRIPT%" echo $null = Repair-ScoopShortcuts
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {

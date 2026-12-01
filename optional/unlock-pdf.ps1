@@ -15,7 +15,8 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # only wires it into Windows:
 #   1. builds the jar (unlock-pdf\build.ps1) if it is missing or older than its source;
 #   2. creates "Unlock PDF" shortcuts (padlock icon) on the Desktop and in the Start menu, pointing
-#      at javaw through Scoop's 'current' junction so a Java update does not break them;
+#      at '%JAVA_HOME%\bin\javaw.exe' (kept unexpanded in the .lnk) so a Java update does not
+#      break them: Temurin's MSI installs into a versioned folder and moves JAVA_HOME along;
 #   3. opens the app NOT elevated (through explorer.exe): Windows blocks drag-and-drop from
 #      Explorer into an elevated window (UIPI), so an app started from this elevated script
 #      directly would accept no drops at all. A file dropped on the .bat is handed to the app.
@@ -32,10 +33,15 @@ $failures = New-Object System.Collections.Generic.List[string]
 function Write-Ok([string]$t)  { Write-Host "  OK  $t" -ForegroundColor Green }
 function Write-Bad([string]$t) { Write-Host "  XX  $t" -ForegroundColor Red }
 
-# --- Java: javaw from Temurin 17 (0-init-prereqs installs it), else whatever is on PATH ----------
+# --- Java: the app runs on Java 8+. %JAVA_HOME% (0-init-prereqs: Temurin 8, kept current by its MSI)
+# first, so the shortcut survives updates; else Scoop's 'current' junction; else whatever is on PATH.
 $javaw = $null
-$jdk17 = (& scoop prefix temurin17-jdk 2>$null | Out-String).Trim()
-if ($jdk17 -and (Test-Path -LiteralPath (Join-Path $jdk17 'bin\javaw.exe'))) { $javaw = Join-Path $jdk17 'bin\javaw.exe' }
+$machineHome = [Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine')
+if ($machineHome -and (Test-Path -LiteralPath (Join-Path $machineHome 'bin\javaw.exe'))) { $env:JAVA_HOME = $machineHome; $javaw = '%JAVA_HOME%\bin\javaw.exe' }
+if (-not $javaw) {
+    $jdk17 = (& scoop prefix temurin17-jdk 2>$null | Out-String).Trim()
+    if ($jdk17 -and (Test-Path -LiteralPath (Join-Path $jdk17 'bin\javaw.exe'))) { $javaw = Join-Path $jdk17 'bin\javaw.exe' }
+}
 if (-not $javaw) { $c = Get-Command javaw -ErrorAction SilentlyContinue; if ($c) { $javaw = $c.Source } }
 if (-not $javaw) { Write-Bad 'Java is not installed (0-init-prereqs.bat installs Temurin).'; exit 1 }
 Write-Ok "Java: $javaw"
@@ -78,7 +84,7 @@ foreach ($lnkPath in $targets) {
     $lnk.Description = 'Unlock PDF - drop password-protected PDFs, type the password, get copies without it'
     $lnk.Save()
     $check = $ws.CreateShortcut($lnkPath)
-    if ((Test-Path -LiteralPath $lnkPath) -and $check.TargetPath -eq $javaw -and $check.Arguments -like "*unlock-pdf.jar*") { Write-Ok "shortcut: $lnkPath" }
+    if ((Test-Path -LiteralPath $lnkPath) -and $check.TargetPath -eq [Environment]::ExpandEnvironmentVariables($javaw) -and $check.Arguments -like "*unlock-pdf.jar*") { Write-Ok "shortcut: $lnkPath" }
     else { $failures.Add("shortcut not written: $lnkPath"); Write-Bad "shortcut not written: $lnkPath" }
 }
 
