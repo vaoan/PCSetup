@@ -1010,11 +1010,13 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 ### 0.1-ownerships.bat
 Takes ownership of **every drive except the Windows one** (owner's ask, 2026-12-01): the account
 running the setup becomes owner of every file and folder, and `OWNER RIGHTS` (`*S-1-3-4`) gets full
-control - the same as script 9's drive "Take Ownership" entry (`takeown /f <path> /r /d Y` +
-`icacls <path> /grant *S-1-3-4:F /t /c`). After a format the data drives still carry the old
-installation's SIDs, so nothing on them can be changed without this. All logic is in
-`sources\ownership-drives.ps1` (`-Mode Menu|Worker|Report|Wait`) plus the shared checklist in
-`sources\console-menu.ps1` (`Show-Checklist`, `Test-InteractiveConsole`).
+control - the same as script 9's "Take Ownership" entry (`takeown /f <path>` +
+`icacls <path> /grant *S-1-3-4:F`). After a format the data drives still carry the old
+installation's SIDs, so nothing on them can be changed without this. The menu, worker and report
+are `sources\ownership-drives.ps1` (`-Mode Menu|Worker|Report|Wait`) plus the shared checklist in
+`sources\console-menu.ps1` (`Show-Checklist`, `Test-InteractiveConsole`); the takeown/icacls work
+itself, the exclusions and the refusal of Windows folders are `sources\take-ownership.ps1`, which
+script 9's folder and drive entries run too.
 
 - **Menu.** It prints the drives (letter, label, type, used/size) and a timed checklist, like
   step 5: 15 s, the first key switches to 60 s, Space toggles a drive, Enter chooses, and there is a
@@ -1520,10 +1522,29 @@ Fixes broken Steam game shortcut icons on the desktop. Scans for Steam URL short
 ### 9-context-menu-take-ownership.bat
 Enables Windows long paths support and adds "Take Ownership" to the context menu for files, folders, and drives. Useful for fixing permission issues on files/folders you can't access.
 
-> **Known risk, left as is: the drive entry follows junctions.** It runs `takeown /r` +
-> `icacls /t`, which both walk into junctions and symbolic links (`/l` included, checked
-> 2026-12-01). On a drive holding a junction into `C:\` it takes those files too. For whole drives
-> use `0.1-ownerships.bat`, which walks the tree without following links.
+> **The folder and drive entries never follow a link (2026-12-01).** They used to run `takeown /r`
+> + `icacls /t`, which both walk into junctions and symbolic links (`/l` included): Take Ownership
+> on a folder or drive holding a junction into `C:\Windows` took Windows. They now run
+> `sources\take-ownership.ps1` - the same file step 0.1 uses, over `link-safe-tree.ps1` - with the
+> same exclusions, and it refuses the Windows drive and the Windows folder outright (the
+> `AppliesTo` filters only hide the entry). The file entry is unchanged: a file has nothing to walk.
+>
+> - **Where it runs from.** The repo may run from `remote-call.ps1`'s temp workspace, which is
+>   deleted afterwards, so script 9 copies `take-ownership.ps1` + `link-safe-tree.ps1` to
+>   `%ProgramData%\PCSetup\take-ownership` and checks the hashes. The entries run that copy
+>   **elevated**, so the folder must be writable by administrators only: script 9 checks that
+>   (step 0 owns the `PCSetup` ACL) and installs no folder/drive entry otherwise.
+> - **Commands.** Folder: `powershell -windowstyle hidden -command "Start-Process powershell
+>   -ArgumentList '... -File \"<copy>\" -Path \"%1 \"' -Verb runAs"`. Drive: the `runas` verb
+>   elevates by itself, so `powershell.exe ... -File "<copy>" -Path "%1 "`. The trailing space
+>   inside the quotes stops a drive root's `Z:\` from escaping the closing quote; the script trims
+>   it. The window shows the progress and closes 5 s after success, 30 s after a problem.
+> - **Gotchas met testing it.** Launched from a PowerShell 7 window, Windows PowerShell inherits
+>   PS7's `PSModulePath` and has no `Get-Acl`, so the owner check uses
+>   `[IO.Directory]::GetAccessControl`. `takeown` refuses a `subst` drive ("insecure file
+>   systems"), so the drive entry was tested on a 64 MB NTFS VHDX made with diskpart: the drive and
+>   its files changed hands, a junction's target outside stayed owned by SYSTEM, exit 0.
+>   `uninstall\context-menu-take-ownership.bat` removes the copy with the keys.
 
 ### 10-setup-exclusions.bat
 Adds Windows Security (Defender) folder exclusions to prevent false positives and DLL blocking for trusted applications. Run after installing applications that need exclusions.

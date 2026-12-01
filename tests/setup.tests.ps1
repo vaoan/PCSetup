@@ -1730,7 +1730,8 @@ Describe "0.1-ownerships" {
         Get-OwnFunctionText 'Invoke-Worker' | Should -Match 'if \(\$drive -eq \$system\) \{ Add-WorkerFailure "\$drive is the Windows drive - refused"; continue \}'
     }
     It "leaves the folders Windows owns on purpose alone" {
-        $ps1 = Get-Content $script:ownPs1 -Raw
+        # The lists live in the file shared with script 9's Explorer entry.
+        $ps1 = Get-Content (Join-Path $PSScriptRoot '..\sources\take-ownership.ps1') -Raw
         foreach ($n in 'System Volume Information', '$RECYCLE.BIN', 'WindowsApps', 'ModifiableWindowsApps', 'WpSystem', '$WinREAgent', 'Config.Msi') {
             $ps1 | Should -Match ("\`$excludedAnywhere = @\([^)]*'" + [regex]::Escape($n) + "'")
         }
@@ -1746,10 +1747,12 @@ Describe "0.1-ownerships" {
         $walker | Should -Match 'ReparsePoint\) -ne 0\) \{ \$dirty = \$true'
         $walker | Should -Match 'foreach \(\$c in \$cleanDirs\) \{ & \$s\.Subtree \$c \}'
         @([regex]::Matches($walker, '& \$s\.Subtree')).Count | Should -Be 1
-        $ps1 = Get-Content $script:ownPs1 -Raw
-        $ps1 | Should -Match '-Subtree \{ param\(\$Path\) Invoke-TakeOwnership \$Path \$true \}'
-        $ps1 | Should -Match '-Single \{ param\(\$Path, \$IsRoot\) Invoke-TakeOwnership \$Path \$false \}'
-        (Get-OwnFunctionText 'Invoke-TakeOwnership') | Should -Match '/grant \*S-1-3-4:F /t /c /l /q'
+        # The takeown/icacls pair over that walk is shared by step 0.1 and script 9's Explorer entry.
+        $to = Get-Content (Join-Path $PSScriptRoot '..\sources\take-ownership.ps1') -Raw
+        $to | Should -Match '-Subtree \{ param\(\$Path\) & \$apply \$Path \$true \}'
+        $to | Should -Match '-Single \{ param\(\$Path, \$IsRoot\) & \$apply \$Path \$false \}'
+        $to | Should -Match '/grant \*S-1-3-4:F /t /c /l /q'
+        (Get-Content $script:ownPs1 -Raw) | Should -Match 'Invoke-TakeOwnershipTree -Root \$root'
     }
     It "does not follow a junction to a folder outside the tree (functional, Windows PowerShell 5.1)" -Skip:(-not $IsAdmin -or $IsCI) {
         $root = Join-Path $env:TEMP ('pcsetup-own-' + [guid]::NewGuid().ToString('N'))
@@ -1762,20 +1765,12 @@ Describe "0.1-ownerships" {
         try {
             # Everything starts owned by SYSTEM, so a change of hands is visible.
             & icacls.exe $root /setowner '*S-1-5-18' /t /c /l /q | Out-Null
-            $assign = @($script:ownAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -in @('$excludedAnywhere', '$excludedAtRoot', '$script:yes') }, $true) | ForEach-Object { $_.Extent.Text })
-            $assign.Count | Should -Be 3
-            $fns = @('Format-ToolPath', 'Invoke-OwnershipTool', 'Invoke-TakeOwnership', 'Add-WorkerFailure', 'Test-Excluded', 'Update-WorkerStatus', 'Write-JsonFile') | ForEach-Object { Get-OwnFunctionText $_ }
-            $fns = @(". '$(Join-Path $PSScriptRoot '..\sources\link-safe-tree.ps1')'") + $fns
+            # The shared file, dot-sourced as step 0.1 does (no -Path: functions only).
             $body = @(
                 "`$ErrorActionPreference = 'Stop'"
-                "`$statusFile = '$root\status.json'"
-            ) + $assign + $fns + @(
-                '$script:dirs = 0; $script:links = 0; $script:skipped = 0; $script:calls = 0; $script:failureCount = 0'
-                '$script:failures = New-Object Collections.Generic.List[string]'
-                '$script:statusClock = [Diagnostics.Stopwatch]::StartNew(); $script:status = [ordered]@{}'
-                "`$w = Invoke-LinkSafeTree -Root '$tree' -Single { param(`$Path, `$IsRoot) Invoke-TakeOwnership `$Path `$false } -Subtree { param(`$Path) Invoke-TakeOwnership `$Path `$true } -Excluded { param(`$Name, `$AtRoot) Test-Excluded `$Name `$AtRoot }"
-                '"FAILURES=$($script:failureCount)"; "LINKS=$($w.Links)"; "SKIPPED=$($w.Skipped)"'
-                '$script:failures | ForEach-Object { "F: $_" }'
+                ". '$(Join-Path $PSScriptRoot '..\sources\take-ownership.ps1')'"
+                "`$w = Invoke-TakeOwnershipTree -Root '$tree' -OnProblem { param(`$t) `"F: `$t`" | Out-Host }"
+                '"FAILURES=$($w.Problems)"; "LINKS=$($w.Links)"; "SKIPPED=$($w.Skipped)"'
             )
             Set-Content -LiteralPath $runner -Value $body -Encoding UTF8
             $out = @(& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $runner 2>&1 | ForEach-Object { "$_" })
@@ -1792,6 +1787,20 @@ Describe "0.1-ownerships" {
             Remove-Item -LiteralPath "$tree\withlink\link" -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+    It "script 9's folder and drive entries run the same link-safe file, from an admin-only copy" {
+        $s9 = Get-Content (Join-Path $PSScriptRoot '..\9-context-menu-take-ownership.bat') -Raw
+        # No raw recursive takeown/icacls on folders or drives any more (they follow junctions).
+        $s9 | Should -Not -Match '/r /d y'
+        $s9 | Should -Match "foreach \(\`$n in 'take-ownership\.ps1', 'link-safe-tree\.ps1'\)"
+        $s9 | Should -Match 'Test-AdminOnlyWrite \$pcsetupDir'
+        $s9 | Should -Match '-File \\\$\{q\}\$toScript\\\$\{q\} -Path \\\$\{q\}%%1 \\\$\{q\}'
+        $s9 | Should -Match '\$driveCmd = "powershell\.exe -NoProfile -ExecutionPolicy Bypass -File \$\{q\}\$toScript\$\{q\} -Path \$\{q\}%%1 \$\{q\}"'
+        $to = Get-Content (Join-Path $PSScriptRoot '..\sources\take-ownership.ps1') -Raw
+        # Elevates only when run with -Path, so dot-sourcing it never relaunches or exits the caller.
+        $to | Should -Match 'if \(\$Path -and -not \(\[Security\.Principal\.WindowsPrincipal\]'
+        $to | Should -Match 'function Test-ProtectedTarget'
+        (Get-Content (Join-Path $PSScriptRoot '..\uninstall\context-menu-take-ownership.bat') -Raw) | Should -Match "PCSetup\\take-ownership"
     }
     It "run-all sorts by [double] so 0.1 runs between 0 and 1, and reports the background job at the end" {
         $runAll = Get-Content (Join-Path $PSScriptRoot '..\run-all.bat') -Raw

@@ -28,6 +28,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Removing 'Take Ownership' from context menu..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo foreach ($k in '*\shell\TakeOwnership', 'Directory\shell\TakeOwnership', 'Drive\shell\runas') { Remove-HkcrKey $k }
+>>"%SCRIPT%" echo # The copy of take-ownership.ps1 the folder and drive entries ran (step 0.1 runs it from the repo).
+>>"%SCRIPT%" echo $toDir = Join-Path $env:ProgramData 'PCSetup\take-ownership'
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath $toDir) { Remove-Item -LiteralPath $toDir -Recurse -Force -ErrorAction SilentlyContinue }
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath $toDir) { Write-Host "  still present: $toDir" -ForegroundColor Red; $null = $failures.Add($toDir) }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Long paths support is deliberately left enabled: 9-context-menu-take-ownership.bat
 >>"%SCRIPT%" echo # turns it on, but other tooling depends on it and turning it back off would break

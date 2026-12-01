@@ -43,8 +43,9 @@ $stateDir = Join-Path $env:ProgramData 'PCSetup\ownership'
 $statusFile = Join-Path $stateDir 'status.json'
 $doneFile = Join-Path $stateDir 'done.json'
 
-$excludedAnywhere = @('System Volume Information', '$RECYCLE.BIN', 'WindowsApps', 'ModifiableWindowsApps', 'WpSystem', '$WinREAgent', 'Config.Msi')
-$excludedAtRoot = @('Recovery', 'XboxGames', 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys', 'DumpStack.log.tmp', 'DumpStack.log')
+# The exclusions, takeown/icacls pair and link-safe walk are shared with the Explorer entry
+# (script 9): sources\take-ownership.ps1, which loads link-safe-tree.ps1.
+. (Join-Path $PSScriptRoot 'take-ownership.ps1')
 
 function Format-Size([double]$Bytes) {
     if ($Bytes -ge 1TB) { return '{0:N1} TB' -f ($Bytes / 1TB) }
@@ -105,11 +106,6 @@ function Get-OwnershipDrives {
     return $list
 }
 
-function Test-Excluded([string]$Name, [bool]$AtRoot) {
-    if ($excludedAnywhere -contains $Name) { return $true }
-    return ($AtRoot -and $excludedAtRoot -contains $Name)
-}
-
 # The worker's process, if it is still the same process that wrote the status (a reused PID
 # belongs to a process with a different start time).
 function Get-LiveWorker($Status) {
@@ -121,52 +117,6 @@ function Get-LiveWorker($Status) {
 }
 
 # ============================================================================ worker
-function Invoke-OwnershipTool([string]$Exe, [string]$Arguments, [switch]$KeepOutput) {
-    $psi = New-Object Diagnostics.ProcessStartInfo($Exe, $Arguments)
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $p = [Diagnostics.Process]::Start($psi)
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $out = ''
-    # takeown /r prints a line per file (millions on a big drive): drain it without keeping it.
-    if ($KeepOutput) { $out = $p.StandardOutput.ReadToEnd() } else { $p.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null) }
-    $p.WaitForExit()
-    $err = @($errTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
-    return @{ Exit = $p.ExitCode; Out = $out; Errors = $err }
-}
-
-function Format-ToolPath([string]$Path) {
-    # The walk uses \\?\ paths (long paths); takeown does not accept them ("File or Directory not
-    # found"), so the tools get the plain form.
-    if ($Path.StartsWith('\\?\')) { $Path = $Path.Substring(4) }
-    # A quoted path must not end in \ (it would escape the closing quote); a drive root has no
-    # spaces, so it goes unquoted.
-    if ($Path -match '^[A-Za-z]:\\\*?$') { return $Path }
-    return '"' + $Path.TrimEnd('\') + '"'
-}
-
-function Invoke-TakeOwnership([string]$Path, [bool]$Recurse) {
-    $target = Format-ToolPath $Path
-    $takeArgs = if ($Recurse) { "/f $target /r /d $script:yes" } else { "/f $target" }
-    $t = Invoke-OwnershipTool 'takeown.exe' $takeArgs
-    $script:calls++
-    $icaclsArgs = if ($Recurse) { "$target /grant *S-1-3-4:F /t /c /l /q" } else { "$target /grant *S-1-3-4:F /c /l /q" }
-    $i = Invoke-OwnershipTool 'icacls.exe' $icaclsArgs -KeepOutput
-    $script:calls++
-    # icacls ends with "Successfully processed N files; Failed processing M files" (localized, but
-    # always two numbers, the failures last).
-    $failed = 0
-    $summary = @($i.Out -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
-    $nums = @([regex]::Matches([string]$summary, '\d+') | ForEach-Object { [long]$_.Value })
-    if ($nums.Count -ge 2) { $failed = $nums[-1] } elseif ($i.Exit -ne 0) { $failed = 1 }
-    $problems = @()
-    if ($t.Exit -ne 0) { $problems += "takeown exit $($t.Exit) on ${Path}: $(($t.Errors | Select-Object -First 3) -join ' | ')" }
-    if ($failed -gt 0) { $problems += "icacls failed on $failed item(s) under ${Path}: $(($i.Errors | Select-Object -First 3) -join ' | ')" }
-    foreach ($p in $problems) { Add-WorkerFailure $p }
-}
-
 function Add-WorkerFailure([string]$Text) {
     $script:failureCount++
     if ($script:failures.Count -lt 200) { $script:failures.Add($Text) }
@@ -191,14 +141,6 @@ function Update-WorkerStatus([string]$Current, [string]$State = 'running', [swit
 function Invoke-Worker {
     if ($LogFile) { $env:PCSETUP_LOG = $LogFile }
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'start-log.ps1')) { . (Join-Path $PSScriptRoot 'start-log.ps1') }
-    . (Join-Path $PSScriptRoot 'link-safe-tree.ps1')
-    # takeown /d wants the localized "yes" letter.
-    $script:yes = switch ([Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName) {
-        { $_ -in @('es', 'pt', 'it') } { 'S'; break }
-        { $_ -in @('de', 'nl') } { 'J'; break }
-        'fr' { 'O'; break }
-        default { 'Y' }
-    }
     $script:dirs = 0; $script:links = 0; $script:skipped = 0; $script:calls = 0; $script:failureCount = 0
     $script:failures = New-Object Collections.Generic.List[string]
     $script:statusClock = [Diagnostics.Stopwatch]::StartNew()
@@ -222,15 +164,14 @@ function Invoke-Worker {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         Write-Host "== $drive" -ForegroundColor Cyan
         try {
-            # The walk that never follows links lives in link-safe-tree.ps1 (shared with step 5).
-            $walk = Invoke-LinkSafeTree -Root $root `
-                -Single { param($Path, $IsRoot) Invoke-TakeOwnership $Path $false } `
-                -Subtree { param($Path) Invoke-TakeOwnership $Path $true } `
-                -Excluded { param($Name, $AtRoot) Test-Excluded $Name $AtRoot } `
+            # take-ownership.ps1 (shared with the Explorer entry) over link-safe-tree.ps1 (shared
+            # with step 5): the takeown/icacls pair, never following a link.
+            $walk = Invoke-TakeOwnershipTree -Root $root `
+                -OnProblem { param($Text) Add-WorkerFailure $Text } `
                 -Progress { param($Path) $script:dirs++; Update-WorkerStatus -Current $Path }
             $script:links += $walk.Links
             $script:skipped += $walk.Skipped
-            foreach ($u in $walk.Unlistable) { Add-WorkerFailure "cannot list $u" }
+            $script:calls += $walk.Calls
         }
         catch { Add-WorkerFailure "$drive stopped: $($_.Exception.Message)" }
         # Verify: the root and every top-level item now belong to this account.
