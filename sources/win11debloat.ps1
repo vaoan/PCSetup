@@ -279,6 +279,27 @@ function Test-Win11DebloatDefaultUserFeature {
     return $bad.ToArray()
 }
 
+# Apps another script installs on purpose. Win11Debloat's default app list ("-Apps Default",
+# Config\Apps.json SelectedByDefault) includes SpotifyAB.SpotifyMusic - the Store Spotify that
+# 2-setup-windows.bat installs (its own installer refuses to run elevated). Script 11 ran after
+# script 2 and uninstalled it on 2026-12-01. Script 11 now passes the default list as explicit ids
+# without these, never 'Default'. Add a row here when a script installs a Store app from that list.
+$script:Win11DebloatKeepApps = @('SpotifyAB.SpotifyMusic')
+
+function Get-Win11DebloatDefaultApps {
+    # Win11Debloat's default app ids (Config\Apps.json, SelectedByDefault) minus $Win11DebloatKeepApps.
+    # An entry with several AppIds is kept whole if any of them is kept. Collect with @(...).
+    param([Parameter(Mandatory)][string]$Root)
+    $apps = @((Get-Content -LiteralPath (Join-Path $Root 'Config\Apps.json') -Raw | ConvertFrom-Json).Apps)
+    $out = foreach ($a in $apps) {
+        if (-not $a.SelectedByDefault) { continue }
+        $ids = @($a.AppId | ForEach-Object { [string]$_ } | Where-Object { $_ })
+        if (@($ids | Where-Object { $script:Win11DebloatKeepApps -contains $_ }).Count -gt 0) { continue }
+        $ids
+    }
+    return @($out | Select-Object -Unique)
+}
+
 function Get-Win11DebloatDefaultFeatures {
     # The option ids -RunDefaults applies (Config\DefaultSettings.json, Value = true); collect with @(...).
     param([Parameter(Mandatory)][string]$Root)

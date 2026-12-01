@@ -1291,9 +1291,28 @@ Describe "11-setup-win11debloat" {
         # The defaults go in one by one, minus the AI options (script 99 owns those).
         $bat | Should -Match '\$defaults = @\(Get-Win11DebloatDefaultFeatures -Root \$root \^\| Where-Object \{ \$Win11DebloatAiOptions -notcontains \$_ \}\)'
         $bat | Should -Not -Match "Arguments @\('-RunDefaults'\)"
-        $bat | Should -Match "\`$defaultArgs \+= @\('-RemoveApps', '-Apps', 'Default'\)"
+        $bat | Should -Match "\`$defaultArgs \+= @\('-RemoveApps', '-Apps', \(\`$defaultApps -join ','\)\)"
         $bat | Should -Match '\$mismatch = @\(Test-Win11DebloatFeature -Root \$root -FeatureId \$defaults\)'
         $bat | Should -Match "Add-Failure 'Win11Debloat defaults'"
+    }
+    # 'Apps=Default' includes the Store Spotify, and script 11 uninstalled the Spotify script 2 had
+    # just installed (2026-12-01). The default list goes in as explicit ids minus the keep list.
+    It "never removes Win11Debloat's 'Default' app list, which includes apps script 2 installs" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat") -Raw
+        $bat | Should -Not -Match "'-Apps', 'Default'"
+        $bat | Should -Match '\$defaultApps = @\(Get-Win11DebloatDefaultApps -Root \$root\)'
+    }
+    It "keeps the Store Spotify out of the default app list" {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ("w11d-test-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path (Join-Path $root 'Config') -Force | Out-Null
+        try {
+            '{"Apps":[{"AppId":["king.com.CandyCrushSaga"],"SelectedByDefault":true},{"AppId":["SpotifyAB.SpotifyMusic"],"SelectedByDefault":true},{"AppId":["Microsoft.Paint"],"SelectedByDefault":false}]}' |
+                Set-Content -LiteralPath (Join-Path $root 'Config\Apps.json')
+            . (Join-Path $PSScriptRoot "..\sources\win11debloat.ps1")
+            $apps = @(Get-Win11DebloatDefaultApps -Root $root)
+            $apps | Should -Be @('king.com.CandyCrushSaga')
+        }
+        finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     }
     It "removes the OneDriveSetup Run entry, not only 'OneDrive'" {
         $bat = Get-Content (Join-Path $PSScriptRoot "..\11-setup-win11debloat.bat") -Raw

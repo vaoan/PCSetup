@@ -56,11 +56,15 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # The defaults are passed one by one instead of -RunDefaults, WITHOUT the Windows AI options:
 >>"%SCRIPT%" echo # those belong to 99-remove-windows-ai.bat ($Win11DebloatAiOptions in the helper). -RunDefaults
 >>"%SCRIPT%" echo # includes Copilot, Recall, Click to Do and the AI service, so both scripts applied them.
->>"%SCRIPT%" echo # The app half of Win11Debloat's default mode is its default app list, passed as RemoveApps + Apps=Default.
+>>"%SCRIPT%" echo # The app half of Win11Debloat's default mode is its default app list. It is passed as explicit
+>>"%SCRIPT%" echo # ids WITHOUT the apps other scripts install ($Win11DebloatKeepApps): 'Apps=Default' includes
+>>"%SCRIPT%" echo # the Store Spotify, and it uninstalled the Spotify script 2 had just installed (2026-12-01).
 >>"%SCRIPT%" echo $defaults = @(Get-Win11DebloatDefaultFeatures -Root $root ^| Where-Object { $Win11DebloatAiOptions -notcontains $_ })
+>>"%SCRIPT%" echo $defaultApps = @(Get-Win11DebloatDefaultApps -Root $root)
 >>"%SCRIPT%" echo $defaultArgs = @()
 >>"%SCRIPT%" echo foreach ($d in $defaults) { $defaultArgs += "-$d" }
->>"%SCRIPT%" echo $defaultArgs += @('-RemoveApps', '-Apps', 'Default')
+>>"%SCRIPT%" echo if ($defaultApps.Count -gt 0) { $defaultArgs += @('-RemoveApps', '-Apps', ($defaultApps -join ',')) }
+>>"%SCRIPT%" echo Write-Host "Kept (installed by another script): $($Win11DebloatKeepApps -join ', ')" -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host "Running Win11Debloat defaults (AI options left to script 99): $($defaults -join ', ')" -ForegroundColor Cyan
 >>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments $defaultArgs -Label 'Win11Debloat defaults'
 >>"%SCRIPT%" echo # Our app list needs a SECOND pass. With -RunDefaults, Win11Debloat's Show-CliDefaultModeOptions

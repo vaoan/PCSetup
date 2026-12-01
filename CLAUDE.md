@@ -1651,6 +1651,12 @@ Runs Win11Debloat in unattended mode to apply default tweaks and remove common o
 > Link survived four runs on 2026-11-18. Now: `-RunDefaults -Silent`, then
 > `-RemoveApps -Apps <ours> -Silent` (non-control params go straight to `Invoke-AllChanges`), then
 > a `Remove-AppxPackage -AllUsers` / `Remove-AppxProvisionedPackage` backstop.
+> **Win11Debloat's default app list is never passed as `-Apps Default` (2026-12-01).** That list
+> (`Config\Apps.json`, `SelectedByDefault`) includes `SpotifyAB.SpotifyMusic`, the Store Spotify
+> that script 2 installs, so script 11 uninstalled it right after script 2 put it there.
+> `Get-Win11DebloatDefaultApps` returns the default ids minus `$Win11DebloatKeepApps`
+> (`sources\win11debloat.ps1`), and script 11 passes those explicitly. Add a row there whenever a
+> script installs a Store app that is on that list.
 > The Run-key cleanup also matches by **value**: a new account gets `OneDriveSetup =
 > OneDriveSetup.exe /thfirstsetup`, which reinstalls OneDrive at the next sign-in, and only the
 > value *named* `OneDrive` used to be removed.
