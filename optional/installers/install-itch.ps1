@@ -74,6 +74,7 @@ function Get-ItchVersion {
 }
 
 function Test-ItchSigned([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
     $sig = Get-AuthenticodeSignature -LiteralPath $path
     return ($sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject -match 'itch corp')
 }
@@ -121,12 +122,23 @@ if (-not $before) {
 }
 else {
     Write-Host "itch $before is already installed in $installDir - checking for a newer version..." -ForegroundColor Yellow
-    # --upgrade fetches the latest build if there is one and launches nothing (verified).
-    $res = Invoke-CommandWithStatus -Label 'Updating itch' -FilePath $setupExe `
-        -ArgumentList '--upgrade', '--silent', '--appname', 'itch', "--install-dir=`"$installDir`""
-    $text = "$($res.Output)`n$($res.Error)"
-    if ($text -match "up-to-date") { Write-Host "itch is up to date ($before)." -ForegroundColor Green }
-    else { Write-Host "itch-setup --upgrade exited with code $($res.ExitCode)." -ForegroundColor DarkGray }
+    # $installDir is writable by every local account (BUILTIN\Users Modify, below), so the
+    # itch-setup.exe in it could have been swapped by any of them. This script runs it ELEVATED, so
+    # it must still be itch corp.'s signed binary - otherwise it is not run at all.
+    if (-not (Test-ItchSigned $setupExe)) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $setupExe -ErrorAction SilentlyContinue
+        Write-Host "$setupExe is NOT signed by itch corp. ($($sig.Status), $($sig.SignerCertificate.Subject)) - not running it." -ForegroundColor Red
+        Write-Host "  Something replaced it. Reinstall itch: uninstall it, then run this script again." -ForegroundColor Red
+        $null = $failures.Add('itch-setup.exe signature')
+    }
+    else {
+        # --upgrade fetches the latest build if there is one and launches nothing (verified).
+        $res = Invoke-CommandWithStatus -Label 'Updating itch' -FilePath $setupExe `
+            -ArgumentList '--upgrade', '--silent', '--appname', 'itch', "--install-dir=`"$installDir`""
+        $text = "$($res.Output)`n$($res.Error)"
+        if ($text -match "up-to-date") { Write-Host "itch is up to date ($before)." -ForegroundColor Green }
+        else { Write-Host "itch-setup --upgrade exited with code $($res.ExitCode)." -ForegroundColor DarkGray }
+    }
 }
 
 # ---------------------------------------------------------------------------------------------

@@ -7,7 +7,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # Builds dist\unlock-pdf.jar: the Unlock PDF app plus Apache PDFBox in one self-contained jar that
 # runs on any OS with Java 8+ (java -jar unlock-pdf.jar). Normally run by ..\unlock-pdf.bat.
 #
-#   1. JDK: prefers Temurin 17 (--release 8), falls back to any javac on PATH.
+#   1. JDK: Temurin 17 from 0-init-prereqs.bat (--release 8); missing = fail pointing there.
 #   2. Libraries: downloaded from Maven Central into a cache, each checked against the .sha1
 #      Maven publishes next to it - a captive portal or truncated download never reaches the jar.
 #   3. Compile for Java 8, then write the jar directly (manifest first, our classes, then the
@@ -35,19 +35,22 @@ function Fail([string]$m) { Write-Host "[build] ERROR: $m" -ForegroundColor Red;
 function Log([string]$m)  { Write-Host "[build] $m" }
 
 # --- 1. JDK ----------------------------------------------------------------------------------
+# Temurin 17, installed for all users by 0-init-prereqs.bat (EclipseAdoptium.Temurin.17.JDK, MSI,
+# not on PATH: Java 8 is the default java). Its MSI records where it went under
+# HKLM\SOFTWARE\Eclipse Adoptium\JDK\17.*\hotspot\MSI (Path); the versioned Program Files folder is
+# the fallback. No Scoop JDK and no "any javac on PATH" any more: step 0 owns Java.
 $jdkBin = $null
-$installed17 = Get-ChildItem (Join-Path $env:ProgramFiles 'Eclipse Adoptium\jdk-17.*') -Directory -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-$scoop17 = $null
-if (Get-Command scoop -ErrorAction SilentlyContinue) { $scoop17 = (& scoop prefix temurin17-jdk 2>$null | Out-String).Trim() }
-foreach ($candidate in @($installed17, $scoop17, [Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine'), $env:JAVA_HOME)) {
+$candidates = @()
+foreach ($k in @(Get-ChildItem 'HKLM:\SOFTWARE\Eclipse Adoptium\JDK' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like '17.*' } | Sort-Object { try { [version]$_.PSChildName } catch { [version]'0.0' } } -Descending)) {
+    $p = (Get-ItemProperty -Path (Join-Path $k.PSPath 'hotspot\MSI') -Name Path -ErrorAction SilentlyContinue).Path
+    if ($p) { $candidates += $p.TrimEnd('\') }
+}
+$candidates += @(Get-ChildItem (Join-Path $env:ProgramFiles 'Eclipse Adoptium\jdk-17.*') -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | ForEach-Object FullName)
+foreach ($candidate in $candidates) {
     if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'bin\javac.exe'))) { $jdkBin = Join-Path $candidate 'bin'; break }
 }
-if (-not $jdkBin) {
-    $javac = Get-Command javac -ErrorAction SilentlyContinue
-    if ($javac) { $jdkBin = Split-Path -Parent $javac.Source }
-}
-if (-not $jdkBin) { Fail 'no JDK found (javac). 0-init-prereqs.bat installs Temurin 17.' }
+if (-not $jdkBin) { Fail 'Temurin 17 (JDK) is not installed. 0-init-prereqs.bat installs it for all users - run that first.' }
 $javacExe = Join-Path $jdkBin 'javac.exe'
 $javaExe  = Join-Path $jdkBin 'java.exe'
 $verLine  = (& $javacExe -version 2>&1 | Out-String).Trim()

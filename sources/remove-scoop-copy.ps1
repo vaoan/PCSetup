@@ -15,7 +15,40 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # their real installers, and this removes the leftover portable copy so there are not two.
 #
 # Nothing of the user's is deleted: "scoop uninstall" WITHOUT -p keeps %USERPROFILE%\scoop\persist.
-# The function returns $true when no Scoop copy is left (or there never was one).
+# The function returns $true when no Scoop copy is left (or there never was one). It only ever looks
+# at THIS account's Scoop folder: a global copy (Install-ScoopGlobalApp, below) is never touched.
+
+function Get-ScoopRoot {
+    # This account's Scoop folder, or the global one (-Global). Read from where Scoop really is
+    # ($env:SCOOP / the scoop shim; $env:SCOOP_GLOBAL / "scoop config global_path"), defaults last.
+    param([switch]$Global)
+    if ($Global) {
+        if ($env:SCOOP_GLOBAL) { return $env:SCOOP_GLOBAL.TrimEnd('\') }
+        if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            $cfg = [string](& scoop config global_path 2>$null 6>$null | Select-Object -First 1)
+            if ($cfg -and $cfg -notmatch "not set|^'" -and (Test-Path -LiteralPath $cfg -IsValid)) { return $cfg.Trim().TrimEnd('\') }
+        }
+        return (Join-Path $env:ProgramData 'scoop')
+    }
+    if ($env:SCOOP) { return $env:SCOOP.TrimEnd('\') }
+    $shim = Get-Command scoop -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($shim -and $shim.Source -and (Split-Path -Leaf (Split-Path -Parent $shim.Source)) -eq 'shims') {
+        $root = Split-Path -Parent (Split-Path -Parent $shim.Source)
+        if (Test-Path -LiteralPath (Join-Path $root 'apps\scoop')) { return $root }
+    }
+    return (Join-Path $env:USERPROFILE 'scoop')
+}
+
+function Get-ScoopAppDir {
+    # The 'current' folder of an app in this account's Scoop (or the global one), or $null when the
+    # app is not installed there. Not "scoop prefix": that falls back from the account's copy to
+    # the global one, so after retiring a per-user copy it still answered with the global path.
+    # A failed install has no 'current' junction, so it does not count.
+    param([Parameter(Mandatory = $true)][string]$Package, [switch]$Global)
+    $dir = Join-Path (Get-ScoopRoot -Global:$Global) ("apps\$Package\current")
+    if (Test-Path -LiteralPath $dir) { return $dir }
+    return $null
+}
 
 function Remove-ScoopCopy {
     param(
@@ -23,8 +56,10 @@ function Remove-ScoopCopy {
         [string]$Name = $Package
     )
     if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { return $true }
-    $prefix = & scoop prefix $Package 2>$null 6>$null
-    if ($LASTEXITCODE -ne 0 -or -not $prefix -or -not (Test-Path -LiteralPath $prefix)) { return $true }
+    # Only this account's copy: a global copy of the same app is what replaces it (see
+    # Install-ScoopGlobalApp) and is never touched here.
+    $prefix = Get-ScoopAppDir -Package $Package
+    if (-not $prefix) { return $true }
 
     Write-Host "Removing the old portable Scoop copy of $Name (the installed version replaces it)..." -ForegroundColor Cyan
     # Scoop refuses to remove an app that is running. Only processes started from THIS app's Scoop
@@ -44,13 +79,51 @@ function Remove-ScoopCopy {
     try { & scoop uninstall $Package *>$null } catch { }
     $ErrorActionPreference = $prevPref
 
-    $left = & scoop prefix $Package 2>$null 6>$null
-    if ($LASTEXITCODE -eq 0 -and $left -and (Test-Path -LiteralPath $left)) {
+    $left = Get-ScoopAppDir -Package $Package
+    if ($left) {
         Write-Host "  The Scoop copy of $Name could not be removed: $left" -ForegroundColor Red
         return $false
     }
     Write-Host "  Scoop copy of $Name removed (its persist folder is kept)." -ForegroundColor Green
     return $true
+}
+
+# Install-ScoopGlobalApp - installs a Scoop app for EVERY account ("scoop install -g": the global
+# Scoop folder, %ProgramData%\scoop by default; shims on the machine PATH, shortcuts in the
+# all-users Start menu, a font into C:\Windows\Fonts + HKLM), verifies it with -Verify, and only
+# then retires this account's per-user copy with Remove-ScoopCopy. Used for what has no real
+# installer (OnTopReplica, the JetBrainsMono Nerd Font). Returns $true when the global copy
+# verified and no per-user copy is left.
+function Install-ScoopGlobalApp {
+    param(
+        [Parameter(Mandatory = $true)][string]$Package,
+        [string]$Name = $Package,
+        # Extra check of the real result (font registered, shortcut present); gets the app folder.
+        [scriptblock]$Verify = { param($dir) $true }
+    )
+    if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { Write-Host "Scoop is missing; cannot install $Name (run 0-init-prereqs.bat)." -ForegroundColor Red; return $false }
+    $dir = Get-ScoopAppDir -Package $Package -Global
+    if ($dir -and (& $Verify $dir)) {
+        Write-Host "$Name already installed for all users, skipping..." -ForegroundColor Yellow
+    } else {
+        Write-Host "Installing $Name for all users via Scoop (global)..." -ForegroundColor Cyan
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        # A global copy that fails -Verify is reinstalled; "scoop install" alone would skip it.
+        try {
+            if ($dir) { & scoop uninstall $Package --global *>&1 | ForEach-Object { Write-Host "  $_" } }
+            & scoop install $Package --global *>&1 | ForEach-Object { Write-Host "  $_" }
+        } catch { Write-Host "  $Name install error: $($_.Exception.Message)" -ForegroundColor Yellow }
+        $ErrorActionPreference = $prevPref
+        $dir = Get-ScoopAppDir -Package $Package -Global
+        if (-not $dir -or -not (& $Verify $dir)) {
+            Write-Host "$Name FAILED to install for all users." -ForegroundColor Red
+            return $false
+        }
+        Write-Host "$Name installed for all users." -ForegroundColor Green
+    }
+    # The global copy verified: the per-user one is now a duplicate.
+    return (Remove-ScoopCopy -Package $Package -Name "$Name (per-user)")
 }
 
 # Repair-ScoopShortcuts - repoints shortcuts left aiming at a removed Scoop copy.
@@ -72,6 +145,9 @@ function Repair-ScoopShortcuts {
     param([hashtable]$TargetMap = @{})
     $shell = New-Object -ComObject WScript.Shell
     $scoopMark = '\scoop\apps\'
+    # A replacement may live in the GLOBAL Scoop folder (what has no installer is installed with
+    # "scoop install -g"); only this account's Scoop folder is never a replacement target.
+    $localApps = (Get-ScoopRoot) + '\apps\'
 
     # Folders where installed apps live, from App Paths and the all-users Start-menu shortcuts.
     $installDirs = New-Object System.Collections.Generic.List[string]
@@ -82,7 +158,7 @@ function Repair-ScoopShortcuts {
             if ($exe) {
                 $exe = [Environment]::ExpandEnvironmentVariables(([string]$exe).Trim('"'))
                 $dir = Split-Path -Parent $exe
-                if ($dir -and $dir -notlike "*$scoopMark*" -and -not $installDirs.Contains($dir)) { $installDirs.Add($dir) }
+                if ($dir -and -not $dir.StartsWith($localApps, [StringComparison]::OrdinalIgnoreCase) -and -not $installDirs.Contains($dir)) { $installDirs.Add($dir) }
             }
         }
     }
@@ -90,7 +166,7 @@ function Repair-ScoopShortcuts {
     foreach ($lnk in @(Get-ChildItem $allUsersMenu -Recurse -Filter *.lnk -ErrorAction SilentlyContinue)) {
         $t = $null
         try { $t = $shell.CreateShortcut($lnk.FullName).TargetPath } catch { }
-        if ($t -and $t -notlike "*$scoopMark*") {
+        if ($t -and -not $t.StartsWith($localApps, [StringComparison]::OrdinalIgnoreCase)) {
             $dir = Split-Path -Parent $t
             if ($dir -and -not $installDirs.Contains($dir)) { $installDirs.Add($dir) }
         }

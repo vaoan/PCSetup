@@ -191,6 +191,91 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # PRIVACY. The base holds this account's Desktop, Documents, Pictures... On a second drive it
+>>"%SCRIPT%" echo # inherited the drive root's ACL (Z:\ gives Authenticated Users Modify and Users Read), so every
+>>"%SCRIPT%" echo # other account on the PC could open them. C:\Users\name is private by default; this makes the base
+>>"%SCRIPT%" echo # match it: SYSTEM, Administrators and this account only, full control, inherited by everything
+>>"%SCRIPT%" echo # inside, inheritance from the drive cut. SIDs, never names (the names are localized).
+>>"%SCRIPT%" echo # Runs on every run (move or registry-only), after the moves: a folder renamed in keeps the stale
+>>"%SCRIPT%" echo # inherited entries of its old parent until inheritance is re-applied. Check first, act only when
+>>"%SCRIPT%" echo # needed: the act is one SetAccessControl on the base, and Windows itself then re-computes the
+>>"%SCRIPT%" echo # inherited entries of every file and folder below (the same walk Explorer's Security tab does).
+>>"%SCRIPT%" echo # When the base was not private yet, every item below it is then reset to inherit (see below).
+>>"%SCRIPT%" echo Write-Host ""
+>>"%SCRIPT%" echo Write-Host "Making $base private..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+>>"%SCRIPT%" echo $privateSids = @('S-1-5-18', 'S-1-5-32-544', $userSid)
+>>"%SCRIPT%" echo # OWNER RIGHTS and CREATOR OWNER only ever reach the folder's owner; they are not "other accounts".
+>>"%SCRIPT%" echo $ownerSids = @('S-1-3-4', 'S-1-3-0')
+>>"%SCRIPT%" echo # Everyone, Authenticated Users, Users, Interactive, Anonymous, Local, Guests.
+>>"%SCRIPT%" echo $broadSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4', 'S-1-5-7', 'S-1-2-0', 'S-1-5-32-546')
+>>"%SCRIPT%" echo $sidType = [Security.Principal.SecurityIdentifier]
+>>"%SCRIPT%" echo $fullControl = [Security.AccessControl.FileSystemRights]::FullControl
+>>"%SCRIPT%" echo $topFolders = @($folders ^| ForEach-Object { Join-Path $base $_.Name } ^| Select-Object -Unique)
+>>"%SCRIPT%" echo function Get-BasePrivacyProblem {
+>>"%SCRIPT%" echo     try { $acl = Get-Acl -LiteralPath $base -ErrorAction Stop } catch { return "cannot read the ACL of $base" }
+>>"%SCRIPT%" echo     $rules = @($acl.GetAccessRules($true, $true, $sidType))
+>>"%SCRIPT%" echo     if (-not $acl.AreAccessRulesProtected) { "$base still inherits from its parent" }
+>>"%SCRIPT%" echo     foreach ($r in $rules) { if ($r.AccessControlType -eq 'Allow' -and $privateSids -notcontains $r.IdentityReference.Value -and $ownerSids -notcontains $r.IdentityReference.Value) { "$base grants $($r.IdentityReference.Value)" } }
+>>"%SCRIPT%" echo     foreach ($sid in $privateSids) {
+>>"%SCRIPT%" echo         $full = @($rules ^| Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and (($_.FileSystemRights -band $fullControl) -eq $fullControl) -and (([int]$_.InheritanceFlags -band 3) -eq 3) -and ([int]$_.PropagationFlags -eq 0) })
+>>"%SCRIPT%" echo         if ($full.Count -eq 0) { "$base gives $sid no full control inherited by files and subfolders" }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo function Get-FolderBroadAce([string]$path) {
+>>"%SCRIPT%" echo     if (-not (Test-Path -LiteralPath $path)) { return }
+>>"%SCRIPT%" echo     try { $acl = Get-Acl -LiteralPath $path -ErrorAction Stop } catch { return "cannot read the ACL of $path" }
+>>"%SCRIPT%" echo     foreach ($r in @($acl.GetAccessRules($true, $true, $sidType))) { if ($r.AccessControlType -eq 'Allow' -and $broadSids -contains $r.IdentityReference.Value) { "$path grants $($r.IdentityReference.Value) (inherited: $($r.IsInherited))" } }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo function Get-PrivacyProblem { @(@(Get-BasePrivacyProblem) + @(foreach ($t in $topFolders) { Get-FolderBroadAce $t }) ^| Select-Object -Unique) }
+>>"%SCRIPT%" echo if ($base -ieq $env:USERPROFILE.TrimEnd('\')) {
+>>"%SCRIPT%" echo     # Back to the Windows default: the real profile folder, whose ACL Windows owns. Not touched.
+>>"%SCRIPT%" echo     Write-Host "  $base is the Windows profile folder; its ACL is left to Windows." -ForegroundColor DarkGray
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo else {
+>>"%SCRIPT%" echo     $problems = @(Get-PrivacyProblem)
+>>"%SCRIPT%" echo     if ($problems.Count -eq 0) { Write-Host "  already private (SYSTEM, Administrators and $env:USERNAME only)" -ForegroundColor Green }
+>>"%SCRIPT%" echo     else {
+>>"%SCRIPT%" echo         foreach ($p in $problems) { Write-Host "  $p" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         Write-Host "  Setting the ACL; Windows re-applies inheritance to every file below, which takes a while on a large profile..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo         $sw = [Diagnostics.Stopwatch]::StartNew()
+>>"%SCRIPT%" echo         try {
+>>"%SCRIPT%" echo             # A new DACL with only the three entries (the owner is not written, so it stays as it is).
+>>"%SCRIPT%" echo             $sec = New-Object System.Security.AccessControl.DirectorySecurity
+>>"%SCRIPT%" echo             $sec.SetAccessRuleProtection($true, $false)
+>>"%SCRIPT%" echo             foreach ($sid in $privateSids) { $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), $fullControl, 'ContainerInherit, ObjectInherit', 'None', 'Allow'))) }
+>>"%SCRIPT%" echo             [IO.Directory]::SetAccessControl($base, $sec)
+>>"%SCRIPT%" echo         } catch { Write-Host "  setting the ACL on $base failed: $($_.Exception.Message)" -ForegroundColor Red }
+>>"%SCRIPT%" echo         # Explicit entries are not replaced by inheritance; on the profile folders themselves the broad ones go.
+>>"%SCRIPT%" echo         foreach ($t in $topFolders) {
+>>"%SCRIPT%" echo             if (-not (Test-Path -LiteralPath $t)) { continue }
+>>"%SCRIPT%" echo             try {
+>>"%SCRIPT%" echo                 $acl = Get-Acl -LiteralPath $t -ErrorAction Stop
+>>"%SCRIPT%" echo                 $changed = $false
+>>"%SCRIPT%" echo                 foreach ($r in @($acl.GetAccessRules($true, $false, $sidType))) { if ($broadSids -contains $r.IdentityReference.Value) { $acl.RemoveAccessRuleSpecific($r); $changed = $true } }
+>>"%SCRIPT%" echo                 if ($changed) { [IO.Directory]::SetAccessControl($t, $acl); Write-Host "  removed explicit broad entries from $t" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo             } catch { Write-Host "  $t - $($_.Exception.Message)" -ForegroundColor Red }
+>>"%SCRIPT%" echo         }
+>>"%SCRIPT%" echo         # Explicit entries deeper down survive the new DACL: on this PC, five SIDs of earlier Windows
+>>"%SCRIPT%" echo         # installs sat on ~15,700 files (2026-12-01) - nobody here, but anyone with that SID if the disk
+>>"%SCRIPT%" echo         # moves. Every item below the base is reset to inherit only the base's three entries (icacls
+>>"%SCRIPT%" echo         # /reset), through the link-safe walk: icacls /t follows junctions, and one pointing at C:\Windows
+>>"%SCRIPT%" echo         # would reset Windows. The base itself is skipped (it keeps its protected ACL).
+>>"%SCRIPT%" echo         . "%~dp0sources\link-safe-tree.ps1"
+>>"%SCRIPT%" echo         $script:resetFailed = 0
+>>"%SCRIPT%" echo         $icaclsReset = { param($p, $recurse) $ErrorActionPreference = 'Continue'; $a = @($p, '/reset', '/c', '/l', '/q'); if ($recurse) { $a += '/t' }; $null = @(^& icacls.exe @a 2^>^&1); if ($LASTEXITCODE -ne 0) { $script:resetFailed++ } }
+>>"%SCRIPT%" echo         Write-Host "  Resetting every file below $base to those entries (removes leftover per-file permissions)..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo         $walk = Invoke-LinkSafeTree -Root $base -Single { param($Path, $IsRoot) if (-not $IsRoot) { ^& $icaclsReset $Path $false } } -Subtree { param($Path) ^& $icaclsReset $Path $true }
+>>"%SCRIPT%" echo         if ($script:resetFailed -gt 0 -or $walk.Unlistable.Count -gt 0) { Write-Host "  icacls /reset failed on $($script:resetFailed) path(s), $($walk.Unlistable.Count) folder(s) unreadable below $base" -ForegroundColor Red; Add-Failure "private $base (reset below)" }
+>>"%SCRIPT%" echo         else { Write-Host "  reset done ($($walk.Folders) folders walked, $($walk.Links) links left alone)" -ForegroundColor Green }
+>>"%SCRIPT%" echo         Write-Host ("  ACL applied in {0:N0} s" -f $sw.Elapsed.TotalSeconds)
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     # Verify by reading back, never by trusting the calls above.
+>>"%SCRIPT%" echo     $problems = @(Get-PrivacyProblem)
+>>"%SCRIPT%" echo     if ($problems.Count -gt 0) { foreach ($p in $problems) { Write-Host "  $p" -ForegroundColor Red }; Add-Failure "private $base" }
+>>"%SCRIPT%" echo     else { Write-Host "  verified: $base and its profile folders are private" -ForegroundColor Green }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo Write-Host "Updating registry..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo foreach ($f in $folders) {

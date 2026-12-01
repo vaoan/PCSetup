@@ -57,6 +57,14 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $aiArgs = @()
 >>"%SCRIPT%" echo     foreach ($a in $aiFeatures) { $aiArgs += "-$a" }
 >>"%SCRIPT%" echo     $null = Invoke-Win11Debloat -Root $root -Arguments $aiArgs -Label 'Win11Debloat AI options'
+>>"%SCRIPT%" echo     # The same options for accounts created later: -Sysprep writes them into the Default user
+>>"%SCRIPT%" echo     # profile (see "NEW ACCOUNTS" in sources\win11debloat.ps1); verified below.
+>>"%SCRIPT%" echo     $sysprepIds = @(Get-Win11DebloatSysprepFeature -Root $root -FeatureId $aiFeatures)
+>>"%SCRIPT%" echo     if ($sysprepIds.Count -gt 0) {
+>>"%SCRIPT%" echo         $sysprepArgs = @('-Sysprep')
+>>"%SCRIPT%" echo         foreach ($a in $sysprepIds) { $sysprepArgs += "-$a" }
+>>"%SCRIPT%" echo         $null = Invoke-Win11Debloat -Root $root -Arguments $sysprepArgs -Label 'Win11Debloat AI options for new accounts'
+>>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo else { Write-Host "Could not download Win11Debloat from GitHub (3 attempts); the AI settings were not applied." -ForegroundColor Red; $null = $failed.Add('Win11Debloat download') }
 >>"%SCRIPT%" echo $aiNames = 'Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider', 'MicrosoftWindows.Client.CoPilot', 'MicrosoftWindows.Client.AIX'
@@ -85,6 +93,15 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo     else { Write-Host "Windows AI settings verified in the registry: $($aiFeatures.Count - $unchecked.Count) of $($aiFeatures.Count) options." -ForegroundColor Green }
 >>"%SCRIPT%" echo     if ($unchecked.Count -gt 0) { Write-Host "  Applied without a registry trace, so not checkable this way: $($unchecked -join ', ')" -ForegroundColor DarkGray }
+>>"%SCRIPT%" echo     if ($sysprepIds.Count -gt 0) {
+>>"%SCRIPT%" echo         $newUserMismatch = @(Test-Win11DebloatDefaultUserFeature -Root $root -FeatureId $sysprepIds)
+>>"%SCRIPT%" echo         if ($newUserMismatch.Count -gt 0) {
+>>"%SCRIPT%" echo             Write-Host "Windows AI settings that did not reach the Default user profile (new accounts):" -ForegroundColor Red
+>>"%SCRIPT%" echo             foreach ($m in $newUserMismatch) { Write-Host "  $m" -ForegroundColor Red }
+>>"%SCRIPT%" echo             $null = $failed.Add('AI settings for new accounts')
+>>"%SCRIPT%" echo         }
+>>"%SCRIPT%" echo         else { Write-Host "Windows AI settings verified in the Default user profile: $($sysprepIds.Count) options (new accounts get them)." -ForegroundColor Green }
+>>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo if ($failed.Count -gt 0) { Write-Host "Windows AI removal finished with problems: $($failed -join ', ')" -ForegroundColor Red; exit 1 }
 >>"%SCRIPT%" echo Write-Host "Done! No Windows AI packages remain and every AI setting is applied." -ForegroundColor Green

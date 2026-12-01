@@ -31,8 +31,9 @@ Describe "container installed toolchain" {
         (scoop --version 2>&1 | Out-String) | Should -Match '\S+'
     }
 
-    It "Chocolatey installed" {
-        (choco --version 2>&1 | Out-String) | Should -Match '\d+\.\d+'
+    # Chocolatey is no longer part of the setup (2026-12-01): step 0 neither installs nor uses it.
+    It "Chocolatey is not installed by the setup" {
+        (Get-Command choco -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
 
     It "Git installed" {
@@ -48,18 +49,23 @@ Describe "container installed toolchain" {
         ($output -match 'gh version' -or $output -match 'cli/releases/tag') | Should -BeTrue
     }
 
-    It "nvm installed" {
-        $onPath = (Get-Command nvm -ErrorAction SilentlyContinue) -ne $null
-        $atPath = Test-Path "$env:APPDATA\nvm\nvm.exe"
-        ($onPath -or $atPath) | Should -BeTrue
-    }
-
-    It "Node.js installed" {
+    # Node.js LTS comes from the nodejs.org MSI in Program Files (no winget in the container, so
+    # step 0's SHA256-checked direct MSI); nvm is gone (2026-12-01).
+    It "Node.js installed in Program Files" {
+        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeTrue
         (node --version 2>&1 | Out-String) | Should -Match 'v\d+'
     }
 
     It "npm installed" {
         (npm --version 2>&1 | Out-String) | Should -Match '\d+\.\d+'
+    }
+
+    It "npm's global prefix is the machine-wide C:\ProgramData\npm" {
+        [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') | Should -Be (Join-Path $env:ProgramData 'npm')
+    }
+
+    It "nvm is not installed" {
+        (Get-Command nvm -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
     }
 }
 
@@ -90,7 +96,8 @@ Describe "container test harness" {
 # ran. Before this, remote-call.ps1 returned after its CI bootstrap and no script ran at all,
 # so the suite asserted against a machine that had merely had Chocolatey pointed at it.
 Describe "numbered scripts actually ran" {
-    It "4-fix-execution-policy set CurrentUser to RemoteSigned" {
+    It "4-fix-execution-policy set LocalMachine and CurrentUser to RemoteSigned" {
+        (Get-ExecutionPolicy -Scope LocalMachine) | Should -Be 'RemoteSigned'
         (Get-ExecutionPolicy -Scope CurrentUser) | Should -Be 'RemoteSigned'
     }
 
@@ -106,6 +113,12 @@ Describe "numbered scripts actually ran" {
 
     It "3-setup-node installed the GitHub Copilot CLI" {
         (Get-Command copilot -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
+    }
+
+    It "3-setup-node installed the CLIs into the machine prefix (every account sees them)" {
+        foreach ($cmd in 'codex', 'copilot', 'pnpm') {
+            Test-Path (Join-Path $env:ProgramData "npm\$cmd.cmd") | Should -BeTrue -Because "$cmd must be in C:\ProgramData\npm"
+        }
     }
 }
 

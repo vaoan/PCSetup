@@ -69,6 +69,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # four runs. -RemoveApps -Apps on their own are executed as given.
 >>"%SCRIPT%" echo Write-Host "Running Win11Debloat app removal: $($targets -join ', ')" -ForegroundColor Cyan
 >>"%SCRIPT%" echo $null = Invoke-Win11Debloat -Root $root -Arguments @('-RemoveApps', '-Apps', ($targets -join ',')) -Label 'Win11Debloat app removal'
+>>"%SCRIPT%" echo # The passes above reach only THIS account (plus the machine-wide policies). A third pass with
+>>"%SCRIPT%" echo # -Sysprep writes the same registry options into the Default user profile, so every account
+>>"%SCRIPT%" echo # created later starts with them. See "NEW ACCOUNTS" in sources\win11debloat.ps1.
+>>"%SCRIPT%" echo $sysprepIds = @(Get-Win11DebloatSysprepFeature -Root $root -FeatureId $defaults)
+>>"%SCRIPT%" echo if ($sysprepIds.Count -gt 0) {
+>>"%SCRIPT%" echo     $sysprepArgs = @('-Sysprep')
+>>"%SCRIPT%" echo     foreach ($d in $sysprepIds) { $sysprepArgs += "-$d" }
+>>"%SCRIPT%" echo     Write-Host "Running Win11Debloat for new accounts (Default user profile): $($sysprepIds -join ', ')" -ForegroundColor Cyan
+>>"%SCRIPT%" echo     $null = Invoke-Win11Debloat -Root $root -Arguments $sysprepArgs -Label 'Win11Debloat defaults for new accounts'
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo # Backstop for anything still installed for the current user or provisioned for new ones.
 >>"%SCRIPT%" echo foreach ($t in $targets) {
 >>"%SCRIPT%" echo     Get-AppxPackage -AllUsers -Name $t -ErrorAction SilentlyContinue ^| Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
@@ -148,6 +158,16 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo else { Write-Host "Win11Debloat defaults verified in the registry: $($defaults.Count - $unchecked.Count) of $($defaults.Count) options." -ForegroundColor Green }
 >>"%SCRIPT%" echo if ($unchecked.Count -gt 0) { Write-Host "  Applied without a registry trace, so not checkable this way: $($unchecked -join ', ')" -ForegroundColor DarkGray }
+>>"%SCRIPT%" echo # New accounts: read the Default user's hive back (loaded under HKU\PCSetupDefault, unloaded after).
+>>"%SCRIPT%" echo if ($sysprepIds.Count -gt 0) {
+>>"%SCRIPT%" echo     $newUserMismatch = @(Test-Win11DebloatDefaultUserFeature -Root $root -FeatureId $sysprepIds)
+>>"%SCRIPT%" echo     if ($newUserMismatch.Count -gt 0) {
+>>"%SCRIPT%" echo         Write-Host "Win11Debloat defaults that did not reach the Default user profile (new accounts):" -ForegroundColor Red
+>>"%SCRIPT%" echo         foreach ($m in $newUserMismatch) { Write-Host "  $m" -ForegroundColor Red }
+>>"%SCRIPT%" echo         Add-Failure 'Win11Debloat defaults for new accounts'
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     else { Write-Host "Win11Debloat defaults verified in the Default user profile: $($sysprepIds.Count) options (new accounts get them)." -ForegroundColor Green }
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {
 >>"%SCRIPT%" echo     Write-Host "Debloat finished with leftovers: $($failures -join ', ')" -ForegroundColor Red

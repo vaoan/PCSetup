@@ -48,14 +48,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 >>"%SCRIPT%" echo     $pathParts = @($machinePath, $userPath) ^| Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 >>"%SCRIPT%" echo     $env:Path = ($pathParts -join ';')
->>"%SCRIPT%" echo     foreach ($scope in 'Machine', 'User') {
->>"%SCRIPT%" echo         foreach ($name in 'NVM_HOME', 'NVM_SYMLINK') {
->>"%SCRIPT%" echo             $value = [Environment]::GetEnvironmentVariable($name, $scope)
->>"%SCRIPT%" echo             if (-not [string]::IsNullOrWhiteSpace($value)) { Set-Item -Path "Env:$name" -Value $value }
->>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     $npmPrefix = ^& cmd.exe /c "npm prefix -g" 2^>$null
->>"%SCRIPT%" echo     if ($npmPrefix -and (Test-Path $npmPrefix)) { $env:Path = "$npmPrefix;$env:Path" }
+>>"%SCRIPT%" echo     # Node and npm come from the Node.js LTS installer (step 0, updated by winget below); the
+>>"%SCRIPT%" echo     # npm globals live in the machine prefix NPM_CONFIG_PREFIX = C:\ProgramData\npm.
+>>"%SCRIPT%" echo     $prefix = [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine')
+>>"%SCRIPT%" echo     if ($prefix) { $env:NPM_CONFIG_PREFIX = $prefix }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo function Add-Failure([string]$text) { Write-Host "FAILED: $text" -ForegroundColor Red; $null = $failures.Add($text) }
 >>"%SCRIPT%" echo function Add-Note([string]$text) { Write-Host $text -ForegroundColor Yellow; $null = $notes.Add($text) }
@@ -78,6 +74,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo             $names = ($before ^| ForEach-Object { $_.Name }) -join ', '
 >>"%SCRIPT%" echo             Write-Host "Scoop: $($before.Count) outdated: $names" -ForegroundColor Cyan
 >>"%SCRIPT%" echo             scoop update * 2^>^&1 ^| Out-Host
+>>"%SCRIPT%" echo             # "*" covers this account's apps only; the all-users ones (OnTopReplica, the Nerd Font, TwitchDownloaderCLI) need --global.
+>>"%SCRIPT%" echo             scoop update * --global 2^>^&1 ^| Out-Host
 >>"%SCRIPT%" echo             $after = @(Get-ScoopOutdated)
 >>"%SCRIPT%" echo             foreach ($row in $after) { Add-Failure "scoop: $($row.Name) still $($row.'Installed Version'), latest $($row.'Latest Version') - close the app if it is running and re-run" }
 >>"%SCRIPT%" echo             Write-Host "Scoop: updated $($before.Count - $after.Count) of $($before.Count)." -ForegroundColor Green
@@ -92,7 +90,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # ID so that entries in this table are never touched. Add a row to skip something else.
 >>"%SCRIPT%" echo $wingetSkip = @{
 >>"%SCRIPT%" echo     'Microsoft.WSL' = 'upgrading WSL restarts the VM, which kills every WSL-hosted console service (code-server, ttyd, ungit, dashboard, sshd)'
->>"%SCRIPT%" echo     'Discord.Discord' = 'installed with -s by 2-setup-windows.bat and self-updating; winget has no silent switch for it and would open the installer UI + Discord'
+>>"%SCRIPT%" echo     'Discord.Discord' = 'installed by sources\repair-discord.ps1 and self-updating; winget has no silent switch for it and would open the installer UI + Discord'
 >>"%SCRIPT%" echo     'Discord.Discord.Canary' = 'same as Discord.Discord'
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo # Pure parser so the test suite can feed it a captured table. No regex anchors here: a
@@ -162,31 +160,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo ^& "%~dp0sources\remove-driver-booster-autostart.ps1"
 >>"%SCRIPT%" echo if ($LASTEXITCODE -ne 0) { Add-Failure "Driver Booster autostart cleanup left items behind" }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # ---------------------------------------------------------------- Chocolatey
->>"%SCRIPT%" echo # --limit-output rows are name, current, available, pinned separated by a pipe. Split on
->>"%SCRIPT%" echo # the character so no pipe literal has to survive CMD's parser on the way into this file.
->>"%SCRIPT%" echo function Get-ChocoOutdated {
->>"%SCRIPT%" echo     $rows = @(^& choco outdated --limit-output 2^>$null)
->>"%SCRIPT%" echo     # 0 = nothing outdated, 2 = outdated found (enhanced exit codes); anything else is an error
->>"%SCRIPT%" echo     # that used to read as "everything up to date".
->>"%SCRIPT%" echo     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { throw "choco outdated failed (exit $LASTEXITCODE)" }
->>"%SCRIPT%" echo     @($rows ^| ForEach-Object { $parts = $_.Split([char]124); if ($parts.Count -ge 4 -and $parts[3] -eq 'false') { $parts[0] } })
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo Write-Section "Chocolatey"
->>"%SCRIPT%" echo if (-not (Get-Command choco -ErrorAction SilentlyContinue)) { Add-Failure "Chocolatey is not installed - run 0-init-prereqs.bat; nothing Chocolatey owns was updated." }
->>"%SCRIPT%" echo else {
->>"%SCRIPT%" echo     try {
->>"%SCRIPT%" echo         $before = Get-ChocoOutdated
->>"%SCRIPT%" echo         if ($before.Count -eq 0) { Write-Host "Chocolatey: everything up to date." -ForegroundColor Green }
->>"%SCRIPT%" echo         else {
->>"%SCRIPT%" echo             Write-Host "Chocolatey: $($before.Count) outdated: $($before -join ', ')" -ForegroundColor Cyan
->>"%SCRIPT%" echo             ^& choco upgrade all -y --no-progress 2^>^&1 ^| Out-Host
->>"%SCRIPT%" echo             $after = Get-ChocoOutdated
->>"%SCRIPT%" echo             foreach ($name in $after) { Add-Failure "choco: $name still outdated" }
->>"%SCRIPT%" echo             Write-Host "Chocolatey: updated $($before.Count - $after.Count) of $($before.Count)." -ForegroundColor Green
->>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo     } catch { Add-Failure "choco: $($_.Exception.Message)" }
->>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Chocolatey is no longer installed or used by the setup (2026-12-01): everything it held now
+>>"%SCRIPT%" echo # comes through winget (machine scope) or Scoop, so there is no Chocolatey step here.
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # ---------------------------------------------------------------- npm
 >>"%SCRIPT%" echo # `npm update -g` stays inside the semver range recorded at install time, so a new major
@@ -200,7 +175,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Section "npm global packages"
 >>"%SCRIPT%" echo Refresh-SetupEnvironment
+>>"%SCRIPT%" echo $npmPrefixExpected = Join-Path $env:ProgramData 'npm'
+>>"%SCRIPT%" echo $npmPrefixNow = ''
+>>"%SCRIPT%" echo if (Get-Command npm -ErrorAction SilentlyContinue) { $npmPrefixNow = ([string](^& cmd.exe /c "npm config get prefix" 2^>$null ^| Select-Object -Last 1)).Trim().TrimEnd('\') }
+>>"%SCRIPT%" echo # The globals live in the machine prefix; any other prefix would update (or miss) a different set.
 >>"%SCRIPT%" echo if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { Add-Failure "npm is not installed - run 0-init-prereqs.bat; the npm CLIs were not updated." }
+>>"%SCRIPT%" echo elseif ($npmPrefixNow -ine $npmPrefixExpected) { Add-Failure "npm's global prefix is '$npmPrefixNow', expected '$npmPrefixExpected' - run 0-init-prereqs.bat; the npm CLIs were not updated." }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         $before = Get-NpmOutdated

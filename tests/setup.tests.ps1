@@ -52,9 +52,6 @@ Describe "0-init-prereqs" {
     It "Scoop installed" {
         (scoop --version 2>&1) | Should -Match '\S+'
     }
-    It "Chocolatey installed" {
-        (choco --version 2>&1) | Should -Match '\d+\.\d+'
-    }
     It "Git installed" {
         (git --version 2>&1) | Should -Match 'git version'
     }
@@ -64,16 +61,144 @@ Describe "0-init-prereqs" {
     It "GitHub CLI installed" {
         (gh --version 2>&1 | Out-String) | Should -Match 'gh version'
     }
-    It "nvm installed" {
-        $onPath = (Get-Command nvm -ErrorAction SilentlyContinue) -ne $null
-        $atPath = Test-Path "$env:APPDATA\nvm\nvm.exe"
-        ($onPath -or $atPath) | Should -BeTrue
-    }
-    It "Node.js installed" {
-        (node --version 2>&1) | Should -Match 'v\d+'
+    # Node.js LTS from its installer for every account (2026-12-01); nvm is retired.
+    It "Node.js installed in Program Files\nodejs" {
+        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeTrue
+        (& "$env:ProgramFiles\nodejs\node.exe" --version 2>&1) | Should -Match 'v\d+'
     }
     It "npm installed" {
         (npm --version 2>&1) | Should -Match '\d+\.\d+'
+    }
+    It "npm's global prefix is C:\ProgramData\npm for every account" -Skip:($IsCI) {
+        [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') | Should -Be (Join-Path $env:ProgramData 'npm')
+    }
+    It "nvm is gone (Scoop package and PATH entries)" -Skip:($IsCI) {
+        (Get-Command nvm -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+        foreach ($scope in 'Machine', 'User') {
+            @([Environment]::GetEnvironmentVariable('Path', $scope) -split ';' | Where-Object { $_ -match '\\scoop\\(apps|persist)\\nvm' }) | Should -BeNullOrEmpty
+        }
+    }
+    It "Chocolatey is neither installed nor used by step 0 or update-all" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $code = (($s -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match 'community\.chocolatey\.org|Get-Command choco|& choco'
+        $upd = Get-Content (Join-Path $PSScriptRoot "..\update-all.bat") -Raw
+        (($upd -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match 'choco'
+    }
+    It "step 0 makes sure winget runs, and a missing winget outside CI is a failure" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match 'function Test-WingetRuns'
+        $s | Should -Match 'function Ensure-Winget'
+        $s | Should -Match "Add-AppxPackage -RegisterByFamilyName -MainPackage 'Microsoft\.DesktopAppInstaller_8wekyb3d8bbwe'"
+        $s | Should -Match "\`$script:WingetReady = Ensure-Winget"
+        $s | Should -Match "Failures\.Add\('winget \(App Installer\) does not run"
+        # The silent Scoop fallback is recorded outside CI, a missing winget included.
+        $s | Should -Match 'winget is not available; the portable Scoop copy is used instead'
+    }
+    It "step 0 owns gh, 7-Zip, the VC++ and .NET runtimes, all from Microsoft/vendor installers in machine scope" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match "-WingetId 'GitHub\.cli'"
+        $s | Should -Match "-WingetId '7zip\.7zip'"
+        # 7-Zip is Scoop's extractor: Scoop is switched to it before its own 7zip is retired.
+        $s | Should -Match 'scoop config use_external_7zip true'
+        $s.IndexOf('scoop config use_external_7zip true') | Should -BeLessThan $s.IndexOf("Remove-ScoopCopy -Package '7zip'")
+        $s | Should -Match "Microsoft\.VCRedist\.2015\+\.x64"
+        $s | Should -Match 'VC\\Runtimes\\\$Arch'
+        $s | Should -Match "Remove-ScoopCopy -Package 'vcredist-aio'"
+        $s | Should -Match "Microsoft\.DotNet\.DesktopRuntime\.8"
+        $s | Should -Match "Microsoft\.DotNet\.DesktopRuntime\.9"
+        # 6 is never installed (only retired: see "step 0 retires what the setup no longer uses").
+        $s | Should -Not -Match "Id = 'Microsoft\.DotNet\.DesktopRuntime\.6'"
+        $s | Should -Match "'--list-runtimes'"
+        # The gh bootstrap is gone; only MinGit stays, as the CI fallback, signature-checked.
+        $s | Should -Not -Match "Install-BootstrapTool -Name 'gh'"
+        $s | Should -Match "SignerPattern = 'Johannes Schindelin'"
+        $s | Should -Match "Remove-BootstrapCopy 'gh'"
+        # Versions are verified by running the tools.
+        $s | Should -Match 'function Get-ToolVersion'
+        foreach ($p in 'Get-ToolVersion -Exe $installedGit', 'Get-ToolVersion -Exe $installedPython', 'Get-ToolVersion -Exe $javaExe', 'Get-ToolVersion -Exe $node') {
+            $s | Should -Match ([regex]::Escape($p))
+        }
+        # Script 2 no longer has its own 7-Zip row.
+        Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw | Should -Not -Match "Id = '7zip\.7zip'"
+    }
+    It "step 0 installs Node.js LTS machine-wide with a machine npm prefix and retires nvm" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match "Install-WingetPackage 'OpenJS\.NodeJS\.LTS' 'Node\.js LTS' -ExtraArgs @\('--scope', 'machine'\)"
+        # Without winget (CI) the nodejs.org MSI, checked against SHASUMS256.txt.
+        $s | Should -Match 'function Install-NodeMsiDirect'
+        $s | Should -Match 'SHASUMS256\.txt'
+        $s | Should -Match "\[Environment\]::SetEnvironmentVariable\('NPM_CONFIG_PREFIX', \`$prefix, 'Machine'\)"
+        $s | Should -Match "Set-PathEntryAfter -Scope Machine -Entry \`$prefix -After @\(`"\`$env:ProgramFiles\\nodejs`"\)"
+        $s | Should -Match "'config', 'get', 'prefix'"
+        # Install, then prefix, then retire nvm - a failed install never leaves no Node at all.
+        $s.IndexOf('try { $nodeReady = [bool](Install-NodeLts) }') | Should -BeLessThan $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))')
+        $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))') | Should -BeLessThan $s.IndexOf('elseif (-not (Remove-NvmLeftovers))')
+        $code = (($s -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match '& nvm '
+    }
+    It "step 0 keeps the user's Scoop shims off the machine PATH and the global shims after Windows' folders" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match 'function Repair-ScoopMachinePath'
+        $s | Should -Match "if \(-not \(Repair-ScoopMachinePath\)\)"
+        $s | Should -Not -Match 'Set-PathEntryFirst'
+        # PATH is edited with the .NET registry API so REG_EXPAND_SZ and %VAR% entries survive.
+        $s | Should -Match 'DoNotExpandEnvironmentNames'
+        $s | Should -Match 'RegistryValueKind\]::ExpandString'
+    }
+    It "Set-PathEntryAfter and Remove-PathEntries place and remove entries (against a scratch PATH)" {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1"), [ref]$null, [ref]$null)
+        foreach ($name in 'ConvertTo-PathKey', 'Set-PathEntryAfter', 'Remove-PathEntries') {
+            $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        # The registry is replaced by an in-memory PATH for the test.
+        $script:fakePath = @('C:\Windows\system32', 'C:\Windows', 'C:\Tools', 'C:\Users\x\scoop\shims')
+        function Get-PathParts { param($Scope) return $script:fakePath }
+        function Set-PathParts { param($Scope, [string[]]$Parts) $script:fakePath = @($Parts) }
+        function Write-Host { }
+        Set-PathEntryAfter -Scope Machine -Entry 'C:\ProgramData\scoop\shims' -After @('C:\Windows\system32', 'C:\Windows') | Should -BeTrue
+        ($script:fakePath -join ';') | Should -Be 'C:\Windows\system32;C:\Windows;C:\ProgramData\scoop\shims;C:\Tools;C:\Users\x\scoop\shims'
+        # Already in place: nothing moves.
+        Set-PathEntryAfter -Scope Machine -Entry 'C:\ProgramData\scoop\shims\' -After @('C:\Windows') | Should -BeTrue
+        $script:fakePath.Count | Should -Be 5
+        Remove-PathEntries -Scope Machine -Match { param($p) $p -like '*\users\*\scoop\shims' } | Should -BeTrue
+        ($script:fakePath -join ';') | Should -Be 'C:\Windows\system32;C:\Windows;C:\ProgramData\scoop\shims;C:\Tools'
+    }
+    It "step 0 restricts C:\ProgramData\PCSetup and the logs folder to administrators" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match 'function Set-DirectoryAcl'
+        $s | Should -Match 'if \(-not \(Set-DirectoryAcl -Path \(Split-Path -Parent \$script:RebootFlagPath\)\)\)'
+        $s | Should -Match 'SetAccessRuleProtection\(\$true, \$false\)'
+        foreach ($f in 'sources\start-log.ps1', 'remote-call.ps1') {
+            $t = Get-Content (Join-Path $PSScriptRoot "..\$f") -Raw
+            $t | Should -Match "'S-1-5-32-544', 'S-1-5-18'" -Because "$f restricts C:\PCSetup-logs"
+            $t | Should -Match 'SetAccessRuleProtection\(\$true, \$false\)'
+        }
+    }
+    It "WSL presence is decided by the WSL package, never by wsl.exe's localized text" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match 'function Test-WslInstalled'
+        $code = (($s -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match "-match 'not installed'"
+        $code | Should -Not -Match "-notmatch 'not installed'"
+        $s | Should -Match 'if \(Ensure-HypervisorBoot\)'
+    }
+    It "step 0 owns the CPU cap and the WSL memory cap (moved from script 2)" {
+        $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $s | Should -Match 'powercfg /setacvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
+        $s | Should -Match 'powercfg /setdcvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
+        $s | Should -Match "Failures\.Add\('CPU maximum processor state 90'\)"
+        # The 90 % cap comes after the power plan is chosen, so it covers that plan too.
+        $s.IndexOf("Invoke-Logged 'CPU maximum 90 percent'") | Should -BeGreaterThan $s.IndexOf("Invoke-Logged 'Power settings'")
+        # An existing .wslconfig is the user's and is never overwritten.
+        $s | Should -Match 'function Set-WslMemoryCap'
+        $s | Should -Match 'if \(-not \(Test-Path -LiteralPath \$wslCfg\)\) \{'
+        $s | Should -Match 'memory=4GB'
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        $batCode = (($bat -split "`r?`n") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n"
+        $batCode | Should -Not -Match 'PROCTHROTTLEMAX'
+        $batCode | Should -Not -Match '\.wslconfig'
     }
     It "initialization owns WSL prerequisites for console routes" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
@@ -81,7 +206,8 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'Microsoft-Windows-Subsystem-Linux'
         $script | Should -Match 'VirtualMachinePlatform'
         $script | Should -Match 'HypervisorPlatform'
-        $script | Should -Match 'Microsoft-Hyper-V-All'
+        # Full Hyper-V is not enabled any more (2026-12-01): WSL2 never needed it and Home lacks it.
+        $script | Should -Match "foreach \(\`$featureName in @\('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform', 'HypervisorPlatform'\)\)"
         $script | Should -Match 'Ubuntu-24\.04'
         $script | Should -Match 'Microsoft\.WSL'
         $script | Should -Match 'Canonical\.Ubuntu\.2404'
@@ -103,8 +229,8 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'AppsUseLightTheme'
         $script | Should -Match 'SystemUsesLightTheme'
         $script | Should -Match 'ImmersiveColorSet'
-        # It must run before the git bootstrap so the desktop is dark while the rest installs.
-        $script.IndexOf('Set-DarkMode') | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        # It must run before the Git install so the desktop is dark while the rest installs.
+        $script.IndexOf('Set-DarkMode') | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
         # Server Core has no theme engine or desktop session; the step skips there.
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping dark mode"
     }
@@ -122,8 +248,8 @@ Describe "0-init-prereqs" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $script | Should -Match 'function Enable-PCSetupGitHooks'
         $script | Should -Match 'config --local core\.hooksPath \.githooks'
-        # After the git bootstrap - git does not exist before it on a fresh machine.
-        $script.IndexOf("Invoke-Logged 'git hooks'") | Should -BeGreaterThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        # After the Git install - git does not exist before it on a fresh machine.
+        $script.IndexOf("Invoke-Logged 'git hooks'") | Should -BeGreaterThan $script.IndexOf('$installedGit = Get-InstalledGit')
         Get-Content (Join-Path $PSScriptRoot "run-tests.ps1") -Raw | Should -Match 'config --local core\.hooksPath \.githooks'
         Test-Path (Join-Path $PSScriptRoot '..\.githooks\pre-commit') | Should -BeTrue
     }
@@ -150,7 +276,7 @@ Describe "0-init-prereqs" {
         $script | Should -Match "'monitor-timeout';\s+Sub = 'SUB_VIDEO'; Setting = 'VIDEOIDLE';\s+Ac = 10; Dc = 5"
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping power settings"
         # Before the downloads, so sleep cannot interrupt step 0 itself.
-        $script.IndexOf("Invoke-Logged 'Power settings'") | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        $script.IndexOf("Invoke-Logged 'Power settings'") | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
     }
     It "DISM feature enables run behind the shared live status line and are verified" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
@@ -176,7 +302,6 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'function Test-WindowsFeatureAvailable'
         $script | Should -Match "return 'NotAvailable'"
         $script | Should -Match "if \(\`$result -eq 'NotAvailable'\) \{"
-        $script | Should -Match 'WSL2 does not need Hyper-V on this edition'
         # The silent capture wrapper (wsl --install, distro registration) goes through the
         # status line too, and no Start-Process -Wait is left in step 0.
         $script | Should -Match 'function Invoke-ProcessCapture[\s\S]*Invoke-CommandWithStatus -Label'
@@ -203,8 +328,8 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'SHA256SUMS'
         $script | Should -Match "'--install', '--from-file', \`$image, '--name', \`$DistroName, '--no-launch'"
         $script | Should -Match "'/i', \`$msiPath, '/quiet', '/norestart'"
-        # Started before the git bootstrap; unfinished downloads are completed at the very end.
-        $script.IndexOf("Start-CachedDownload -Label 'WSL installer'") | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        # Started before the Git install; unfinished downloads are completed at the very end.
+        $script.IndexOf("Start-CachedDownload -Label 'WSL installer'") | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
         $script.IndexOf('Finishing the $($pending.Label) download') | Should -BeGreaterThan $script.LastIndexOf('Enable-WslPrerequisites')
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping the WSL prefetch"
 
@@ -286,24 +411,27 @@ Describe "0-init-prereqs" {
         $script | Should -Match 'function Set-DeliveryOptimizationHttpOnly'
         $script | Should -Match 'SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization'
         $script | Should -Match "SetValue\('DODownloadMode', 0"
-        # Runs before the git bootstrap (the first download) and after dark mode.
+        # Runs before the Git install (the first big download) and after dark mode.
         $script.IndexOf("Invoke-Logged 'Delivery Optimization'") | Should -BeGreaterThan $script.IndexOf("Invoke-Logged 'Dark mode'")
-        $script.IndexOf("Invoke-Logged 'Delivery Optimization'") | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        $script.IndexOf("Invoke-Logged 'Delivery Optimization'") | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
         # A refused policy write is a warning, never a recorded failure.
         $script | Should -Match 'Delivery Optimization could not be set to HTTP-only; continuing'
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping Delivery Optimization"
     }
-    It "npm is resolved as npm, never npm.cmd (nvm 2.x ships an .exe shim)" {
-        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
-        $script | Should -Match 'Get-Command npm -ErrorAction SilentlyContinue'
-        $script | Should -Not -Match 'Get-Command npm\.cmd'
+    It "script 3 only checks Node, npm and the machine prefix that step 0 owns, and verifies each CLI from the prefix" {
         $bat = Get-Content (Join-Path $PSScriptRoot "..\3-setup-node.bat") -Raw
-        $bat | Should -Match "foreach \(\`$tool in 'nvm', 'node', 'npm'\)"
+        $code = ($bat -split "`r?`n" | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n"
+        $bat | Should -Match "foreach \(\`$tool in 'node', 'npm'\)"
+        $code | Should -Not -Match 'nvm'
         $bat | Should -Match '"/c npm install -g \$package'
-        $bat | Should -Match '"npm prefix -g"'
-        ($bat -split "`r?`n" | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match 'npm\.cmd'
-        # nvm 2.x's global prefix (the version folder) is not on PATH; script 3 puts it there once.
-        $bat | Should -Match 'SetEnvironmentVariable\(''Path'', \(@\(\$npmPrefix\) \+ \$userPathParts -join '';''\), ''User''\)'
+        $bat | Should -Match "\`$expectedPrefix = Join-Path \`$env:ProgramData 'npm'"
+        $bat | Should -Match '"npm config get prefix"'
+        $bat | Should -Match 'Run 0-init-prereqs\.bat first'
+        # The CLI is run from the prefix; a shim on PATH is not proof it works.
+        $bat | Should -Match "\`$shim = Join-Path \`$expectedPrefix \(\`$command \+ '\.cmd'\)"
+        foreach ($row in "Package = '@openai/codex'", "Package = '@github/copilot'", "Package = 'pnpm'") { $bat | Should -Match ([regex]::Escape($row)) }
+        # Script 3 no longer touches PATH; step 0 put the prefix on the machine PATH.
+        $code | Should -Not -Match "SetEnvironmentVariable\('Path'"
     }
     It "NetFx3 is enabled from install media when sources\sxs is reachable, else Windows Update" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
@@ -313,7 +441,7 @@ Describe "0-init-prereqs" {
         # collected (status line attached if still running) just before the WSL features - the
         # next DISM call, which cannot overlap with it.
         $script | Should -Match "\`$netfxPending = Start-WindowsFeatureEnable -FeatureName 'NetFx3'"
-        $script.IndexOf("Start-WindowsFeatureEnable -FeatureName 'NetFx3'") | Should -BeLessThan $script.IndexOf("Install-BootstrapTool -Name 'git'")
+        $script.IndexOf("Start-WindowsFeatureEnable -FeatureName 'NetFx3'") | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
         $script | Should -Match "-Source \`$netfxSource -Started \`$netfxPending"
         $script.IndexOf('-Started $netfxPending') | Should -BeGreaterThan $script.IndexOf('& nvm use lts')
         $script.IndexOf('-Started $netfxPending') | Should -BeLessThan $script.LastIndexOf('Enable-WslPrerequisites')
@@ -471,9 +599,6 @@ exit 7
         (Get-ItemProperty $k).AppsUseLightTheme   | Should -Be 0
         (Get-ItemProperty $k).SystemUsesLightTheme | Should -Be 0
     }
-    It ".NET 6 desktop runtime installed" -Skip:($IsCI) {
-        (dotnet --list-runtimes 2>&1 | Out-String) | Should -Match 'Microsoft\.WindowsDesktop\.App 6\.'
-    }
     It ".NET 8 desktop runtime installed" -Skip:($IsCI) {
         (dotnet --list-runtimes 2>&1 | Out-String) | Should -Match 'Microsoft\.WindowsDesktop\.App 8\.'
     }
@@ -501,7 +626,11 @@ Describe "2-setup-windows" {
         # FAILED, and the app was there seconds later (Discord and Claude Desktop, seen in the VM).
         $bat | Should -Match 'function Wait-InstalledCheck'
         $bat | Should -Match 'if \(Wait-InstalledCheck \{ Test-WingetApp \$id \}\)'
-        (($bat -split "`r?`n") | Where-Object { $_ -match 'Wait-InstalledCheck \{ Test-Path \$installedPath \}' }).Count | Should -Be 2
+        # One direct installer left (Install-DirectExe); Chrome Remote Desktop's MSI became the
+        # winget row Google.ChromeRemoteDesktopHost (machine scope) on 2026-12-01.
+        (($bat -split "`r?`n") | Where-Object { $_ -match 'Wait-InstalledCheck \{ Test-Path \$installedPath \}' }).Count | Should -Be 1
+        $bat | Should -Not -Match 'function Install-DirectMsi'
+        $bat | Should -Match "Id = 'Google\.ChromeRemoteDesktopHost';\s+Name = 'Chrome Remote Desktop'; Scope = 'machine'"
         $bat | Should -Not -Match 'if \(Test-WingetApp \$id\) \{ Write-Host "\$displayName installed\."'
         # `& $check` inside an echo line: the & MUST be escaped or CMD splits the line there and
         # the generated function reads `if ($` (a real parse error that shipped for one round).
@@ -702,15 +831,62 @@ Describe "2-setup-windows" {
         $helper | Should -Match 'scoop uninstall \$Package '
         $helper | Should -Not -Match '& scoop uninstall[^\r\n]*(-p\b|--purge)'
         # Pins and shortcuts aiming at the removed copy are repointed (Chrome's taskbar pin broke).
-        foreach ($b in @($bat, $games, $work)) { $b | Should -Match 'echo \$null = Repair-ScoopShortcuts' }
+        # In script 2 a shortcut left unrepaired is a failure (Repair-ScoopShortcuts returns the count).
+        $bat | Should -Match 'echo \$shortcutsLeft = \[int\]\(@\(Repair-ScoopShortcuts\)\[-1\]\)'
+        $bat | Should -Match 'if \(\$shortcutsLeft -gt 0\) \{ Add-Failure'
+        foreach ($b in @($games, $work)) { $b | Should -Match 'echo \$null = Repair-ScoopShortcuts' }
+        # What Scoop still installs goes in for every account (scoop install -g).
+        $helper | Should -Match 'function Install-ScoopGlobalApp'
+        $helper | Should -Match '& scoop install \$Package --global'
+        $bat | Should -Match 'Install-ScoopGlobalApp -Package \$package'
+    }
+    It "script 2 installs for every account where the app has a machine installer, and migrates per-user copies" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        foreach ($id in 'WinSCP\.WinSCP', 'BleachBit\.BleachBit', 'Amazon\.Kiro', 'Anthropic\.Claude', 'File-New-Project\.EarTrumpet', 'Microsoft\.PowerShell', 'Atlassian\.Sourcetree', 'GitHub\.GitHubDesktop', 'ShareX\.ShareX', 'Rufus\.Rufus') {
+            $bat | Should -Match "Id = '$id';[^\r\n]*Scope = 'machine'"
+        }
+        # Telegram and 2FAGuard have no machine installer (only a portable zip): they stay per-user.
+        $bat | Should -Not -Match "Id = 'Telegram\.TelegramDesktop';[^\r\n]*Scope = 'machine'"
+        $bat | Should -Not -Match "Id = 'timokoessler\.2FAGuard';[^\r\n]*Scope = 'machine'"
+        $bat | Should -Match '. "%~dp0sources\\winget-scope\.ps1"'
+        $scope = Get-Content (Join-Path $PSScriptRoot "..\sources\winget-scope.ps1") -Raw
+        foreach ($fn in 'Test-WingetScope', 'Remove-UserScopeCopy', 'Install-MsixProvisioned', 'Install-WingetMachineApp') {
+            $scope | Should -Match "function $fn"
+        }
+        # A same-package MSIX is provisioned, never uninstalled (that would delete the app's data).
+        $scope | Should -Match 'Add-AppxProvisionedPackage'
+        # Rufus: machine portable plus an all-users Start menu shortcut.
+        $bat | Should -Match '. "%~dp0sources\\rufus\.ps1"'
+        $bat | Should -Match "Microsoft\\Windows\\Start Menu\\Programs\\Rufus\.lnk"
+        # Clink for every account, not just the installing one.
+        $bat | Should -Match "'autorun', '--allusers', 'install'"
+        # WezTerm config (shipped as base64): the Nerd Font with a fallback, and pwsh found when
+        # WezTerm starts (Program Files or the MSIX alias), not a hardcoded Program Files path.
+        $b64 = [regex]::Match($bat, "\`$luaB64 = '([^']+)'").Groups[1].Value
+        $b64 | Should -Not -BeNullOrEmpty
+        $lua = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+        $lua | Should -Match "font_with_fallback\(\{ 'JetBrainsMono Nerd Font', 'JetBrains Mono' \}\)"
+        $lua | Should -Match 'function find_pwsh'
+        $lua | Should -Match 'WindowsApps/pwsh\.ex\[e\]'
+        # An existing file gets only those two blocks replaced, after a backup.
+        $bat | Should -Match "\.before-pcsetup-"
     }
     It "step 0 installs Git, Python and Java with their installers, Scoop only as fallback" {
         $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
-        foreach ($id in 'Git.Git', 'Python.Python.3.15', 'EclipseAdoptium.Temurin.17.JDK', 'EclipseAdoptium.Temurin.8.JDK') {
+        foreach ($id in 'Python.Python.3.15', 'EclipseAdoptium.Temurin.17.JDK', 'EclipseAdoptium.Temurin.8.JDK') {
             $s | Should -Match "-WingetId '$([regex]::Escape($id))'"
         }
         $s | Should -Not -Match "Invoke-Logged 'Git' \{ Install-ScoopPackage"
         $s | Should -Not -Match "Install-ScoopPackage 'temurin"
+        # Git first, machine scope, before Scoop exists (Scoop is all git operations), with the
+        # Explorer "Git Bash/GUI here" components left out: script 7 owns that menu.
+        $s | Should -Match "Install-WingetPackage 'Git\.Git' 'Git' -ExtraArgs @\('--scope', 'machine', '--custom', \`$script:GitInstallerArgs\)"
+        $s | Should -Match "\`$script:GitComponents = 'gitlfs,assoc,assoc_sh,scalar'"
+        $s | Should -Match 'function Repair-GitComponents'
+        $s.IndexOf("Install-WingetPackage 'Git.Git' 'Git'") | Should -BeLessThan $s.IndexOf('& scoop update')
+        $s.IndexOf("Install-WingetPackage 'Git.Git' 'Git'") | Should -BeLessThan $s.IndexOf("Write-Host `"Installing Scoop...`"")
+        # MinGit is only the fallback where winget cannot run, after the installer path.
+        $s.IndexOf("Install-BootstrapTool -Name 'git'") | Should -BeGreaterThan $s.IndexOf("Install-WingetPackage 'Git.Git' 'Git'")
         # No credential store: the installer option, plus a read-back removal.
         $s | Should -Match '/o:UseCredentialManager=Disabled'
         $s | Should -Match 'config --system --unset-all credential\.helper'
@@ -721,7 +897,6 @@ Describe "2-setup-windows" {
         $s | Should -Match "PCSETUP_CI -ne '1'\) -and \[bool\]\(Get-Command winget"
         # The fallback still records a failure, so a portable copy never passes silently.
         $s | Should -Match 'the portable Scoop copy is used instead'
-        $s.IndexOf("Install-InstalledOrScoop -Name 'Git'") | Should -BeGreaterThan $s.IndexOf('& scoop update')
         $unlock = Get-Content (Join-Path $PSScriptRoot "..\optional\unlock-pdf.ps1") -Raw
         $unlock | Should -Match "'%JAVA_HOME%\\bin\\javaw\.exe'"
     }
@@ -815,23 +990,22 @@ Describe "3-setup-node" {
         $bat | Should -Match '>>"%SCRIPT%" echo \. "%~dp0sources\\status-line\.ps1"'
         $bat | Should -Not -Match 'Start-Process[^\r\n]*-Wait'
         $bat | Should -Match '\$proc = Invoke-CommandWithStatus -Label "Installing \$displayName \(npm\)"'
-        # nvm 2.x cannot sign its scripts on Server Core (CI): npm then runs with the real node.exe.
-        $bat | Should -Match "unable to read delegated script identity"
-        $bat | Should -Match 'function Get-NvmVersionDir'
-        $bat | Should -Match '-Label "Installing \$displayName \(npm, direct\)"'
+        # The nvm 2.x workaround (npm-cli.js through the real node.exe on Server Core) went with nvm.
+        $bat | Should -Not -Match 'function Get-NvmVersionDir'
         # The output is captured now, so a failed attempt must still show what npm said.
         $bat | Should -Match '\$tail = @\(\(\$proc\.Output \+ \$proc\.Error\)'
-    }
-    It "nvm installed" {
-        $onPath = (Get-Command nvm -ErrorAction SilentlyContinue) -ne $null
-        $atPath = Test-Path "$env:APPDATA\nvm\nvm.exe"
-        ($onPath -or $atPath) | Should -BeTrue
     }
     It "Node.js installed" {
         (node --version 2>&1) | Should -Match 'v\d+'
     }
     It "npm installed" {
         (npm --version 2>&1) | Should -Match '\d+\.\d+'
+    }
+    It "codex, copilot and pnpm run from the machine prefix" -Skip:($IsCI) {
+        foreach ($cmd in 'codex', 'copilot', 'pnpm') {
+            $shim = Join-Path $env:ProgramData "npm\$cmd.cmd"
+            Test-Path $shim | Should -BeTrue -Because "$cmd belongs in C:\ProgramData\npm"
+        }
     }
 }
 
@@ -845,6 +1019,18 @@ Describe "4-fix-execution-policy" {
         $policy = if ($PSVersionTable.PSEdition -eq 'Desktop') { [string](Get-ExecutionPolicy -Scope CurrentUser) }
                   else { [string](powershell.exe -NoProfile -Command "Get-ExecutionPolicy -Scope CurrentUser") }
         $policy.Trim() | Should -Be 'RemoteSigned'
+    }
+    It "LocalMachine policy is RemoteSigned (every account on the PC)" {
+        $policy = if ($PSVersionTable.PSEdition -eq 'Desktop') { [string](Get-ExecutionPolicy -Scope LocalMachine) }
+                  else { [string](powershell.exe -NoProfile -Command "Get-ExecutionPolicy -Scope LocalMachine") }
+        $policy.Trim() | Should -Be 'RemoteSigned'
+    }
+    It "sets LocalMachine and CurrentUser, verifies each, and still falls through on the 'Security error' throw" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\4-fix-execution-policy.bat") -Raw
+        $bat | Should -Match ">>`"%SCRIPT%`" echo foreach \(\`$scope in 'LocalMachine', 'CurrentUser'\) \{"
+        $bat | Should -Match 'Set-ExecutionPolicy -ExecutionPolicy \$target -Scope \$scope -Force -ErrorAction Stop'
+        $bat | Should -Match 'if \(\$bad\.Count -gt 0\) \{ exit 1 \}'
+        $bat | Should -Match 'Verifying the value directly instead of trusting that error'
     }
 }
 
@@ -1119,7 +1305,8 @@ Describe "11-setup-win11debloat" {
 Describe "run log and resume" {
     BeforeDiscovery {
         $numbered = @(Get-ChildItem (Join-Path $PSScriptRoot "..") -Filter '*.bat' |
-            Where-Object { [char]::IsDigit($_.Name[0]) -and $_.Name -ne '0-init-prereqs.bat' } |
+            # 0 and 0.1 generate nothing: their .ps1 in sources\ starts the transcript itself.
+            Where-Object { [char]::IsDigit($_.Name[0]) -and $_.Name -notin @('0-init-prereqs.bat', '0.1-ownerships.bat') } |
             ForEach-Object { @{ Name = $_.Name } })
     }
     It "<Name> starts the transcript on the first generated line" -ForEach $numbered {
@@ -1129,6 +1316,12 @@ Describe "run log and resume" {
     It "init-prereqs.ps1 starts the transcript before anything else runs" {
         $text = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $text.IndexOf('start-log.ps1') | Should -BeLessThan $text.IndexOf("ErrorActionPreference = 'Stop'")
+    }
+    It "ownership-drives.ps1 logs its menu to the run log and its worker to a log of its own" {
+        $text = Get-Content (Join-Path $PSScriptRoot "..\sources\ownership-drives.ps1") -Raw
+        $text | Should -Match "function Invoke-Menu \{\s*\r?\n\s*if \(Test-Path -LiteralPath \(Join-Path \`$PSScriptRoot 'start-log\.ps1'\)\)"
+        $text | Should -Match "if \(\`$LogFile\) \{ \`$env:PCSETUP_LOG = \`$LogFile \}"
+        $text | Should -Match "-replace '\\\.log\$', '-ownership\.log'"
     }
     It "run-all.bat and remote-call.ps1 log to the system drive" {
         Get-Content (Join-Path $PSScriptRoot "..\run-all.bat") -Raw | Should -Match '%SystemDrive%\\PCSetup-logs\\'
@@ -1287,18 +1480,8 @@ Describe "run log and resume" {
         $bat | Should -Match 'AutomaticManagedPagefile = \$true'
         $bat | Should -Match "Add-Failure 'system-managed page file'"
     }
-    # 2026-11-20: at 100 % the laptop overheated, froze and shut down.
-    It "2-setup-windows caps the CPU maximum processor state at 90 on AC and DC and verifies it" {
-        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
-        $bat | Should -Match 'powercfg /setacvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
-        $bat | Should -Match 'powercfg /setdcvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
-        $bat | Should -Match "Add-Failure 'CPU maximum processor state 90'"
-    }
-    # 2026-11-20: WSL's vmmem held 4.3 GB of the 16 GB while FFXIV ran out of memory.
-    It "2-setup-windows caps WSL memory without overwriting an existing .wslconfig" {
-        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
-        $bat | Should -Match "if \(-not \(Test-Path -LiteralPath \`$wslCfg\)\) \{ Set-Content -LiteralPath \`$wslCfg -Value '\[wsl2\]','memory=4GB'"
-    }
+    # The CPU cap (2026-11-20: at 100 % the laptop overheated) and the WSL memory cap moved to
+    # step 0 on 2026-12-01; see "step 0 owns the CPU cap and the WSL memory cap".
     # installedPlugins is not backed up: after the format Me had none of its ~150 plugins.
     It "restore-ffxiv-profiles reinstalls the collections' plugins with their collection ids" {
         $r = Get-Content (Join-Path $PSScriptRoot "..\sources\restore-ffxiv-profiles.ps1") -Raw
@@ -1468,6 +1651,271 @@ Describe "run-all" {
     }
 }
 
+# Scripts with a PCSETUP_GENERATE_ONLY hook: CMD writes the PowerShell file and stops, and the
+# file is parsed under Windows PowerShell 5.1 - what CMD's echo actually wrote is what runs, and a
+# lost caret or quote shows up only there. PCSETUP_CI is cleared for the child (script 2 skips its
+# whole body in CI before generating anything).
+Describe "generated scripts parse under Windows PowerShell 5.1" {
+    BeforeDiscovery {
+        $generatedScripts = @(
+            @{ Bat = '1-delete-node-modules.bat'; Out = 'temp-delete-node-modules.ps1' }
+            @{ Bat = '2-setup-windows.bat'; Out = 'temp-setup.ps1' }
+            @{ Bat = '3-setup-node.bat'; Out = 'temp-node-setup.ps1' }
+            @{ Bat = '4-fix-execution-policy.bat'; Out = 'temp-execpolicy.ps1' }
+            @{ Bat = 'optional\setup-work.bat'; Out = 'temp-work-setup.ps1' }
+            @{ Bat = 'optional\setup-makeplace-ffxiv.bat'; Out = 'temp-makeplace-setup.ps1' }
+        )
+    }
+    It "<Bat> generates a script that parses" -ForEach $generatedScripts {
+        $generated = Join-Path $env:TEMP $Out
+        Remove-Item -LiteralPath $generated -Force -ErrorAction SilentlyContinue
+        $savedCI = $env:PCSETUP_CI
+        $env:PCSETUP_GENERATE_ONLY = '1'
+        $env:PCSETUP_CI = $null
+        try { & cmd.exe /c "`"$(Join-Path $PSScriptRoot "..\$Bat")`"" | Out-Null }
+        finally { $env:PCSETUP_GENERATE_ONLY = $null; $env:PCSETUP_CI = $savedCI }
+        Test-Path -LiteralPath $generated | Should -BeTrue
+        $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "`$e = `$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$generated', [ref]`$null, [ref]`$e); `$e | ForEach-Object { `$_.Message + ' @ line ' + `$_.Extent.StartLineNumber }; 'ERRORS=' + @(`$e).Count"
+        ($out | Select-Object -Last 1) | Should -Be 'ERRORS=0' -Because ($out -join "`n")
+    }
+    It "script 3's retry count survives CMD (a trailing standalone digit is a file handle)" {
+        Get-Content (Join-Path $PSScriptRoot '..\3-setup-node.bat') -Raw | Should -Match '>>"%SCRIPT%" echo     \$maxAttempts = 4'
+    }
+}
+
+# ─────────────────────────────────────────────
+# 0.1 - take ownership of the other drives (2026-12-01)
+# ─────────────────────────────────────────────
+Describe "0.1-ownerships" {
+    BeforeAll {
+        $script:ownBat = Join-Path $PSScriptRoot '..\0.1-ownerships.bat'
+        $script:ownPs1 = Join-Path $PSScriptRoot '..\sources\ownership-drives.ps1'
+        $script:ownAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ownPs1, [ref]$null, [ref]$null)
+        function Get-OwnFunctionText([string]$Name) {
+            $fn = $script:ownAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true)
+            if (-not $fn) { throw "function $Name not found in ownership-drives.ps1" }
+            return $fn.Extent.Text
+        }
+    }
+    It "the .bat follows the conventions: CRLF, elevation, PSModulePath cleared, logic in sources\" {
+        $bat = [IO.File]::ReadAllText($script:ownBat)
+        $bat | Should -Not -Match '(?<!\r)\n'
+        $bat | Should -Match 'Start-Process ''%~f0'' -Verb RunAs'
+        $bat | Should -Match 'set "PSModulePath="'
+        $bat | Should -Match 'set "SCRIPT=%~dp0sources\\ownership-drives\.ps1"'
+        $bat | Should -Match '-File "%SCRIPT%" -Mode Menu'
+        # The menu is timed and the work goes to a background process: the run never waits on it.
+        $ps1 = Get-Content $script:ownPs1 -Raw
+        $ps1 | Should -Match "-WindowStyle Hidden -WorkingDirectory \`$env:SystemRoot -PassThru"
+        $ps1 | Should -Match 'ProcessPriorityClass\]::BelowNormal'
+        $ps1 | Should -Match '-Timeout \$Seconds -MenuSeconds \$MenuSeconds -TimeoutAction 0'
+    }
+    It "ownership-drives.ps1 and console-menu.ps1 are ASCII and parse under Windows PowerShell 5.1" {
+        foreach ($f in $script:ownPs1, (Join-Path $PSScriptRoot '..\sources\console-menu.ps1')) {
+            @([IO.File]::ReadAllBytes($f) | Where-Object { $_ -gt 127 }).Count | Should -Be 0 -Because "$f must stay ASCII"
+            $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "`$e = `$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f', [ref]`$null, [ref]`$e); 'ERRORS=' + @(`$e).Count"
+            ($out | Select-Object -Last 1) | Should -Be 'ERRORS=0' -Because $f
+        }
+    }
+    It "never offers the Windows drive, and refuses it in the worker too" {
+        $doneFile = Join-Path $env:TEMP ("pcsetup-own-done-" + [guid]::NewGuid().ToString('N') + '.json')
+        foreach ($n in 'Read-JsonFile', 'Get-VolumeIds', 'Get-OwnershipDrives') { Invoke-Expression (Get-OwnFunctionText $n) }
+        $list = @(Get-OwnershipDrives)
+        $sys = @($list | Where-Object { $_.Name -eq $env:SystemDrive.ToUpperInvariant() })
+        $sys.Count | Should -Be 1
+        $sys[0].Offer | Should -BeFalse
+        $sys[0].Default | Should -BeFalse
+        @($list | Where-Object { $_.Default -and -not $_.Offer }).Count | Should -Be 0
+        @($list | Where-Object { $_.Default -and $_.Type -ne 'Fixed' }).Count | Should -Be 0
+        Get-OwnFunctionText 'Invoke-Worker' | Should -Match 'if \(\$drive -eq \$system\) \{ Add-WorkerFailure "\$drive is the Windows drive - refused"; continue \}'
+    }
+    It "leaves the folders Windows owns on purpose alone" {
+        $ps1 = Get-Content $script:ownPs1 -Raw
+        foreach ($n in 'System Volume Information', '$RECYCLE.BIN', 'WindowsApps', 'ModifiableWindowsApps', 'WpSystem', '$WinREAgent', 'Config.Msi') {
+            $ps1 | Should -Match ("\`$excludedAnywhere = @\([^)]*'" + [regex]::Escape($n) + "'")
+        }
+        foreach ($n in 'Recovery', 'XboxGames', 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
+            $ps1 | Should -Match ("\`$excludedAtRoot = @\([^)]*'" + [regex]::Escape($n) + "'")
+        }
+    }
+    It "runs the recursive takeown/icacls only on link-free subtrees" {
+        # takeown /r and icacls /t (even /l) walk INTO junctions and symbolic links: a junction to
+        # C:\Windows on another drive would hand Windows to the user. Checked 2026-12-01.
+        # The walk is shared with step 5 (sources\link-safe-tree.ps1).
+        $walker = Get-Content (Join-Path $PSScriptRoot '..\sources\link-safe-tree.ps1') -Raw
+        $walker | Should -Match 'ReparsePoint\) -ne 0\) \{ \$dirty = \$true'
+        $walker | Should -Match 'foreach \(\$c in \$cleanDirs\) \{ & \$s\.Subtree \$c \}'
+        @([regex]::Matches($walker, '& \$s\.Subtree')).Count | Should -Be 1
+        $ps1 = Get-Content $script:ownPs1 -Raw
+        $ps1 | Should -Match '-Subtree \{ param\(\$Path\) Invoke-TakeOwnership \$Path \$true \}'
+        $ps1 | Should -Match '-Single \{ param\(\$Path, \$IsRoot\) Invoke-TakeOwnership \$Path \$false \}'
+        (Get-OwnFunctionText 'Invoke-TakeOwnership') | Should -Match '/grant \*S-1-3-4:F /t /c /l /q'
+    }
+    It "does not follow a junction to a folder outside the tree (functional, Windows PowerShell 5.1)" -Skip:(-not $IsAdmin -or $IsCI) {
+        $root = Join-Path $env:TEMP ('pcsetup-own-' + [guid]::NewGuid().ToString('N'))
+        $tree = Join-Path $root 'tree'; $outside = Join-Path $root 'outside'
+        foreach ($d in "$tree\clean\deep", "$tree\withlink\sub", "$tree\System Volume Information", $outside) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        Set-Content "$tree\clean\deep\a.txt" 'a'; Set-Content "$tree\withlink\sub\b.txt" 'b'
+        Set-Content "$tree\System Volume Information\x.txt" 'x'; Set-Content "$outside\secret.txt" 's'
+        New-Item -ItemType Junction -Path "$tree\withlink\link" -Target $outside | Out-Null
+        $runner = Join-Path $root 'run.ps1'
+        try {
+            # Everything starts owned by SYSTEM, so a change of hands is visible.
+            & icacls.exe $root /setowner '*S-1-5-18' /t /c /l /q | Out-Null
+            $assign = @($script:ownAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -in @('$excludedAnywhere', '$excludedAtRoot', '$script:yes') }, $true) | ForEach-Object { $_.Extent.Text })
+            $assign.Count | Should -Be 3
+            $fns = @('Format-ToolPath', 'Invoke-OwnershipTool', 'Invoke-TakeOwnership', 'Add-WorkerFailure', 'Test-Excluded', 'Update-WorkerStatus', 'Write-JsonFile') | ForEach-Object { Get-OwnFunctionText $_ }
+            $fns = @(". '$(Join-Path $PSScriptRoot '..\sources\link-safe-tree.ps1')'") + $fns
+            $body = @(
+                "`$ErrorActionPreference = 'Stop'"
+                "`$statusFile = '$root\status.json'"
+            ) + $assign + $fns + @(
+                '$script:dirs = 0; $script:links = 0; $script:skipped = 0; $script:calls = 0; $script:failureCount = 0'
+                '$script:failures = New-Object Collections.Generic.List[string]'
+                '$script:statusClock = [Diagnostics.Stopwatch]::StartNew(); $script:status = [ordered]@{}'
+                "`$w = Invoke-LinkSafeTree -Root '$tree' -Single { param(`$Path, `$IsRoot) Invoke-TakeOwnership `$Path `$false } -Subtree { param(`$Path) Invoke-TakeOwnership `$Path `$true } -Excluded { param(`$Name, `$AtRoot) Test-Excluded `$Name `$AtRoot }"
+                '"FAILURES=$($script:failureCount)"; "LINKS=$($w.Links)"; "SKIPPED=$($w.Skipped)"'
+                '$script:failures | ForEach-Object { "F: $_" }'
+            )
+            Set-Content -LiteralPath $runner -Value $body -Encoding UTF8
+            $out = @(& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $runner 2>&1 | ForEach-Object { "$_" })
+            $out | Should -Contain 'FAILURES=0' -Because ($out -join "`n")
+            $out | Should -Contain 'LINKS=1'
+            $out | Should -Contain 'SKIPPED=1'
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $ownerOf = { param($p) (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+            foreach ($p in $tree, "$tree\clean\deep\a.txt", "$tree\withlink", "$tree\withlink\sub\b.txt") { & $ownerOf $p | Should -Be $me -Because "$p is inside the tree" }
+            # The junction's target and what Windows owns keep their owner.
+            foreach ($p in $outside, "$outside\secret.txt", "$tree\System Volume Information", "$tree\System Volume Information\x.txt") { & $ownerOf $p | Should -Be 'S-1-5-18' -Because "$p must not change hands" }
+        }
+        finally {
+            Remove-Item -LiteralPath "$tree\withlink\link" -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    It "run-all sorts by [double] so 0.1 runs between 0 and 1, and reports the background job at the end" {
+        $runAll = Get-Content (Join-Path $PSScriptRoot '..\run-all.bat') -Raw
+        $runAll | Should -Match "Sort-Object \{ \[double\]\(\`$_\.BaseName -split '-'\)\[0\] \}"
+        $runAll | Should -Match 'ownership-drives\.ps1" -Mode Report'
+        $runAll | Should -Match 'if errorlevel 1 >>"%FAIL_LIST%" echo 0\.1-ownerships\.bat'
+        $names = @('99-remove-windows-ai.bat', '1-delete-node-modules.bat', '0.1-ownerships.bat', '10-setup-exclusions.bat', '0-init-prereqs.bat', '2-setup-windows.bat')
+        $sorted = @($names | Sort-Object { [double]($_ -split '-')[0] })
+        ($sorted -join ',') | Should -Be '0-init-prereqs.bat,0.1-ownerships.bat,1-delete-node-modules.bat,2-setup-windows.bat,10-setup-exclusions.bat,99-remove-windows-ai.bat'
+        # remote-call waits for the job before its automatic reboot, which would cut it off.
+        $remote = Get-Content (Join-Path $PSScriptRoot '..\remote-call.ps1') -Raw
+        $remote | Should -Match '-File \$ownershipScript -Mode Wait'
+        $remote.IndexOf('-Mode Wait') | Should -BeLessThan $remote.IndexOf('& shutdown.exe /r /t 60')
+    }
+}
+
+# ─────────────────────────────────────────────
+# One owner per thing, all users, no portables (2026-12-01)
+# ─────────────────────────────────────────────
+Describe "ownership and all-users refactor" {
+    It "script 5 makes the relocated profile private and verifies it" {
+        $bat = Get-Content (Join-Path $PSScriptRoot '..\5-move-profile-folders.bat') -Raw
+        $bat | Should -Match "\`$privateSids = @\('S-1-5-18', 'S-1-5-32-544', \`$userSid\)"
+        $bat | Should -Match 'SetAccessRuleProtection\(\$true, \$false\)'
+        $bat | Should -Match 'Add-Failure "private \$base"'
+        # Back on the system drive the real profile's ACL is Windows' own and is not touched.
+        $bat | Should -Match 'if \(\$base -ieq \$env:USERPROFILE\.TrimEnd'
+    }
+    It "restore-ffxiv-profiles makes C:\MINION private" {
+        $r = Get-Content (Join-Path $PSScriptRoot '..\sources\restore-ffxiv-profiles.ps1') -Raw
+        $r | Should -Match 'SetAccessRuleProtection\(\$true, \$false\)'
+        $r | Should -Match 'C:\\MINION'
+    }
+    It "script 6: CurseForge for every account, TexTools only from a verified installer, FFLogs signer checked, Steam via HKLM" {
+        $g = Get-Content (Join-Path $PSScriptRoot '..\6-setup-games.bat') -Raw
+        $g | Should -Match 'function Remove-CurseForgeUserCopy'
+        $g | Should -Match "Get-CurseForgeExe -Scope Machine"
+        $g | Should -Match 'the portable zip is not used'
+        $g | Should -Match '\$ttHash -ine \$ttDigest\.Substring\(7\)'
+        $g | Should -Match "-notlike '\*Irksome and Strange\*'"
+        $g | Should -Match "HKLM:\\SOFTWARE\\WOW6432Node\\Valve\\Steam' -Name InstallPath"
+    }
+    It "scripts 8 and 10 find Steam through HKCU, then HKLM, then Program Files (x86); no Scoop lookups" {
+        foreach ($f in '8-fix-steam-icons.bat', '10-setup-exclusions.bat') {
+            $t = Get-Content (Join-Path $PSScriptRoot "..\$f") -Raw
+            $code = (($t -split "`r?`n") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n"
+            $t | Should -Match "HKLM:\\SOFTWARE\\WOW6432Node\\Valve\\Steam'"
+            $code | Should -Not -Match 'scoop prefix'
+        }
+        $s8 = Get-Content (Join-Path $PSScriptRoot '..\8-fix-steam-icons.bat') -Raw
+        $s8 | Should -Match 'Steam is not installed - run 6-setup-games\.bat'
+        # The third-party SFTA.ps1 is no longer downloaded and run.
+        $s10 = Get-Content (Join-Path $PSScriptRoot '..\10-setup-exclusions.bat') -Raw
+        (($s10 -split "`r?`n") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n" | Should -Not -Match 'SFTA'
+    }
+    It "script 7 checks Git's own Explorer entries are absent and looks nothing up in Scoop" {
+        $t = Get-Content (Join-Path $PSScriptRoot '..\7-context-menu-terminal-install.bat') -Raw
+        $code = (($t -split "`r?`n") | Where-Object { $_ -notmatch 'echo\s+#' -and $_ -notmatch '^\s*::' }) -join "`n"
+        $t | Should -Match "foreach \(\`$gitKey in 'git_shell', 'git_gui'\)"
+        $code | Should -Not -Match 'scoop prefix'
+    }
+    It "Win11Debloat options reach new accounts too (-Sysprep pass, verified in the Default user's hive)" {
+        $w = Get-Content (Join-Path $PSScriptRoot '..\sources\win11debloat.ps1') -Raw
+        foreach ($fn in 'Get-Win11DebloatSysprepFeature', 'Test-Win11DebloatDefaultUserFeature') { $w | Should -Match "function $fn" }
+        $w | Should -Match "\`$mount = 'PCSetupDefault'"
+        $w | Should -Match 'reg\.exe unload "HKU\\\$mount"'
+        foreach ($f in '11-setup-win11debloat.bat', '99-remove-windows-ai.bat') {
+            $t = Get-Content (Join-Path $PSScriptRoot "..\$f") -Raw
+            $t | Should -Match "\`$sysprepArgs = @\('-Sysprep'\)"
+            $t | Should -Match 'Test-Win11DebloatDefaultUserFeature -Root \$root -FeatureId \$sysprepIds'
+        }
+    }
+    It "setup-work installs for every account and only checks Docker (script 2 owns it)" {
+        $w = Get-Content (Join-Path $PSScriptRoot '..\optional\setup-work.bat') -Raw
+        $w | Should -Not -Match '(?<!\r)\n'
+        $w | Should -Match 'set "PSModulePath="'
+        $w | Should -Match 'sources\\start-log\.ps1'
+        $w | Should -Match 'Docker Desktop is missing: it is installed by 2-setup-windows\.bat'
+        $w | Should -Not -Match "Id = 'Docker\.DockerDesktop'"
+    }
+    It "setup-optional-software verifies every item and exits 1 on failure" {
+        $o = Get-Content (Join-Path $PSScriptRoot '..\optional\setup-optional-software.bat') -Raw
+        $o | Should -Match 'set "PSModulePath="'
+        $o | Should -Match 'if defined FAILURES \('
+        $o | Should -Match 'endlocal & exit /b 1'
+    }
+    It "Re:MakePlace only checks 7-Zip (step 0 owns it) and swaps a verified copy in" {
+        $m = Get-Content (Join-Path $PSScriptRoot '..\optional\setup-makeplace-ffxiv.bat') -Raw
+        $m | Should -Match "Join-Path \`$env:ProgramFiles '7-Zip\\7z\.exe'"
+        $m | Should -Match 'It is installed by 0-init-prereqs\.bat'
+        $m | Should -Match '\$newDir = "\$makeplaceDir\.new"'
+        $m | Should -Match '\$asset\.digest'
+    }
+    It "download-video installs its tools for every account and no longer bootstraps Scoop or git" {
+        $d = Get-Content (Join-Path $PSScriptRoot '..\optional\download-video.ps1') -Raw
+        $code = (($d -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $code | Should -Not -Match 'get\.scoop\.sh'
+        foreach ($id in 'yt-dlp\.yt-dlp', 'Gyan\.FFmpeg', 'DenoLand\.Deno', 'mikf\.gallery-dl') { $d | Should -Match "Winget = '$id'" }
+    }
+    It "unlock-pdf uses the machine JAVA_HOME and has no Scoop fallback" {
+        $u = Get-Content (Join-Path $PSScriptRoot '..\optional\unlock-pdf.ps1') -Raw
+        $code = (($u -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $u | Should -Match "GetEnvironmentVariable\('JAVA_HOME', 'Machine'\)"
+        $code | Should -Not -Match 'scoop'
+    }
+    It "the Cloudflare scripts check cloudflared (script 2 owns it) and never install it or WSL" {
+        foreach ($f in 'setup-cloudflare.ps1', 'install-tunnel.ps1', 'install-ssh-tunnel.ps1') {
+            $t = Get-Content (Join-Path $PSScriptRoot "..\cloudflared\$f") -Raw
+            $code = (($t -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+            $code | Should -Not -Match 'msiexec' -Because "$f must not install cloudflared"
+            $t | Should -Match '2-setup-windows\.bat'
+        }
+        $setup = Get-Content (Join-Path $PSScriptRoot '..\cloudflared\setup-cloudflare.ps1') -Raw
+        $setupCode = (($setup -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        $setupCode | Should -Not -Match "'--install'"
+        $setup | Should -Match 'PCSetup\\reboot-required\.flag'
+    }
+    It "install-itch checks the installed itch-setup's signature before running --upgrade" {
+        $i = Get-Content (Join-Path $PSScriptRoot '..\optional\installers\install-itch.ps1') -Raw
+        $i.IndexOf('if (-not (Test-ItchSigned $setupExe))') | Should -BeGreaterThan 0
+        $i.IndexOf('if (-not (Test-ItchSigned $setupExe))') | Should -BeLessThan $i.IndexOf("'--upgrade', '--silent'")
+    }
+}
+
 Describe "update-all" {
     BeforeAll {
         $script:updateAllBat = Join-Path $PSScriptRoot "..\update-all.bat"
@@ -1486,11 +1934,15 @@ Describe "update-all" {
     }
     It "updates every package manager the setup scripts install with" {
         $script:updateAllText | Should -Match 'scoop update \*'
+        # "*" alone covers this account's apps; the all-users (scoop install -g) ones need --global.
+        $script:updateAllText | Should -Match 'scoop update \* --global'
         $script:updateAllText | Should -Match 'winget upgrade'
-        $script:updateAllText | Should -Match 'choco upgrade all'
-        # npm, never npm.cmd: nvm 2.x has no npm.cmd on PATH (npm is an .exe shim).
+        # No Chocolatey any more (2026-12-01): the setup neither installs nor uses it.
+        (($script:updateAllText -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match 'choco'
         $script:updateAllText | Should -Match 'npm install -g \$name@latest'
         $script:updateAllText | Should -Not -Match 'npm\.cmd'
+        # The npm CLIs live in the machine prefix; another prefix would update a different set.
+        $script:updateAllText | Should -Match "\`$npmPrefixExpected = Join-Path \`$env:ProgramData 'npm'"
     }
     It "runs Patch My PC silently as the final sweep" {
         $script:updateAllText | Should -Match 'PatchMyPC-HomeUpdater\.exe'
@@ -2391,10 +2843,12 @@ Describe "cloudflared staging recovery" {
         $startScript | Should -Match '--target-host=\$wslIp'
     }
 
-    It "public route verifier bootstraps pnpm and Chromium" {
+    It "public route verifier requires pnpm from script 3 and bootstraps Chromium" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\cloudflared\verify-public-routes.ps1") -Raw
         $script | Should -Match 'Ensure-Pnpm'
-        $script | Should -Match 'npm install -g pnpm'
+        # One owner per thing: pnpm is installed by 3-setup-node.bat, this only checks it runs.
+        $script | Should -Not -Match 'npm install -g pnpm'
+        $script | Should -Match 'It is installed by 3-setup-node\.bat'
         $script | Should -Match 'pnpm install'
         $script | Should -Match "PNPM_CONFIG_CONFIRM_MODULES_PURGE = 'false'"
         $script | Should -Match "\$env:CI = 'true'"
@@ -2452,5 +2906,51 @@ Describe "cloudflared staging recovery" {
         $output | Should -Not -Match 'Cloudflare Access login page'
         $output | Should -Not -Match 'Error\s*1103|cloudflare tunnel error|bad gateway|gateway timeout|host error'
         $exitCode | Should -Be 0
+    }
+}
+
+Describe "no UAC prompt once the run has started" {
+    # Owner's rule (2026-12-01): the run elevates once at the start; everything after that uses
+    # those rights. Anything that drops to an unelevated process to install or uninstall can raise
+    # a UAC prompt (WinSCP's uninstaller did, from an unelevated "winget uninstall --scope user"),
+    # which stops an unattended run.
+    BeforeAll {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        $script:codeFiles = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Include '*.ps1', '*.bat' |
+            Where-Object { $_.FullName -notmatch '\\(tests|GPU Fixes|\.git)\\' })
+    }
+    It "never registers an unelevated (RunLevel Limited) task" {
+        $hits = @($script:codeFiles | Select-String -Pattern 'RunLevel\s+Limited' | ForEach-Object { "$($_.Path):$($_.LineNumber)" })
+        $hits | Should -BeNullOrEmpty
+    }
+    It "never runs 'winget uninstall --scope user' (winget refuses it elevated; unelevated it can prompt)" {
+        $hits = @($script:codeFiles | Select-String -Pattern 'winget(\.exe)?["'']?\s*(-ArgumentList\s*)?["'']?uninstall.*--scope.*user' |
+            Where-Object { $_.Line -notmatch '^\s*(>>"%SCRIPT%" echo\s*)?#' } | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" })
+        $hits | Should -BeNullOrEmpty
+    }
+    It "removes a per-user copy with the app's own silent uninstaller, from the elevated process" {
+        $ws = Get-Content (Join-Path $repoRoot 'sources\winget-scope.ps1') -Raw
+        $ws | Should -Match 'function Invoke-UserUninstall'
+        $ws | Should -Match "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+        $ws | Should -Match "'--uninstall -s'"
+        $ws | Should -Not -Match 'Invoke-WingetUnelevated'
+        foreach ($f in '6-setup-games.bat', 'optional\setup-work.bat') {
+            (Get-Content (Join-Path $repoRoot $f) -Raw) | Should -Match 'Invoke-UserUninstall \$e'
+        }
+    }
+}
+
+Describe "step 0 retires what the setup no longer uses" {
+    It "removes a Chocolatey that holds nothing but itself, and the .NET 6 runtime, from the elevated script" {
+        $p = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'sources\init-prereqs.ps1') -Raw
+        $p | Should -Match 'function Remove-UnusedChocolatey'
+        $p | Should -Match ([regex]::Escape('Remove-PathEntries -Scope Machine -Match { param($k) $k -like "$rootKey*" }'))
+        $p | Should -Match "'uninstall', '--id', 'Microsoft\.DotNet\.DesktopRuntime\.6'"
+        $p | Should -Not -Match "Microsoft-Hyper-V-All'\)"
+    }
+    It "Chocolatey and .NET 6 are gone from this PC" -Skip:($IsCI) {
+        Test-Path (Join-Path $env:ProgramData 'chocolatey\bin\choco.exe') | Should -BeFalse
+        [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine') | Should -BeNullOrEmpty
+        (dotnet --list-runtimes 2>&1 | Out-String) | Should -Not -Match 'Microsoft\.WindowsDesktop\.App 6\.'
     }
 }

@@ -33,18 +33,19 @@ $failures = New-Object System.Collections.Generic.List[string]
 function Write-Ok([string]$t)  { Write-Host "  OK  $t" -ForegroundColor Green }
 function Write-Bad([string]$t) { Write-Host "  XX  $t" -ForegroundColor Red }
 
-# --- Java: the app runs on Java 8+. %JAVA_HOME% (0-init-prereqs: Temurin 8, kept current by its MSI)
-# first, so the shortcut survives updates; else Scoop's 'current' junction; else whatever is on PATH.
+# --- Java: the app runs on Java 8+. Java belongs to 0-init-prereqs.bat: Temurin 8 and 17 for all
+# users, Java 8 owning the machine JAVA_HOME (its MSI moves it on every update). The shortcut keeps
+# '%JAVA_HOME%\bin\javaw.exe' unexpanded, so it survives those updates. No Scoop JDK and no "any
+# javaw on PATH" fallback any more: a missing machine JAVA_HOME is step 0's to fix.
 $javaw = $null
 $machineHome = [Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine')
 if ($machineHome -and (Test-Path -LiteralPath (Join-Path $machineHome 'bin\javaw.exe'))) { $env:JAVA_HOME = $machineHome; $javaw = '%JAVA_HOME%\bin\javaw.exe' }
-if (-not $javaw) {
-    $jdk17 = (& scoop prefix temurin17-jdk 2>$null | Out-String).Trim()
-    if ($jdk17 -and (Test-Path -LiteralPath (Join-Path $jdk17 'bin\javaw.exe'))) { $javaw = Join-Path $jdk17 'bin\javaw.exe' }
-}
-if (-not $javaw) { $c = Get-Command javaw -ErrorAction SilentlyContinue; if ($c) { $javaw = $c.Source } }
-if (-not $javaw) { Write-Bad 'Java is not installed (0-init-prereqs.bat installs Temurin).'; exit 1 }
-Write-Ok "Java: $javaw"
+if (-not $javaw) { Write-Bad "Java is missing: the machine JAVA_HOME ('$machineHome') has no bin\javaw.exe. 0-init-prereqs.bat installs Temurin for all users - run that first."; exit 1 }
+# Prove it runs (java.exe next to javaw.exe; javaw has no console output).
+$javaExe = Join-Path $machineHome 'bin\java.exe'
+$javaVer = (& $javaExe -version 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $javaVer -notmatch 'version') { Write-Bad "Java at $machineHome does not run: $javaVer"; exit 1 }
+Write-Ok "Java: $javaw ($machineHome; $(($javaVer -split "`r?`n")[0]))"
 
 # --- 1. Build when needed -------------------------------------------------------------------------
 $newestSource = Get-ChildItem -LiteralPath (Join-Path $appDir 'src') -Recurse -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -62,13 +63,22 @@ $targets = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Unlock PDF.lnk'),
     (Join-Path ([Environment]::GetFolderPath('Programs')) 'Unlock PDF.lnk')
 )
+# Per-user shortcuts on purpose (not the all-users Start menu / Public Desktop): the jar lives in
+# this repo under this account's Documents, which 5-move-profile-folders.bat makes private
+# (SYSTEM, Administrators and this account only). Another account could not read the jar, so an
+# all-users shortcut would be a broken icon for everyone else.
 # No user name in the shortcut, so it (and a Start pin bound to it, backed up by
 # setup-start-menu.bat) still works on a machine with another account name: the jar is anchored
-# on %PCSETUP_DOCUMENTS% (set by script 5) and javaw on %USERPROFILE% (Scoop lives there).
+# on %PCSETUP_DOCUMENTS% and javaw on %JAVA_HOME%.
 $docs = [Environment]::GetFolderPath('MyDocuments').TrimEnd('\')
-if ([Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User') -ne $docs) { [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $docs, 'User') }
+# PCSETUP_DOCUMENTS belongs to 5-move-profile-folders.bat: set here only when it is absent. When it
+# points elsewhere, the shortcut gets the absolute path (works now) and script 5 is named as the fix.
+$docsVar = [Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User')
+if (-not $docsVar) { [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $docs, 'User'); $docsVar = $docs }
+$useDocsVar = ($docsVar.TrimEnd('\') -ieq $docs)
+if (-not $useDocsVar) { Write-Host "  !!  PCSETUP_DOCUMENTS is $docsVar, not $docs - run 5-move-profile-folders.bat; the shortcuts use the full path meanwhile." -ForegroundColor Yellow }
 function ConvertTo-PortablePath([string]$p) {
-    if ($p.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { return '%PCSETUP_DOCUMENTS%' + $p.Substring($docs.Length) }
+    if ($useDocsVar -and $p.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { return '%PCSETUP_DOCUMENTS%' + $p.Substring($docs.Length) }
     $up = $env:USERPROFILE.TrimEnd('\')
     if ($p.StartsWith($up + '\', [StringComparison]::OrdinalIgnoreCase)) { return '%USERPROFILE%' + $p.Substring($up.Length) }
     return $p

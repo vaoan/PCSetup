@@ -66,23 +66,22 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo $psCommand = 'powershell -WindowStyle Hidden -Command "Start-Process powershell -ArgumentList ''-NoExit -Command cd ''''""%%V""'''''' -Verb RunAs"'
 >>"%SCRIPT%" echo foreach ($r in $roots) { Set-ShellEntry $r 'OpenPowerShellAdmin' 'Open in PowerShell as Administrator' 'powershell.exe' $psCommand }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Git is installed by Scoop now, so the old hardcoded 'C:\Program Files\Git\git-bash.exe'
->>"%SCRIPT%" echo # points at nothing on a fresh machine and the menu entry silently does nothing.
->>"%SCRIPT%" echo # Resolve the real location instead, and skip the entry entirely if Git is absent.
+>>"%SCRIPT%" echo # Git comes from its real installer (step 0, Program Files, for every account); the Scoop copy is
+>>"%SCRIPT%" echo # retired there, so it is no longer looked up here. Resolved from the git on PATH first (any custom
+>>"%SCRIPT%" echo # install folder), then the Program Files folders. No Git = the entry is not added, and a failure.
 >>"%SCRIPT%" echo $gitBash = $null
 >>"%SCRIPT%" echo $gitCandidates = New-Object System.Collections.ArrayList
->>"%SCRIPT%" echo if (Get-Command scoop -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo     $p = ^& scoop prefix git 2^>$null 6^>$null
->>"%SCRIPT%" echo     if ($LASTEXITCODE -eq 0 -and $p) { $null = $gitCandidates.Add((Join-Path $p 'git-bash.exe')) }
->>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo if ($gitCmd) { $null = $gitCandidates.Add((Join-Path (Split-Path (Split-Path $gitCmd.Source -Parent) -Parent) 'git-bash.exe')) }
 >>"%SCRIPT%" echo $null = $gitCandidates.Add("$env:ProgramFiles\Git\git-bash.exe")
 >>"%SCRIPT%" echo $null = $gitCandidates.Add("${env:ProgramFiles(x86)}\Git\git-bash.exe")
 >>"%SCRIPT%" echo $gitBash = $gitCandidates ^| Where-Object { $_ -and (Test-Path $_) } ^| Select-Object -First 1
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo Write-Host "Removing default 'Git Bash Here' entries..." -ForegroundColor Cyan
->>"%SCRIPT%" echo foreach ($r in 'Directory\Background', 'Directory') { Remove-ShellEntry $r 'git_shell' }
+>>"%SCRIPT%" echo # Git's own non-admin "Git Bash Here" (git_shell) and "Git GUI Here" (git_gui) entries. Step 0 installs Git
+>>"%SCRIPT%" echo # without those components, so on a fresh machine they are absent and this is a check; an older install
+>>"%SCRIPT%" echo # (or one made by hand) has them, and they are removed so only the admin entry below remains.
+>>"%SCRIPT%" echo Write-Host "Checking the default 'Git Bash Here' / 'Git GUI Here' entries are absent..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo foreach ($r in 'Directory\Background', 'Directory') { foreach ($gitKey in 'git_shell', 'git_gui') { Remove-ShellEntry $r $gitKey } }
 >>"%SCRIPT%" echo if ($gitBash) {
 >>"%SCRIPT%" echo     Write-Host "Adding 'Open Git Bash here as Administrator' -> $gitBash" -ForegroundColor Cyan
 >>"%SCRIPT%" echo     $gitCommand = 'powershell -WindowStyle Hidden -Command "Start-Process ''' + $gitBash + ''' -ArgumentList ''--cd=""%%V""'' -Verb RunAs"'
@@ -94,11 +93,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Remove-ShellEntry $r 'OpenGitBashAdmin' }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # WezTerm comes from its installer (2-setup-windows.bat, winget, Program Files); no Scoop lookup.
 >>"%SCRIPT%" echo $wezTerm = @("$env:ProgramFiles\WezTerm\wezterm-gui.exe", "${env:ProgramFiles(x86)}\WezTerm\wezterm-gui.exe") ^| Where-Object { Test-Path $_ } ^| Select-Object -First 1
->>"%SCRIPT%" echo if (-not $wezTerm -and (Get-Command scoop -ErrorAction SilentlyContinue)) {
->>"%SCRIPT%" echo     $p = ^& scoop prefix wezterm 2^>$null 6^>$null
->>"%SCRIPT%" echo     if ($LASTEXITCODE -eq 0 -and $p -and (Test-Path (Join-Path $p 'wezterm-gui.exe'))) { $wezTerm = Join-Path $p 'wezterm-gui.exe' }
->>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Removing WezTerm installer default (non-admin) entries..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo foreach ($r in $roots) { Remove-ShellEntry $r 'Open WezTerm here' }
 >>"%SCRIPT%" echo if ($wezTerm) {

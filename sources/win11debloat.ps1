@@ -115,7 +115,9 @@ function Get-RegistryValueState {
 function Get-RegFileMismatch {
     # Every dword/string/deletion in a .reg file that the live registry does not match, as text.
     # hex:/hex(n): values are not compared (none of the AI or default options use them for state).
-    param([Parameter(Mandatory)][string]$Path)
+    # -UserHiveMount: the Sysprep .reg files write HKEY_USERS\Default\... (the Default user's hive as
+    # Win11Debloat mounts it); with this set those keys are read under HKEY_USERS\<mount>\ instead.
+    param([Parameter(Mandatory)][string]$Path, [string]$UserHiveMount = '')
     $out = New-Object System.Collections.Generic.List[string]
     $key = $null
     foreach ($raw in ([IO.File]::ReadAllText($Path) -split "`r?`n")) {
@@ -123,6 +125,9 @@ function Get-RegFileMismatch {
         if (-not $line -or $line.StartsWith(';') -or $line.StartsWith('Windows Registry Editor')) { continue }
         if ($line -match '^\[(-?)(HKEY_[^\]]+)\]$') {
             $key = $Matches[2]
+            if ($UserHiveMount -and $key.StartsWith('HKEY_USERS\Default\', [StringComparison]::OrdinalIgnoreCase)) {
+                $key = "HKEY_USERS\$UserHiveMount\" + $key.Substring('HKEY_USERS\Default\'.Length)
+            }
             if ($Matches[1] -eq '-') {
                 if ((Get-RegistryValueState $key '__pcsetup_probe__').KeyExists) { $out.Add("$key should not exist") }
                 $key = $null
@@ -192,6 +197,86 @@ function Get-Win11DebloatUncheckedFeature {
         if ($f -and -not $f.RegistryKey) { $id }
     }
     return @($out)
+}
+
+# NEW ACCOUNTS. Every option above reaches only the account that runs the setup (HKCU) plus the
+# machine-wide policies. Win11Debloat's -Sysprep mode applies the same options to the Default user
+# profile instead (C:\Users\Default\NTUSER.DAT, the template every new account is copied from): it
+# loads that hive as HKEY_USERS\Default, imports Regfiles\Sysprep\<file> (the same values with
+# HKEY_USERS\Default paths; the HKLM parts are identical), and unloads it again. Read in 2026.10.30:
+# Import-RegistryFile -> Invoke-WithTargetUserHive (reg load / reg unload in a finally), no Explorer
+# restart, no app removal unless -RemoveApps is passed. Only registry-backed options are sent there;
+# the others (restore point, Store search database, widget packages) are machine-wide or per-account
+# work that -Sysprep would do differently, so they are left to the normal pass.
+
+function Get-Win11DebloatSysprepFeature {
+    # The options among $FeatureId that the -Sysprep pass applies and Test-Win11DebloatDefaultUserFeature
+    # can check: a .reg file with a Sysprep twin, supported on this build. Collect with @(...).
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string[]]$FeatureId)
+    $features = @((Get-Content -LiteralPath (Join-Path $Root 'Config\Features.json') -Raw | ConvertFrom-Json).Features)
+    $build = [Environment]::OSVersion.Version.Build
+    $out = foreach ($id in $FeatureId) {
+        $f = $features | Where-Object { $_.FeatureId -eq $id } | Select-Object -First 1
+        if (-not $f -or -not $f.RegistryKey) { continue }
+        if ($f.MinVersion -and $build -lt [int]$f.MinVersion) { continue }
+        if ($f.MaxVersion -and $build -gt [int]$f.MaxVersion) { continue }
+        if (Test-Path -LiteralPath (Join-Path $Root "Regfiles\Sysprep\$($f.RegistryKey)")) { $id }
+    }
+    return @($out)
+}
+
+function Get-DefaultUserHivePath {
+    # NTUSER.DAT of the Default profile, from ProfileList (normally C:\Users\Default\NTUSER.DAT).
+    $dir = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction SilentlyContinue).Default
+    if (-not $dir) { $dir = Join-Path $env:SystemDrive 'Users\Default' }
+    return (Join-Path ([Environment]::ExpandEnvironmentVariables($dir)) 'NTUSER.DAT')
+}
+
+function Test-Win11DebloatDefaultUserFeature {
+    # Verifies the -Sysprep pass: loads the Default user's hive under HKEY_USERS\PCSetupDefault, checks
+    # every value of each option's Regfiles\Sysprep\<file> there, and unloads it in a finally. Returns
+    # mismatches as "<FeatureId> (new accounts): <detail>" strings, or one line saying the hive could
+    # not be read (a check that could not run is a failure, not a pass). Collect with @(...).
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string[]]$FeatureId)
+    $features = @((Get-Content -LiteralPath (Join-Path $Root 'Config\Features.json') -Raw | ConvertFrom-Json).Features)
+    $hive = Get-DefaultUserHivePath
+    $mount = 'PCSetupDefault'
+    $loadedHere = $false
+    $bad = New-Object System.Collections.Generic.List[string]
+    # A hive still mounted (ours from an interrupted run, or HKU\Default that Win11Debloat failed to
+    # unload) is used and then unloaded too: while NTUSER.DAT is loaded, Windows cannot copy it into
+    # a new account's profile.
+    $probe = [Microsoft.Win32.Registry]::Users.OpenSubKey($mount)
+    if (-not $probe) { $probe = [Microsoft.Win32.Registry]::Users.OpenSubKey('Default'); if ($probe) { $mount = 'Default' } }
+    if ($probe) { $probe.Close(); $loadedHere = $true }
+    else {
+        if (-not (Test-Path -LiteralPath $hive)) { return @("Default user hive $hive is missing; new accounts were not checked") }
+        $null = & reg.exe load "HKU\$mount" $hive 2>&1
+        if ($LASTEXITCODE -ne 0) { return @("could not load the Default user hive $hive (reg load exit $LASTEXITCODE); new accounts were not checked") }
+        $loadedHere = $true
+    }
+    try {
+        foreach ($id in $FeatureId) {
+            $f = $features | Where-Object { $_.FeatureId -eq $id } | Select-Object -First 1
+            if (-not $f -or -not $f.RegistryKey) { continue }
+            $reg = Join-Path $Root "Regfiles\Sysprep\$($f.RegistryKey)"
+            if (-not (Test-Path -LiteralPath $reg)) { continue }
+            foreach ($m in @(Get-RegFileMismatch -Path $reg -UserHiveMount $mount)) { $bad.Add("$id (new accounts): $m") }
+        }
+    }
+    finally {
+        if ($loadedHere) {
+            # Every key handle above is closed (Get-RegistryValueState); collect so none is pending.
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            for ($i = 1; $i -le 5; $i++) {
+                $null = & reg.exe unload "HKU\$mount" 2>&1
+                if ($LASTEXITCODE -eq 0) { break }
+                Start-Sleep -Seconds 1
+            }
+            if ($LASTEXITCODE -ne 0) { $bad.Add("HKEY_USERS\$mount could not be unloaded (reg unload exit $LASTEXITCODE); unload it by hand: reg unload HKU\$mount") }
+        }
+    }
+    return $bad.ToArray()
 }
 
 function Get-Win11DebloatDefaultFeatures {

@@ -64,10 +64,12 @@ set "TOTAL_SECONDS=0"
 :: Sort-Object scriptblock and Sort-Object emits the item anyway rather than dropping it.
 :: [char]::IsDigit rather than a '^\d+-' regex - a caret inside a for /f backtick block is
 :: eaten by CMD as an escape character before PowerShell ever sees it.
+:: [double], not [int]: 0.1-ownerships.bat runs between 0- and 1- ([int]'0.1' is 0, a tie with
+:: step 0 that Sort-Object may break either way).
 :: -Value (not the pipeline) so the file is still created when nothing matches. Piping an
 :: empty result into Set-Content never creates it, which made "no scripts here" look
 :: identical to "PowerShell failed" - two problems with very different fixes.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-ChildItem -LiteralPath '%ROOT%' -Filter '*-*.bat' | Where-Object { [char]::IsDigit($_.BaseName[0]) } | Sort-Object { [int]($_.BaseName -split '-')[0] } | ForEach-Object { $_.Name }); Set-Content -LiteralPath '%SCRIPT_LIST%' -Value $names -Encoding ASCII"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-ChildItem -LiteralPath '%ROOT%' -Filter '*-*.bat' | Where-Object { [char]::IsDigit($_.BaseName[0]) } | Sort-Object { [double]($_.BaseName -split '-')[0] } | ForEach-Object { $_.Name }); Set-Content -LiteralPath '%SCRIPT_LIST%' -Value $names -Encoding ASCII"
 if not exist "%SCRIPT_LIST%" (
     echo ERROR: Could not enumerate the setup scripts - PowerShell did not run.
     exit /b 1
@@ -161,6 +163,14 @@ if exist "%TIME_LIST%" type "%TIME_LIST%"
 >>"%PCSETUP_LOG%" echo [run-all] Time per script (total %TOTAL_FMT%):
 if exist "%TIME_LIST%" >>"%PCSETUP_LOG%" type "%TIME_LIST%"
 del "%TIME_LIST%" >nul 2>&1
+
+:: Step 0.1 hands its work to a background process and returns at once, so its real result is
+:: only known now: still running (fine, it keeps going), done, failed or killed (a failure).
+if exist "%ROOT%sources\ownership-drives.ps1" (
+    echo.
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%sources\ownership-drives.ps1" -Mode Report
+    if errorlevel 1 >>"%FAIL_LIST%" echo 0.1-ownerships.bat - the background ownership job failed or stopped, see above
+)
 
 echo.
 echo ========================================

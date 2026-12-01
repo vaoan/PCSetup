@@ -7,47 +7,25 @@ if %errorlevel% neq 0 (
 )
 
 setlocal
+:: Windows PowerShell must not inherit PowerShell 7's PSModulePath (see CLAUDE.md, Script
+:: Conventions): the helper calls below use Invoke-WebRequest / Get-ItemProperty.
+set "PSModulePath="
+
+:: Installers here may ask questions (that is why they are not in the numbered run), but every item
+:: is still checked -> installed -> RE-CHECKED, and anything not installed at the end is listed and
+:: makes the script exit 1.
+set "FAILURES="
 
 echo === ASUS DriverHub + HYTE Nexus + Mudfish + IceDrive Setup ===
 :: Driver Booster moved to 2-setup-windows.bat (winget table + autostart cleanup).
 
 echo.
-echo Checking ASUS DriverHub...
-set "ASUS_DRIVERHUB_EXE=C:\Program Files\ASUS\AsusDriverHub\ASUS DriverHub.exe"
-set "ASUS_DRIVERHUB_INSTALLER=C:\Program Files\ASUS\AsusDriverHubInstaller\ASUS-DriverHub-Installer.exe"
-if exist "%ASUS_DRIVERHUB_EXE%" (
-    echo ASUS DriverHub already installed.
-) else if exist "%ASUS_DRIVERHUB_INSTALLER%" (
-    echo Launching local ASUS DriverHub installer...
-    start /wait "" "%ASUS_DRIVERHUB_INSTALLER%"
-    if %errorlevel% neq 0 (
-        echo WARNING: ASUS DriverHub installer exited with code %errorlevel%.
-    )
-) else (
-    echo ASUS DriverHub does not expose a universal package installer.
-    echo Opening official ASUS guidance for motherboard-specific installation...
-    start "" "https://www.asus.com/global/support/faq/1053934/"
-)
+echo === ASUS DriverHub ===
+call :install_asus
 
 echo.
-echo Downloading HYTE Nexus installer from the official HYTE link...
-set "NEXUS_URL=https://hyte.co/nexus-download"
-set "NEXUS_INSTALLER=%TEMP%\HYTE-Nexus-Setup.exe"
-
-if exist "%NEXUS_INSTALLER%" del /f /q "%NEXUS_INSTALLER%" >nul 2>&1
-curl.exe -L --progress-bar -o "%NEXUS_INSTALLER%" "%NEXUS_URL%"
-if %errorlevel% neq 0 (
-    echo ERROR: Failed to download HYTE Nexus installer.
-    goto end
-)
-
-echo.
-echo Launching HYTE Nexus installer...
-echo Follow the installer prompts to complete setup.
-start /wait "" "%NEXUS_INSTALLER%"
-if %errorlevel% neq 0 (
-    echo WARNING: HYTE Nexus installer exited with code %errorlevel%.
-)
+echo === HYTE Nexus ===
+call :install_nexus
 
 echo.
 echo === Mudfish Cloud VPN ===
@@ -58,18 +36,80 @@ echo === IceDrive ===
 call :install_icedrive
 
 echo.
-echo === Setup Complete ===
-echo Installed or launched:
-echo   - ASUS DriverHub
-echo   - HYTE Nexus
-echo   - Mudfish Cloud VPN
-echo   - IceDrive
+if defined FAILURES (
+    echo === Setup finished with failures:%FAILURES% ===
+    endlocal & exit /b 1
+)
+echo === Setup Complete: ASUS DriverHub, HYTE Nexus, Mudfish and IceDrive are installed ===
+endlocal & exit /b 0
 
-:end
-echo.
-endlocal
+:: ---------------------------------------------------------------------------------------------
+:: ASUS DriverHub has no universal installer: it is installed from the copy ASUS ships with the
+:: motherboard (AsusDriverHubInstaller) or from ASUS's page. Opening the page is not installing it,
+:: so without the local installer it is a failure that says where to get it.
+:install_asus
+set "ASUS_DRIVERHUB_EXE=%ProgramFiles%\ASUS\AsusDriverHub\ASUS DriverHub.exe"
+set "ASUS_DRIVERHUB_INSTALLER=%ProgramFiles%\ASUS\AsusDriverHubInstaller\ASUS-DriverHub-Installer.exe"
+if exist "%ASUS_DRIVERHUB_EXE%" (
+    echo ASUS DriverHub already installed.
+    goto :eof
+)
+if not exist "%ASUS_DRIVERHUB_INSTALLER%" (
+    echo ERROR: ASUS DriverHub is not installed and there is no local installer. Opening ASUS's guidance -
+    echo        install it from there, then re-run this script.
+    start "" "https://www.asus.com/global/support/faq/1053934/"
+    set "FAILURES=%FAILURES% ASUS-DriverHub;"
+    goto :eof
+)
+echo Launching the local ASUS DriverHub installer...
+start /wait "" "%ASUS_DRIVERHUB_INSTALLER%"
+set "ASUS_RC=%errorlevel%"
+if exist "%ASUS_DRIVERHUB_EXE%" (
+    echo ASUS DriverHub installed.
+    goto :eof
+)
+echo ERROR: ASUS DriverHub is still not installed ^(installer exit %ASUS_RC%^).
+set "FAILURES=%FAILURES% ASUS-DriverHub;"
 goto :eof
 
+:: ---------------------------------------------------------------------------------------------
+:: HYTE Nexus from HYTE's official link. Recognised by its uninstall entry (HKLM or HKCU).
+:install_nexus
+call :find_nexus
+if "%NEXUS_FOUND%"=="1" (
+    echo HYTE Nexus already installed.
+    goto :eof
+)
+set "NEXUS_URL=https://hyte.co/nexus-download"
+set "NEXUS_INSTALLER=%TEMP%\HYTE-Nexus-Setup.exe"
+if exist "%NEXUS_INSTALLER%" del /f /q "%NEXUS_INSTALLER%" >nul 2>&1
+echo Downloading the HYTE Nexus installer from the official HYTE link...
+curl.exe -L --fail --retry 3 --progress-bar -o "%NEXUS_INSTALLER%" "%NEXUS_URL%"
+if not exist "%NEXUS_INSTALLER%" (
+    echo ERROR: Failed to download the HYTE Nexus installer.
+    set "FAILURES=%FAILURES% HYTE-Nexus;"
+    goto :eof
+)
+echo Launching the HYTE Nexus installer - follow its prompts.
+start /wait "" "%NEXUS_INSTALLER%"
+set "NEXUS_RC=%errorlevel%"
+del /f /q "%NEXUS_INSTALLER%" >nul 2>&1
+call :find_nexus
+if "%NEXUS_FOUND%"=="1" (
+    echo HYTE Nexus installed.
+    goto :eof
+)
+echo ERROR: HYTE Nexus is still not installed ^(installer exit %NEXUS_RC%^).
+set "FAILURES=%FAILURES% HYTE-Nexus;"
+goto :eof
+
+:find_nexus
+set "NEXUS_FOUND=0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'; if (@(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*HYTE*Nexus*' -or ($_.DisplayName -like '*Nexus*' -and $_.Publisher -like '*HYTE*') }).Count -gt 0) { exit 0 } else { exit 1 }" >nul 2>&1
+if %errorlevel% equ 0 set "NEXUS_FOUND=1"
+goto :eof
+
+:: ---------------------------------------------------------------------------------------------
 :: Moved here from 2-setup-windows.bat: the installer stops on a driver-installation question
 :: that no silent switch answers, so it cannot be part of the unattended run. The download link
 :: is resolved from mudfish.net/download (the filename carries the version), then the installer
@@ -77,10 +117,7 @@ goto :eof
 :: A subroutine, not a parenthesised block: inside ( ) every %VAR% expands when the block is
 :: parsed, so the URL, the installer path and %errorlevel% set in it would all read empty.
 :install_mudfish
-set "MUDFISH_EXE="
-if exist "%ProgramFiles(x86)%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%ProgramFiles(x86)%\Mudfish Cloud VPN\mudfish.exe"
-if exist "%ProgramFiles%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%ProgramFiles%\Mudfish Cloud VPN\mudfish.exe"
-if exist "%LOCALAPPDATA%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%LOCALAPPDATA%\Mudfish Cloud VPN\mudfish.exe"
+call :find_mudfish
 if defined MUDFISH_EXE (
     echo Mudfish already installed at "%MUDFISH_EXE%".
     goto :eof
@@ -91,30 +128,55 @@ set "MUDFISH_URL="
 echo Resolving the Mudfish download link...
 for /f "usebackq delims=" %%u in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = (Invoke-WebRequest -Uri 'https://mudfish.net/download' -UseBasicParsing).Content; $m = [regex]::Match($p, '/download\?filename=mudfish-[0-9.]+-x86_64-win2k-setup\.exe'); if ($m.Success) { 'https://mudfish.net/releases/' + ($m.Value -replace '.*filename=', '') }"`) do set "MUDFISH_URL=%%u"
 if not defined MUDFISH_URL (
-    echo WARNING: Mudfish Windows installer link not found on mudfish.net/download - skipping.
+    echo ERROR: Mudfish Windows installer link not found on mudfish.net/download.
+    set "FAILURES=%FAILURES% Mudfish;"
     goto :eof
 )
 echo Downloading %MUDFISH_URL%
-curl.exe -L --progress-bar -o "%MUDFISH_INSTALLER%" "%MUDFISH_URL%"
+curl.exe -L --fail --retry 3 --progress-bar -o "%MUDFISH_INSTALLER%" "%MUDFISH_URL%"
 if not exist "%MUDFISH_INSTALLER%" (
-    echo WARNING: Mudfish download failed - skipping.
+    echo ERROR: Mudfish download failed.
+    set "FAILURES=%FAILURES% Mudfish;"
     goto :eof
 )
 echo Launching the Mudfish installer - it asks about its network driver; answer it and it completes on its own.
 start /wait "" "%MUDFISH_INSTALLER%"
 set "MUDFISH_RC=%errorlevel%"
-if not "%MUDFISH_RC%"=="0" echo WARNING: Mudfish installer exited with code %MUDFISH_RC%.
+del /f /q "%MUDFISH_INSTALLER%" >nul 2>&1
+call :find_mudfish
+if defined MUDFISH_EXE (
+    echo Mudfish installed at "%MUDFISH_EXE%".
+    goto :eof
+)
+echo ERROR: Mudfish is still not installed ^(installer exit %MUDFISH_RC%^).
+set "FAILURES=%FAILURES% Mudfish;"
 goto :eof
 
-:: IceDrive for the one case 2-setup-windows.bat skips: a Dokan driver already present, where the
-:: installer stops on a "Confirm File Replace" dialog for dokan2.sys even with /S. Runs interactively.
+:find_mudfish
+set "MUDFISH_EXE="
+if exist "%ProgramFiles(x86)%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%ProgramFiles(x86)%\Mudfish Cloud VPN\mudfish.exe"
+if exist "%ProgramFiles%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%ProgramFiles%\Mudfish Cloud VPN\mudfish.exe"
+if exist "%LOCALAPPDATA%\Mudfish Cloud VPN\mudfish.exe" set "MUDFISH_EXE=%LOCALAPPDATA%\Mudfish Cloud VPN\mudfish.exe"
+goto :eof
+
+:: ---------------------------------------------------------------------------------------------
+:: IceDrive belongs to 2-setup-windows.bat. This is only for the one case script 2 cannot handle:
+:: a Dokan driver already present, where the IceDrive installer stops on a "Confirm File Replace"
+:: dialog for dokan2.sys even with /S. Runs interactively. Without Dokan, script 2 installs it.
 :install_icedrive
-set "ICEDRIVE_EXE="
-if exist "%ProgramFiles%\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%ProgramFiles%\Icedrive\Icedrive.exe"
-if exist "%ProgramFiles(x86)%\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%ProgramFiles(x86)%\Icedrive\Icedrive.exe"
-if exist "%LOCALAPPDATA%\Programs\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%LOCALAPPDATA%\Programs\Icedrive\Icedrive.exe"
+call :find_icedrive
 if defined ICEDRIVE_EXE (
     echo IceDrive already installed at "%ICEDRIVE_EXE%".
+    goto :eof
+)
+set "DOKAN_PRESENT="
+if exist "%SystemRoot%\System32\dokan2.dll" set "DOKAN_PRESENT=1"
+if exist "%SystemRoot%\SysWOW64\dokan2.dll" set "DOKAN_PRESENT=1"
+if exist "%ProgramFiles%\Dokan" set "DOKAN_PRESENT=1"
+if not defined DOKAN_PRESENT (
+    echo ERROR: IceDrive is not installed. With no Dokan driver present it is installed unattended by
+    echo        2-setup-windows.bat - run that script.
+    set "FAILURES=%FAILURES% IceDrive-run-2-setup-windows;"
     goto :eof
 )
 set "ICEDRIVE_INSTALLER=%TEMP%\IcedriveSetup.exe"
@@ -124,13 +186,28 @@ echo Resolving the IceDrive download link...
 for /f "usebackq delims=" %%u in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = (Invoke-WebRequest -Uri 'https://icedrive.net/apps/desktop-laptop' -UseBasicParsing -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)').Content; $m = [regex]::Match($p, 'https://cdn\.icedrive\.net/static/apps/win/IcedriveSetup-v[0-9.]+\.exe'); if ($m.Success) { $m.Value } else { $r = [regex]::Match($p, 'value=.(win/IcedriveSetup-v[0-9.]+\.exe)'); if ($r.Success) { 'https://cdn.icedrive.net/static/apps/' + $r.Groups[1].Value } }"`) do set "ICEDRIVE_URL=%%u"
 if not defined ICEDRIVE_URL set "ICEDRIVE_URL=https://cdn.icedrive.net/static/apps/win/IcedriveSetup-v3.62.exe"
 echo Downloading %ICEDRIVE_URL%
-curl.exe -L --progress-bar -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -e "https://icedrive.net/apps/desktop-laptop" -o "%ICEDRIVE_INSTALLER%" "%ICEDRIVE_URL%"
+curl.exe -L --fail --retry 3 --progress-bar -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -e "https://icedrive.net/apps/desktop-laptop" -o "%ICEDRIVE_INSTALLER%" "%ICEDRIVE_URL%"
 if not exist "%ICEDRIVE_INSTALLER%" (
-    echo WARNING: IceDrive download failed - skipping.
+    echo ERROR: IceDrive download failed.
+    set "FAILURES=%FAILURES% IceDrive;"
     goto :eof
 )
 echo Launching the IceDrive installer - answer its Dokan driver question and it completes on its own.
 start /wait "" "%ICEDRIVE_INSTALLER%"
 set "ICEDRIVE_RC=%errorlevel%"
-if not "%ICEDRIVE_RC%"=="0" echo WARNING: IceDrive installer exited with code %ICEDRIVE_RC%.
+del /f /q "%ICEDRIVE_INSTALLER%" >nul 2>&1
+call :find_icedrive
+if defined ICEDRIVE_EXE (
+    echo IceDrive installed at "%ICEDRIVE_EXE%".
+    goto :eof
+)
+echo ERROR: IceDrive is still not installed ^(installer exit %ICEDRIVE_RC%^).
+set "FAILURES=%FAILURES% IceDrive;"
+goto :eof
+
+:find_icedrive
+set "ICEDRIVE_EXE="
+if exist "%ProgramFiles%\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%ProgramFiles%\Icedrive\Icedrive.exe"
+if exist "%ProgramFiles(x86)%\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%ProgramFiles(x86)%\Icedrive\Icedrive.exe"
+if exist "%LOCALAPPDATA%\Programs\Icedrive\Icedrive.exe" set "ICEDRIVE_EXE=%LOCALAPPDATA%\Programs\Icedrive\Icedrive.exe"
 goto :eof

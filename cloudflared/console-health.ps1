@@ -122,7 +122,9 @@ $cfSupervisor   = Resolve-Helper 'tunnel-supervisor.ps1'
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { $null }
 if (-not $nodeExe) {
-    $guess = "$env:USERPROFILE\scoop\apps\nvm\current\nodejs\nodejs\node.exe"
+    # Node comes from the Node.js LTS installer (step 0), machine-wide in Program Files. The S4U
+    # task runs with the machine PATH, so this is only a backstop for an odd PATH.
+    $guess = Join-Path $env:ProgramFiles 'nodejs\node.exe'
     if (Test-Path $guess) { $nodeExe = $guess }
 }
 
@@ -257,7 +259,7 @@ function Repair-Relay {
         return
     }
     if (-not $nodeExe) {
-        Add-Failure "$Label cannot be started - node.exe not found (run 3-setup-node.bat)"
+        Add-Failure "$Label cannot be started - node.exe not found (run 0-init-prereqs.bat)"
         return
     }
 
@@ -522,7 +524,7 @@ if ($proxyDown -and -not $ReportOnly) {
     if (-not (Test-Path $proxyScript)) {
         Add-Failure "console-proxy.js not found: $proxyScript (run setup-console-windows.ps1)"
     } elseif (-not $nodeExe) {
-        Add-Failure "node.exe not found - run 3-setup-node.bat"
+        Add-Failure "node.exe not found - run 0-init-prereqs.bat"
     } else {
         $proc = Start-Process -FilePath $nodeExe -ArgumentList $proxyScript `
             -RedirectStandardError $proxyLog -RedirectStandardOutput "$proxyLog.out" `
@@ -568,7 +570,7 @@ if ($chatProxyDown -and -not $ReportOnly) {
     if (-not (Test-Path $chatProxyScript)) {
         Add-Failure "chat-proxy.js not found: $chatProxyScript (run start-console.bat, which copies it from the repo)"
     } elseif (-not $nodeExe) {
-        Add-Failure "node.exe not found - run 3-setup-node.bat"
+        Add-Failure "node.exe not found - run 0-init-prereqs.bat"
     } else {
         $proc = Start-Process -FilePath $nodeExe -ArgumentList $chatProxyScript `
             -RedirectStandardError $chatProxyLog -RedirectStandardOutput "$chatProxyLog.out" `

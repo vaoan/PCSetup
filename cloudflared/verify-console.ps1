@@ -355,7 +355,7 @@ Write-Host "============================================" -ForegroundColor Cyan
 Write-Host "    PCSetup Post-Install Verifier" -ForegroundColor Green
 Write-Host "============================================" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "[verify-console] Public route checks auto-bootstrap pnpm and Playwright if missing." -ForegroundColor DarkGray
+Write-Host "[verify-console] Public route checks need pnpm (3-setup-node.bat) and bootstrap Playwright if missing." -ForegroundColor DarkGray
 Write-Host ""
 
 # Tasks and processes

@@ -42,7 +42,10 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 ## Checklist
 - [x] Every script must auto-elevate to admin
 - [x] Scripts must be unattended (no pauses) - they should close automatically when finished
-- [x] Use Chocolatey, winget, and npm for package installations
+- [x] Install with winget (machine scope wherever the package has a machine installer), Scoop
+  `install -g` only for tools that have no installer, and npm for the CLIs. Chocolatey is not
+  used any more (2026-12-01). Install for every account, never into one user's profile, unless
+  the app has no machine installer (then it is named as a per-user exception)
 - [x] **`.v` is auto-updated** by the pre-commit git hook (`.githooks\pre-commit`). The hook only
   runs once `core.hooksPath = .githooks` is set, and no clone carries that setting. So `.v` stood
   still from 2026-10-18 to 2026-11-29, unnoticed. Step 0 (`Enable-PCSetupGitHooks`, for the
@@ -69,8 +72,9 @@ adding one, keep all five:
    only if not, then *re-check* rather than trusting an exit code. Failures go into a `$failures`
    list and the script exits non-zero listing them.
 4. **Never `throw` past a single item.** One failed download must not abort the rest of the script.
-5. **Resolve paths, don't hardcode them.** Scoop moved Git, Steam and friends out of
-   `C:\Program Files\...`.
+5. **Resolve paths, don't hardcode them.** Git, Steam and friends moved into Scoop and back out
+   to `C:\Program Files\...`; resolve through the registry or the package manager, then the
+   default folder.
 6. **`.bat`/`.cmd` files must be CRLF; `.sh` must be LF.** Both directions are pinned in
    `.gitattributes`, because `* text=auto` alone leaves it to whatever `core.autocrlf` a fresh
    clone happens to have. An LF `.bat` fails with `The system cannot find the batch label
@@ -89,12 +93,19 @@ installed or configured really ended up right, so later files can trust it. Conc
 
   | Thing | Owner |
   |---|---|
-  | git, gh, Chocolatey, Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, Python, VC++, .NET runtimes, Java, nvm/Node, WSL + Ubuntu, power settings | step 0 |
-  | the `games` bucket | 6 |
-  | execution policy | 4 |
-  | `PCSETUP_DOCUMENTS` (on every run, moved or not) | 5 |
+  | winget (App Installer), Git, gh (MSI), 7-Zip (MSI, also Scoop's extractor), Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, the machine PATH order, Python, VC++ (Microsoft's installers), .NET 8/9 runtimes, Java, Node.js LTS + the machine npm prefix `C:\ProgramData\npm`, WSL + Ubuntu + `.wslconfig`, power settings + the 90 % CPU cap, the ACL of `C:\ProgramData\PCSetup` | step 0 |
+  | ownership of every drive except Windows' | 0.1 |
+  | cloudflared (winget MSI), the GUI apps, Docker Desktop | 2 |
+  | the npm CLIs (codex, copilot, pnpm) | 3 |
+  | the game launchers and tools (Steam, Epic, Prism, CurseForge, PURPLE, XIVLauncher, TexTools, FFLogs; no Scoop `games` bucket any more) | 6 |
+  | execution policy (LocalMachine + CurrentUser) | 4 |
+  | `PCSETUP_DOCUMENTS` (on every run, moved or not) and the private ACL of the relocated profile | 5 |
   | the Windows AI options (`$Win11DebloatAiOptions`) | 99; 11 leaves them out of its defaults |
+  | the ACL of `C:\PCSetup-logs` | `sources\start-log.ps1` (and its inline copy in `remote-call.ps1`) |
   | fetching the repo and running `run-all.bat` | `remote-call.ps1`, with no CI install path |
+
+  Chocolatey and nvm belong to nobody: neither is installed or used since 2026-12-01, and step 0
+  retires both when an older run left them (see `0-init-prereqs.bat`).
 - **A failure is anything not in the state the script promised.** A yellow "skipping" that leaves
   something uninstalled is a failure that names the way out. The few deliberate exceptions are:
   - a pending reboot;
@@ -102,9 +113,37 @@ installed or configured really ended up right, so later files can trust it. Conc
   - .NET 3.5 (nothing depends on it);
   - plugins no repo lists.
 - **A check that could not run is a failure, not a pass.** This covers a Driver Booster scan that
-  could not query tasks or WMI, unreadable winget, choco or npm output, and Appx enumeration that
+  could not query tasks or WMI, unreadable winget or npm output, and Appx enumeration that
   is unavailable.
 - **Collect helper results with `@(...)`; helpers return unrolled.** See `sources\win11debloat.ps1`.
+- **Every account, no portables (2026-12-01, the owner's rule).** A tool is installed once for
+  the whole PC (winget `--scope machine`, an MSIX provisioned for all users, `scoop install -g`),
+  and a per-user copy left by an older run is migrated: closed, uninstalled from the user scope,
+  installed machine-wide, verified. A same-package MSIX is provisioned rather than uninstalled,
+  because uninstalling it deletes the app's data. The per-user exceptions are the apps with no
+  machine installer at all: Telegram, 2FAGuard (only a portable zip), Spotify (Store),
+  Prism Launcher, XIVLauncher, FFLogs, Re:MakePlace and the Unlock PDF shortcuts (the jar lives
+  in the private Documents). Each one is named where it is installed.
+- **No UAC prompt once the run has started (2026-12-01, the owner's rule).** The run elevates
+  once, at the start; every install and uninstall after that uses those rights. Never drop to an
+  unelevated process to install or remove something: the first version of the per-user migration
+  ran `winget uninstall --scope user` unelevated (through a `RunLevel Limited` task, because winget
+  refuses it elevated with "The package installed for user scope cannot be uninstalled when
+  running with administrator privileges") and WinSCP's uninstaller then asked for admin rights -
+  a prompt nobody answers in an unattended run. A per-user copy is now removed by
+  `Invoke-UserUninstall` (`sources\winget-scope.ps1`): the app's own silent uninstaller from its
+  HKCU entry (`QuietUninstallString`; Inno `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, Squirrel
+  `--uninstall -s`, NSIS `/S`, MSI `msiexec /x /qn`; a winget portable is just files), started
+  from the elevated process, which still runs as this account and so removes this account's copy.
+  An uninstaller with no known silent form is not started. Scripts 2, 6 and `setup-work` use it;
+  `setup.tests.ps1` ("no UAC prompt once the run has started") fails on a `RunLevel Limited` task
+  or a `winget uninstall --scope user` anywhere outside the tests.
+- **Folders that hold logs, installers or what is on every PATH are not writable by other
+  accounts.** `C:\` and `C:\ProgramData` give Users or Authenticated Users write/modify on every
+  new folder, so `C:\PCSetup-logs` and `C:\ProgramData\PCSetup` are Administrators + SYSTEM only,
+  `C:\ProgramData\npm` adds Users read/execute, and the relocated profile (script 5) and
+  `C:\MINION` (restore-ffxiv) are SYSTEM + Administrators + the owner. Each is read back with
+  `Get-Acl`, by SID, never by localized name.
 
 The audit that produced these fixes covered every numbered script, `run-all`, `remote-call`,
 `update-all` and the `sources\` they call. They were verified by parsing every generated script
@@ -159,23 +198,32 @@ special character ever reaches CMD's parser.
   absent for it) and reports its own value. Setting the policy from a pwsh prompt changes a scope
   this script never reads, so "verifying" that way proves nothing. Use
   `powershell -NoProfile -Command "Get-ExecutionPolicy -Scope CurrentUser"`.
-- **`4-fix-execution-policy.bat`** — verifies the value stuck *and* reports the **effective** policy,
-  since a Group Policy scope outranks CurrentUser and the write can succeed while the effective
+- **`4-fix-execution-policy.bat`** — sets **LocalMachine and CurrentUser** to `RemoteSigned`
+  (2026-12-01; CurrentUser alone left every other account on the default). LocalMachine is what a
+  new account starts with; CurrentUser is kept so an older per-user value (`Bypass` on this PC)
+  cannot hold this account back. Each scope is verified, and the script reports the **effective**
+  policy, since a Group Policy scope outranks both and the write can succeed while the effective
   policy stays Restricted. It is the **only** script that sets the execution policy. Until
   2026-11-30 `2-setup-windows.bat` also set CurrentUser and LocalMachine to `Bypass`, unchecked,
   so two scripts disagreed about one setting. That was removed under the one-owner rule (see
   "Ownership and self-verification" below).
 - **`7-context-menu-terminal-install.bat`** — Git Bash and WezTerm paths are resolved at runtime
-  (`scoop prefix`, then Program Files). The old hardcoded `C:\Program Files\Git\git-bash.exe` is
-  dead on any machine where Scoop is the only Git. Entries are read back after writing.
+  (the `git` on PATH, then Program Files; no Scoop lookup since both come from installers,
+  2026-12-01). Git's own non-admin `git_shell` / `git_gui` entries are checked absent and removed
+  if present: step 0 installs Git without them, an older install has them. Entries are read back
+  after writing.
 - **`8-fix-steam-icons.bat`** — was a single opaque `-EncodedCommand` base64 blob; now generated as
-  readable PowerShell. Steam is resolved via `scoop prefix` / Program Files / `HKCU\Software\Valve\Steam`,
-  and Explorer is only restarted if an icon actually changed.
-- **`10-setup-exclusions.bat`** — `Install-Module PS-SFTA` **never worked**: PS-SFTA is a GitHub repo
-  containing `SFTA.ps1`, not a Gallery module, so it always failed with "No match was found". It now
-  downloads the real script. Separately, Windows 11 hash-protects the `UserChoice` keys and blocks
-  the default-browser change both elevated and de-elevated (`Write Reg Protocol UserChoice FAILED`),
-  so that step is a **warning, not a failure** — no script can set it; use Settings.
+  readable PowerShell. Steam is resolved the way Valve records it: `HKCU\Software\Valve\Steam`
+  `SteamPath` (only once Steam has run for that account), then `HKLM\SOFTWARE\WOW6432Node\Valve\Steam`
+  `InstallPath`, then `Program Files (x86)\Steam`. On this PC HKCU was empty and only HKLM knew
+  Steam. No Steam is a failure that points to script 6 (except in CI, where 6 does not run).
+  Explorer is only restarted if an icon actually changed.
+- **`10-setup-exclusions.bat`** — the default-browser step only checks now. It used to download
+  the third-party `SFTA.ps1` (PS-SFTA) and run it elevated (2026-12-01: removed), but Windows 11
+  hash-protects the `UserChoice` keys and blocked every write both elevated and de-elevated
+  (`Write Reg Protocol UserChoice FAILED`), so running someone else's script bought nothing. It is
+  a **warning, not a failure**: only Settings can set it. Steam is resolved like script 8, and the
+  Scoop `steam`/`wezterm` exclusions are gone with those Scoop copies.
 - **`11-setup-win11debloat.bat`** / **`99-remove-windows-ai.bat`** — the remote script is downloaded
   to a file and size-checked before running, instead of piping `irm` straight into a scriptblock
   (which would execute a captive-portal page or a 404 body). Both count the target packages before
@@ -271,6 +319,15 @@ exits 1 rather than fetching a ZIP over the top of the folder it is sitting in.
 > a caret inside a `for /f` backtick block is eaten by CMD as an escape character before PowerShell
 > ever sees it.
 
+> **The sort key is `[double]`, not `[int]` (2026-12-01), because of `0.1-ownerships.bat`.**
+> `[int]'0.1'` is 0, a tie with step 0 that `Sort-Object` may break either way; `[double]` puts
+> 0.1 between 0 and 1. Asserted in `setup.tests.ps1` (`0.1-ownerships`).
+
+> **At the end it reports step 0.1's background job** (`sources\ownership-drives.ps1 -Mode
+> Report`): still running is a note (the job keeps going after the run), done is fine, failed or
+> killed adds `0.1-ownerships.bat` to the failure list. Step 0.1 itself returns at once, so this
+> is the only place its result can show up.
+
 > **It must clear `PSModulePath`, like every other `.bat` here.** The enumeration itself uses
 > `Where-Object` and `Sort-Object` from the Core-only-shadowed `Microsoft.PowerShell.Utility`. With
 > a PS7 `PSModulePath` inherited from WezTerm, the enumeration returns nothing and **not one script
@@ -317,6 +374,13 @@ evidence was the PowerShell event log.
   file open in that process (`Write-CommandLog` in `status-line.ps1`).
 - `remote-call.ps1` stops its own transcript before launching `run-all.bat` so the children can
   append, and restarts it afterwards for the final result.
+- **`C:\PCSetup-logs` is Administrators + SYSTEM only** (2026-12-01). The logs hold everything the
+  setup printed (account names, paths, tool output), and `C:\` gives Authenticated Users Modify on
+  every new folder. `start-log.ps1` checks the ACL on every start and repairs it (inheritance from
+  `C:\` cut; the existing files inherit the new ACL); `remote-call.ps1` carries an inline copy
+  because `sources\` is not on disk yet when it starts its transcript. Every setup script runs
+  elevated, so it can always write there.
+- Step 0.1's background worker writes `<run log>-ownership.log`.
 
 ### Resume after the WSL reboot
 
@@ -327,7 +391,9 @@ Step 0 now writes `%ProgramData%\PCSetup\reboot-required.flag` (and clears it at
 run); `remote-call.ps1` sees it, registers the scheduled task `PCSetup-resume` (trigger: at
 logon of the current user, `-RunLevel Highest`, action `irm i.ffxiv.be | iex` as
 `-EncodedCommand`) and reboots by itself with `shutdown /r /t 60` (cancel: `shutdown /a`;
-`PCSETUP_NO_REBOOT=1` or CI skip the reboot). The task removes itself at the start of the next
+`PCSETUP_NO_REBOOT=1` or CI skip the reboot). Before that reboot it waits for step 0.1's
+background ownership job (`ownership-drives.ps1 -Mode Wait`), which a reboot would cut off half
+way. The task removes itself at the start of the next
 run. Capped at 2 resumes (`resume-count`) so a machine that can never start WSL does not
 reboot-loop.
 
@@ -336,8 +402,8 @@ resume is a Highest-privilege logon task and not HKCU `RunOnce` + `Start-Process
 that older version sat at a UAC prompt after the reboot until someone clicked it. The only
 thing left that needs a person is signing in after the reboot when the account has a password.
 Never add a `pause`, `Read-Host`, `set /p` or a confirmation to anything the online run reaches.
-The only exception is step 5's plan menu, which is timed and falls through to the default (see
-`5-move-profile-folders.bat`).
+The only exceptions are the timed menus of step 0.1 (drive checklist) and step 5 (plan), which
+fall through to the default (see `0.1-ownerships.bat` and `5-move-profile-folders.bat`).
 Not elevated under `irm | iex`, `$PSCommandPath` is empty, so the self-elevation at the top
 re-fetches `irm i.ffxiv.be | iex` via `-EncodedCommand` (one UAC prompt, at the start only).
 
@@ -417,8 +483,13 @@ them:
 | `11-setup-win11debloat.bat` | none of the consumer Appx packages are present |
 | `99-remove-windows-ai.bat` | no Copilot/Recall to remove |
 
-Scripts **0, 1, 3, 4, 7, 8 and 9 run for real**, and `container.tests.ps1` asserts their effects
-(execution policy, long paths, the npm CLIs) rather than merely that the files exist.
+Scripts **0, 0.1, 1, 3, 4, 7, 8 and 9 run for real**, and `container.tests.ps1` asserts their
+effects (Node in Program Files, the machine npm prefix and the CLIs in it, both execution policy
+scopes, long paths, no Chocolatey or nvm) rather than merely that the files exist. Step 0.1 finds
+no drive but C: there, and script 8 treats a missing Steam as expected only under `PCSETUP_CI`.
+Without winget, step 0 takes its fallbacks, each first-party and verified: signature-checked
+MinGit, then Scoop's Git; the nodejs.org MSI checked against `SHASUMS256.txt`; Microsoft's
+`vc_redist` permalinks checked by signature. Outside CI the same fallbacks are recorded failures.
 
 > **The CI branch used to `return` before running anything.** `remote-call.ps1` had
 > `if ($env:PCSETUP_CI -eq '1') { ...bootstrap... } else { run-all.bat }` — so in the container it
@@ -473,7 +544,8 @@ tests\vm\run-vm-test.ps1 -Revert      # every later run: reverts to the checkpoi
 tests\vm\run-vm-test.ps1 -BuildIsoOnly  # just build the answer ISO (debugging this script)
 ```
 
-The Docker suite can only ever cover part of the repo. This covers **all 13 numbered scripts**, because a
+The Docker suite can only ever cover part of the repo. This covers **all 14 numbered scripts**
+(0.1 included), because a
 real Windows 11 desktop has the four things Server Core does not: winget, the consumer Appx
 packages, Defender, and WSL. `PCSETUP_CI` is deliberately **not** set in the guest, so scripts 2,
 5, 6, 10, 11 and 99 run their real bodies — the container guards are inert outside the container.
@@ -486,6 +558,9 @@ packages, Defender, and WSL. `PCSETUP_CI` is deliberately **not** set in the gue
   — no guest IP, firewall rule or WinRM setup, and it works before the network is up.
 - The install itself is `irm i.ffxiv.be | iex`, i.e. the documented fresh-machine path. **It pulls
   the branch from GitHub, so unpushed local commits are not what gets tested.**
+- The result table reads the installed paths (Git, gh, 7-Zip, Node in Program Files), the machine
+  `NPM_CONFIG_PREFIX`, both execution policy scopes and step 0.1's `status.json` state; there is no
+  `choco` row any more.
 
 > **`param()` must come before the auto-elevation block here.** PowerShell requires `param()` to be
 > the first statement in a file, so the elevate-first form used by every other `.ps1` in this repo
@@ -547,22 +622,59 @@ without it. All other checks are offline.
 ### 0-init-prereqs.bat
 Runs `sources\init-prereqs.ps1`. Turns on **dark mode with a Windows Spotlight wallpaper** and
 **best-performance, never-sleep power** first, then lays down the toolchain every
-later script assumes: **portable git and gh first**, then Chocolatey, Scoop + buckets, Git
-(installer), 7-Zip, Python (installer), VC++ redistributables, .NET runtimes, Temurin JDK 17/8
-(installers), nvm + Node LTS, and the WSL2 prerequisites.
+later script assumes, every piece for all accounts and verified by running it (`Get-ToolVersion`:
+`git`, `gh`, `7z`, `python`, `java`, `node`, `npm`): **winget** (made to run), **Git** (installer,
+before anything needs it), Scoop + buckets, **gh** and **7-Zip** (MSIs), Python and Temurin JDK
+17/8 (installers), the **VC++** runtimes (Microsoft's installers), **.NET 8/9** desktop runtimes,
+**Node.js LTS** + the machine npm prefix, the 90 % CPU cap, and the WSL2 prerequisites with the
+`.wslconfig` memory cap. **No Chocolatey and no nvm** since 2026-12-01: both are retired when an
+older run left them (`Remove-UnusedChocolatey` removes a Chocolatey that holds no package but
+itself - folder, PATH entry, `Chocolatey*` variables - and names the packages of one that still
+holds some instead of orphaning them). Done on this PC 2026-12-01.
 
-> **Git, Python and Java come from their real installers, for every account (2026-12-01).**
-> `Install-InstalledOrScoop` installs `Git.Git`, `Python.Python.3.15`,
+> **Installers for every account, nothing portable that has an installer (2026-12-01).**
+> `Install-InstalledOrScoop` installs `GitHub.cli`, `7zip.7zip`, `Python.Python.3.15`,
 > `EclipseAdoptium.Temurin.17.JDK` and `.8.JDK` with `--scope machine`, verifies the file in
 > Program Files, and only then retires the old Scoop copy (`Remove-ScoopCopy`). Without winget
 > (the CI container) or when the installer does not verify, it falls back to the Scoop package
-> as before **and** records a failure, so step 0 never ends with less than it had.
-> What stays portable on purpose: the MinGit/gh bootstrap (needed before anything exists), gh,
-> nvm (v2 shim mode, see below), and Scoop's helpers 7zip/innounp/dark. Details that matter:
-> - **Git is installed with `/o:UseCredentialManager=Disabled`** (an `install.iss` option the
->   installer also remembers for upgrades), and any system `credential.helper` is removed and read
->   back. The default would be `manager`; the Scoop Git carried `helper-selector`, which is what
->   opened the CredentialHelperSelector window. Keys come from `.secrets`, never a store.
+> **and** records a failure, so step 0 never ends with less than it had. Outside CI a missing
+> winget is a failure too; it used to fall through to Scoop without a word.
+> What stays on Scoop on purpose: tools with no installer (`scoop install -g`, see script 2) and
+> Scoop's own helpers innounp/dark. Details that matter:
+> - **winget is checked first and must run** (`Test-WingetRuns`: `winget --version` exits 0 with
+>   `v1.x`; the App Installer alias can exist with a broken package behind it). If it does not,
+>   `Ensure-Winget` registers the App Installer already on disk
+>   (`Add-AppxPackage -RegisterByFamilyName Microsoft.DesktopAppInstaller_8wekyb3d8bbwe`, no Store
+>   UI) and waits up to 30 s. Still not running = a failure; every installer then falls back or
+>   fails, and says so. `$script:WingetReady` gates every winget-backed install.
+> - **Git (`Git.Git`, machine scope) is installed right after winget, before Scoop exists**,
+>   because Scoop is all git operations (see the bootstrap note below). Its options:
+>   `/o:UseCredentialManager=Disabled` (an `install.iss` option the installer also remembers for
+>   upgrades; any system `credential.helper` is then removed and read back - the default would be
+>   `manager`, and the old Scoop Git's `helper-selector` opened the CredentialHelperSelector
+>   window; keys come from `.secrets`, never a store) and `/COMPONENTS=gitlfs,assoc,assoc_sh,scalar`.
+>   The default components also include `ext\shellhere` / `ext\guihere`, Git's own Explorer "Git
+>   Bash here" / "Git GUI here" entries, which script 7 removes in favour of its admin entry - so
+>   every Git upgrade put them back and the two scripts fought. Inno remembers the selection for
+>   later upgrades, winget's included. `Repair-GitComponents` reinstalls an existing Git once
+>   (`winget --force`, same version) when its uninstall entry still lists those components.
+> - **gh is the `GitHub.cli` MSI** (Program Files\GitHub CLI on the machine PATH); the portable gh
+>   bootstrap and the Scoop gh are gone.
+> - **7-Zip is the `7zip.7zip` MSI and also Scoop's extractor.** The MSI does not put itself on
+>   PATH, so `Program Files\7-Zip` is appended to the machine PATH and `7z` must resolve there; then
+>   `scoop config use_external_7zip true` is set and read back, and only then is Scoop's own `7zip`
+>   retired, so Scoop is never without an extractor. Script 2's 7-Zip row is gone (one owner).
+> - **VC++ 2015-2022 x64 + x86 from Microsoft's installers** (`Microsoft.VCRedist.2015+.*`),
+>   verified in `HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>` `Installed=1` (the
+>   32-bit registry view for x86). Scoop's `vcredist-aio` (a third-party repack) is retired; its
+>   manifest has no uninstaller, so the runtimes it once installed stay registered. Without winget
+>   the `aka.ms/vs/17/release/vc_redist.<arch>.exe` permalinks are used, signature-checked.
+> - **.NET desktop runtimes 8 and 9 only**, verified with `dotnet --list-runtimes`. 6 is out of
+>   support (owner's call, 2026-12-01): no longer installed, and one left by an older run is
+>   uninstalled through winget (machine scope, so it works from the elevated script, no prompt) and
+>   checked gone from `dotnet --list-runtimes`. Full Hyper-V is no longer enabled either (WSL2 needs
+>   only VirtualMachinePlatform), but where it is on it stays on: Docker's Windows-containers mode,
+>   which `test-local.bat` needs, runs on it.
 > - **Temurin's MSI installs into a versioned folder** (`jdk-8.0.514.1-hotspot`) that changes on
 >   every update, so nothing points at it. Java 8 stays the default `java` and `JAVA_HOME`, as it
 >   was with Scoop (installed last, first on PATH): its MSI gets `FeatureJavaHome` +
@@ -572,6 +684,43 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 >   keeps an env-var target and expands it at launch; checked).
 > - **Python 3.15 is a pinned line.** winget upgrades within 3.15; 3.16 is a new package id.
 >   The Scoop Python had only `pip` installed and no venv on this PC pointed at it.
+> - **Node.js LTS is `OpenJS.NodeJS.LTS` in machine scope** (Program Files\nodejs; it replaced
+>   Scoop's nvm, whose v2 shims needed a workaround in every script that called npm and broke npm
+>   entirely on Server Core). Without winget, or when it does not verify, the nodejs.org MSI is
+>   used, checked against that release's `SHASUMS256.txt`. Upgrades within LTS come from winget
+>   (`update-all.bat`).
+> - **npm's global prefix is `C:\ProgramData\npm` for every account.** By default `npm -g` goes to
+>   `%APPDATA%\npm` of whoever runs it, so the CLIs script 3 installed elevated existed for one
+>   account only. `Set-NpmGlobalPrefix` sets machine `NPM_CONFIG_PREFIX` (env beats every npmrc but
+>   the command line; a different per-user value is removed), gives the folder Administrators +
+>   SYSTEM full control and Users read/execute only (a CLI on everyone's PATH must not be writable
+>   by any of them), puts it on the machine PATH right after `Program Files\nodejs`, and verifies
+>   with `npm config get prefix`.
+> - **nvm is retired after Node verified** (`Remove-NvmLeftovers`): `scoop uninstall nvm`, its
+>   `scoop\persist\nvm` folder (old Node versions and the npm globals installed into them), the
+>   PATH entries into nvm and `%APPDATA%\npm`, and `NVM_HOME`/`NVM_SYMLINK`. Order: install, then
+>   prefix, then retire, so a failed install never leaves the machine with no Node. If a `node.exe`
+>   from the persist folder still runs (the console relays started by `console-health.ps1`), the
+>   folder is kept with a note: killing live services is not step 0's call. Restart them
+>   (`cloudflared\start-console.bat`) and rerun step 0.
+> - **The machine PATH is repaired every run** (`Repair-ScoopMachinePath`). The user's own
+>   `%USERPROFILE%\scoop\shims` had been put on the MACHINE PATH, first, ahead of `system32`, so every
+>   account resolved tools from one profile and could shadow Windows' own executables. It is
+>   removed there (Scoop keeps it on that user's PATH); Scoop's global shims
+>   (`C:\ProgramData\scoop\shims`) go after Windows' folders. PATH is edited through the .NET
+>   registry API (`Get-PathParts`/`Set-PathParts`/`Set-PathEntryAfter`/`Remove-PathEntries`) with
+>   `DoNotExpandEnvironmentNames`, so `REG_EXPAND_SZ` and `%VAR%` entries survive, and the change is
+>   broadcast (`WM_SETTINGCHANGE "Environment"`).
+> - **`C:\ProgramData\PCSetup` is Administrators + SYSTEM only** (`Set-DirectoryAcl`, read back with
+>   `Get-Acl`). It holds the reboot flag, the resume counter, downloaded installers and the portable
+>   git that may go on PATH, and `C:\ProgramData` gives Users create/write on new folders.
+> - **The MinGit fallback is signature-checked** (`Test-TrustedSignature`: valid Authenticode,
+>   signer `Johannes Schindelin`, read from this PC's Git 2026-12-01). A copy that fails - truncated,
+>   tampered, or planted before the ACL was tightened - is deleted and downloaded again. Once an
+>   installed Git exists the portable one is removed (`Remove-BootstrapCopy`).
+> - **The CPU cap (`PROCTHROTTLEMAX` 90 on AC and DC in every plan) and the WSL memory cap
+>   (`.wslconfig` `memory=4GB`, only when there is no `.wslconfig`) moved here from script 2**:
+>   step 0 owns power and WSL. See the 2026-11-20 diagnosis under script 2.
 > - Script 7's "Git Bash here as Administrator" entries held the Scoop path; script 7 resolves Git
 >   at run time and must run after step 0 (run-all does). The WezTerm "Git Bash" profile always
 >   pointed at `Program Files\Git` and only started working with this change.
@@ -580,9 +729,11 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 >   real run reported the Python installer as failed (Scoop fallback, exit 1) while a hand-typed
 >   command worked. `Install-WingetPackage` now quotes extra arguments that contain whitespace;
 >   verified by calling the real function under 5.1 (winget downloaded and ran the installer).
-> - Migrated on this PC 2026-12-01 by running step 0 twice: Scoop now holds only 7zip, dark, gh,
->   innounp, JetBrainsMono-NF, nvm, ontopreplica, vcredist-aio. A fresh shell resolves `git`,
->   `python`, `py` and `java` (8) to Program Files; Unlock PDF's shortcuts were repointed.
+> - Git, Python and Java were migrated on this PC 2026-12-01 by running step 0 twice: a fresh shell
+>   resolves `git`, `python`, `py` and `java` (8) to Program Files; Unlock PDF's shortcuts were
+>   repointed. gh, 7-Zip, VC++, Node and the nvm retirement were added the same day and take
+>   effect on the next step 0 run (the machine is mid-migration: nvm and the per-user Scoop
+>   copies are still there until then).
 > - Like the rest of step 0 since then, a failed install is recorded in `$script:Failures`
 >   and the script goes on (no `throw`); without Scoop the fallback is skipped and that is the failure.
 
@@ -681,21 +832,14 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 > (`wsl -l -q`) stay silent. Redirected output (CI) gets a plain line only when the whole
 > percentage changes or every 30 s.
 >
-> **nvm 2.0 has no `npm.cmd`, and step 0 checked for exactly that.** The scoop `main` bucket moved
-> `nvm` to 2.0.0 (an Inno Setup build, extracted by scoop) in September 2026. v2 runs in *shim
-> mode*: `scoop\persist\nvm\.nodejs` holds Zig-built `node.exe`, `npm.exe`, `npx.exe`,
-> `corepack.exe`, `pnpm.exe` and is what goes on PATH; `NVM_HOME`/`NVM_SYMLINK` are not set, and
-> `nvm root` no longer exists (`nvm env`/`nvm config` instead). The real `npm.cmd` sits inside the
-> version folder (`persist\nvm\nodejs\v24.21.0`), which is **not** on PATH. So `Get-Command npm.cmd`
-> failed on every fresh install, step 0 threw `npm is not available after nvm use lts`, and the
-> scoop install itself had already printed `shim maintenance skipped: reshim failed` (harmless —
-> `nvm install` writes the shims). Every call site now says `npm`, never `npm.cmd`, and PATHEXT
-> resolves the .cmd on 1.x or the .exe shim on 2.x (asserted for step 0, script 3, `update-all`,
-> `verify-public-routes`). Second consequence: `npm prefix -g`
-> is that version folder, so `npm install -g` put `codex.cmd`/`copilot.cmd` somewhere no new
-> terminal could see — script 3 now adds the prefix to the **User** PATH once (a no-op on 1.x,
-> where the prefix is the `NVM_SYMLINK` folder that is already there). `versions/nvm1` is the
-> bucket's escape hatch back to 1.x; the scripts do not use it.
+> **(History) nvm 2.0 is why Node moved to its installer.** The scoop `main` bucket moved `nvm` to
+> 2.0.0 in September 2026. v2 runs in *shim mode*: Zig-built `node.exe`/`npm.exe`/`pnpm.exe` shims
+> in `scoop\persist\nvm\.nodejs` on PATH, the real `npm.cmd` in a version folder that is not, and
+> `npm prefix -g` = that version folder, so `npm install -g` put the CLIs where no new terminal
+> could see them. Every caller needed a workaround (`npm`, never `npm.cmd`; script 3 prepending the
+> prefix to the User PATH), and on Server Core nvm could not sign its scripts, so npm did not run
+> at all. With `OpenJS.NodeJS.LTS` and the machine prefix none of that is left; `npm` (not
+> `npm.cmd`) stays the rule in every call site anyway.
 >
 > **Delivery Optimization is switched to HTTP-only (policy `DODownloadMode=0`) before the first
 > download.** Every store-backed download here goes through DO — the Ubuntu distro from
@@ -722,14 +866,24 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 > to enable ... Enable it manually, reboot, then rerun* — advice nobody can follow on Home.
 > `Test-WindowsFeatureAvailable` now gates every enable, `Enable-WindowsFeature` returns
 > `NotAvailable` with the edition name, and the loop continues without setting the reboot flag.
-> WSL2 on Home runs on `VirtualMachinePlatform` (+ `HypervisorPlatform`), which do exist there,
-> so nothing is actually missing. Seen on the VirtualBox test VM, whose unattended install used
-> image index 1 = Home.
+> Seen on the VirtualBox test VM, whose unattended install used image index 1 = Home.
+>
+> **Full Hyper-V (`Microsoft-Hyper-V-All`) is not enabled any more (2026-12-01).** WSL2 runs on
+> `VirtualMachinePlatform` (+ `HypervisorPlatform`, kept because it was enabled before and costs
+> nothing), Home does not have Hyper-V at all, and Docker Desktop enables what it needs itself. A
+> machine that already has it keeps it; nothing here disables a feature. `Ensure-HypervisorBoot`
+> (`bcdedit hypervisorlaunchtype auto`) now runs on every pass, not only after reading
+> "virtualization is not enabled" in wsl.exe's text, and a value it had to change asks for a reboot.
+>
+> **Whether WSL is installed is decided by the WSL package, never by wsl.exe's text**
+> (`Test-WslInstalled`: `Program Files\WSL\wsl.exe`, or a `wsl.exe` that answers `--version` with
+> exit 0). The old checks matched `not installed` in `wsl --status`, which is localized and so
+> silently wrong on a non-English Windows.
 >
 > **.NET 3.5 is enabled in the background: started right after the DO tuning, collected just
 > before the WSL features.** `Start-WindowsFeatureEnable` launches DISM through
 > `Start-CommandCapture` (the status helper split into start + `Wait-CommandWithStatus`) and
-> returns a handle; git, Chocolatey, Scoop, Python, the redistributables, the .NET runtimes, Java
+> returns a handle; git, Scoop, gh, 7-Zip, Python, the redistributables, the .NET runtimes, Java
 > and Node all install while DISM sits in the Windows Update queue. `Enable-WindowsFeature
 > -Started` then collects it: if DISM is still running the same one-line status attaches to it
 > and *that* is where the wait shows (`... is still enabling in the background (running for
@@ -810,11 +964,10 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 > (`Get-LastOutputLine`) in the slot DISM uses for its log message, so the phase is visible:
 > `Installing Windows Subsystem for Linux (winget) / | 1m 40s | net 9.8 MB/s (412 MB) | cpu 3% | Downloading https://github.com/microsoft/WSL/releases/download/2.6.1/wsl.2.6.1.0.x64.msi`.
 >
-> Where it is used: step 0's `Enable-WindowsFeature` (NetFx3 + the four WSL features: check →
+> Where it is used: step 0's `Enable-WindowsFeature` (NetFx3 + the three WSL features: check →
 > act → verify with `Get-WindowsOptionalFeature`, never the exit code) and `Invoke-ProcessCapture`
 > (`wsl --install`, the Ubuntu registration — same return contract as before, with a `-Label`);
-> the generated scripts of **2** (Discord Canary / Chrome Remote Desktop EXEs, the MSIs, Dokan,
-> IceDrive), **3** (each `npm install -g`, whose output is now captured — the last 5 lines are
+> the generated scripts of **2** (the direct EXEs, Dokan, IceDrive), **3** (each `npm install -g`, whose output is now captured — the last 5 lines are
 > printed on a failed attempt) and **6** (TexTools, FFLogs) dot-source the same file with
 > `. "%~dp0sources\status-line.ps1"`, which is why it lives under `sources\` — already on
 > `remote-call.ps1`'s allowlist, so the temp workspace has it. Traps inside: `.ExitCode` is
@@ -832,19 +985,21 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 > theme" after a light/dark round-trip does not bring dark back on its own. The setup script
 > never restores anything, so this only matters for tests that toggle the values.
 
-> **git is bootstrapped from a zip before any package manager exists, and the order is the whole
-> point.** Scoop cannot function without git — `scoop update` and every `scoop bucket add` are git
-> operations. The original order ran `scoop update` and only *then* installed git *through Scoop*,
-> so on a genuinely fresh machine the run died at `Scoop update failed` before ever reaching the
-> line that would have fixed it. Now MinGit (`git-for-windows/git`) and gh (`cli/cli`) are
-> extracted from their official release zips into `%ProgramData%\PCSetup\bootstrap` — no
-> Chocolatey, no Scoop, no MSI, no installer. Only git is strictly required by Scoop; gh rides
-> along because `sync-secrets` and script 3 need it and it is the same two lines.
+> **git is installed before Scoop exists, and the order is the whole point.** Scoop cannot function
+> without git — `scoop update` and every `scoop bucket add` are git operations. The original order
+> ran `scoop update` and only *then* installed git *through Scoop*, so on a genuinely fresh machine
+> the run died at `Scoop update failed` before ever reaching the line that would have fixed it.
+> Until 2026-12-01 MinGit and gh were extracted from release zips into
+> `%ProgramData%\PCSetup\bootstrap` first. Now the real Git installer runs right after winget, and
+> MinGit is only the fallback where winget cannot run (the CI container), signature-checked; gh is
+> no longer bootstrapped at all (its MSI comes later, nothing before it needs gh).
 
-> **Bootstrap PATH entries are appended last, never prepended.** Scoop installs its own managed
-> `git`/`gh` later, and those shims have to win over the portable copies. `Refresh-SetupEnvironment`
-> rebuilds `$env:Path` from scratch on every call, so it re-appends `$script:BootstrapPaths` at the
-> end — drop that and the bootstrap disappears from PATH mid-run, taking `scoop bucket add` with it.
+> **Bootstrap PATH entries are appended last, never prepended.** An installed `git` has to win
+> over the portable copy. `Refresh-SetupEnvironment` rebuilds `$env:Path` from scratch on every
+> call (machine PATH, then user PATH, then a few known folders such as `Program Files\nodejs` and
+> `C:\ProgramData\npm` that a fresh install has not broadcast yet), so it re-appends
+> `$script:BootstrapPaths` at the end — drop that and the fallback disappears from PATH mid-run,
+> taking `scoop bucket add` with it.
 
 > The bootstrap deliberately uses `[Net.WebClient]` + `[IO.Compression.ZipFile]` instead of
 > `Invoke-WebRequest` + `Expand-Archive`. Those cmdlets live in `Microsoft.PowerShell.Utility` /
@@ -852,20 +1007,112 @@ later script assumes: **portable git and gh first**, then Chocolatey, Scoop + bu
 > script already works around with `Ensure-GetFileHashCommand`, and which `0-init-prereqs.bat` now
 > prevents outright with `set "PSModulePath="`.
 
+### 0.1-ownerships.bat
+Takes ownership of **every drive except the Windows one** (owner's ask, 2026-12-01): the account
+running the setup becomes owner of every file and folder, and `OWNER RIGHTS` (`*S-1-3-4`) gets full
+control - the same as script 9's drive "Take Ownership" entry (`takeown /f <path> /r /d Y` +
+`icacls <path> /grant *S-1-3-4:F /t /c`). After a format the data drives still carry the old
+installation's SIDs, so nothing on them can be changed without this. All logic is in
+`sources\ownership-drives.ps1` (`-Mode Menu|Worker|Report|Wait`) plus the shared checklist in
+`sources\console-menu.ps1` (`Show-Checklist`, `Test-InteractiveConsole`).
+
+- **Menu.** It prints the drives (letter, label, type, used/size) and a timed checklist, like
+  step 5: 15 s, the first key switches to 60 s, Space toggles a drive, Enter chooses, and there is a
+  *Skip* action. **When the countdown runs out, it starts with whatever is checked at that moment,
+  never with what is highlighted.** The default is every fixed NTFS/ReFS drive except Windows and
+  except the drives already done; removable drives are listed unchecked. "Already done" is keyed by
+  volume GUID in `%ProgramData%\PCSetup\ownership\done.json`, so it follows the disk, not the
+  letter. **The Windows drive is never offered and the worker refuses it**: taking ownership of it
+  breaks Windows. Without an interactive console (CI, PowerShell Direct, `PCSETUP_NO_MENU=1`) it
+  goes ahead with the default.
+- **Worker.** Started as a hidden `powershell.exe` at below-normal priority, with
+  `%SystemRoot%` as working directory (`remote-call.ps1` deletes its temp workspace when the run
+  ends, and a process sitting in it would keep the folder). The step returns at once and the setup
+  goes on installing. Status goes to `%ProgramData%\PCSetup\ownership\status.json` (state, PID +
+  start ticks, counts, current folder, failures), the log to `<run log>-ownership.log`. At the end
+  each drive is verified: the root and every top-level item must be owned by the running user's SID.
+- **Report / Wait.** `run-all.bat` runs `-Mode Report` at the end (running = note, done = fine,
+  failed or killed = failure). `remote-call.ps1` runs `-Mode Wait` before its automatic reboot.
+
+> **Links are never followed, and the recursive tools cannot be trusted with that.** Verified
+> 2026-12-01: `takeown /r` and `icacls /t` both walk **into** junctions and symbolic links, `/l`
+> included. One junction on D: pointing at `C:\Windows` would hand Windows to the user. So the tree
+> is walked first (`sources\link-safe-tree.ps1`, shared with script 5's permission reset;
+> `\\?\` paths, `EnumerateFileSystemInfos`, no link following) and the recursive
+> pair runs only on subtrees that contain no reparse point and nothing excluded. A folder that does
+> contain one gets the non-recursive form on itself and on `dir\*` (checked: that changes the link,
+> not its target), and recursion continues below it by hand. A folder admins cannot even list is
+> taken first, then listed again. `takeown` does not accept `\\?\` paths, so they are stripped for
+> the tools; `/d` takes the localized "yes" letter.
+>
+> **Folders Windows owns on purpose are left alone**: `System Volume Information`, `$RECYCLE.BIN`,
+> `WindowsApps`, `ModifiableWindowsApps`, `WpSystem` (Store apps installed on that drive break if
+> they change hands), `$WinREAgent`, `Config.Msi` anywhere; `Recovery`, `XboxGames`,
+> `pagefile.sys`, `swapfile.sys`, `hiberfil.sys` and `DumpStack.log*` at the root.
+>
+> Tested: the tree walk on a scratch tree (a junction's target outside stayed owned by SYSTEM, the
+> excluded folder was untouched, an admin-unlistable folder was taken), and the checklist timeout
+> in a real console. `setup.tests.ps1` (`0.1-ownerships`) repeats the junction case under Windows
+> PowerShell 5.1 when elevated, checks the Windows drive is never offered, the exclusion lists,
+> that only link-free subtrees get the recursive call, and the `[double]` sort in `run-all.bat`.
+>
+> **Script 9's drive "Take Ownership" entry has the same junction risk and is left as it is.** It
+> runs the plain recursive pair from Explorer, so on a drive holding a junction into `C:\` it
+> follows it. Use step 0.1 for whole drives.
+
 ### 1-delete-node-modules.bat
 Recursively finds and deletes all `node_modules` folders on all fixed hard drives. Useful for reclaiming disk space.
 
 ### 2-setup-windows.bat
-Main Windows application setup. **Chocolatey, Scoop, 7-Zip, Python, Git, gh, VC++ redistributables
-and the .NET runtimes come from `0-init-prereqs.bat`**, not from here. This script installs the
-applications, deploys the WezTerm config + PowerShell profile block, and sets up WSL + Claude Code.
+Main Windows application setup. **Scoop, 7-Zip, Python, Git, gh, VC++ redistributables, the .NET
+runtimes, Node, the CPU cap and `.wslconfig` come from `0-init-prereqs.bat`**, not from here. This
+script installs the applications (cloudflared included: the `cloudflared\` scripts only check for
+it), deploys the WezTerm config + PowerShell profile block, and sets up Claude Code in Windows and
+WSL. `PCSETUP_GENERATE_ONLY=1` writes `%TEMP%\temp-setup.ps1` and stops (parsed under 5.1 by
+`setup.tests.ps1`).
 
-Apps are declared in two tables — `$scoopApps` and `$wingetApps` (a row is `Id`, `Name`, and
-optional `Source` for msstore-only packages). Every entry is verified after install and anything
-that failed is listed at the end, with the script exiting non-zero.
+Apps are declared in the `$wingetApps` table (a row is `Id`, `Name`, and optional `Source` for
+msstore-only packages, `Scope = 'machine'`, `Appx` for an MSIX, `Scoop` for the old copy it
+replaces). Every entry is verified after install and anything that failed is listed at the end,
+with the script exiting non-zero.
 
-**winget (real installers):** Chrome, WinRAR, 7-Zip, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code (`--scope machine`), GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun enabled unless an AutoRun already loads it), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, WezTerm, Docker Desktop, Patch My PC, Driver Booster, NVIDIA App (msstore)
-**Scoop (only what has no installer):** OnTopReplica (zip-only, no release since 2018), JetBrainsMono Nerd Font (its manifest runs a real font install)
+**winget (real installers):** Chrome, WinRAR, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code, GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun for all users), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop host, .NET 10 SDK, WezTerm, Docker Desktop, Patch My PC, Driver Booster, NVIDIA App (msstore)
+**Scoop, all users (`scoop install -g`, only what has no installer):** OnTopReplica (zip-only, no release since 2018), JetBrainsMono Nerd Font (verified in `HKLM\...\Fonts` and `C:\Windows\Fonts`)
+
+> **Every account, not just the one running the setup (2026-12-01).** Rows with
+> `Scope = 'machine'` - ShareX, WinSCP, BleachBit, EarTrumpet, Sourcetree, VS Code, GitHub Desktop,
+> Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop - go through
+> `Install-WingetMachineApp` (`sources\winget-scope.ps1`) and are verified with
+> `winget list --scope machine` (or the provisioned MSIX). A per-user copy from an older run is
+> migrated: its processes closed, its own silent uninstaller run from the elevated script
+> (`Invoke-UserUninstall`, see "No UAC prompt" above), the machine install, verified. Done on
+> this PC on 2026-12-01 for all seven, with no prompt.
+> Claude Desktop, EarTrumpet and PowerShell 7 are MSIX: the package is **provisioned** for all
+> accounts (`Add-AppxProvisionedPackage`) and the same package already installed for this account
+> is **not** uninstalled, because that deletes the app's data. Telegram and 2FAGuard stay per-user:
+> their only "machine" option is a portable zip. Rufus is a winget portable (a bare exe) in machine
+> scope (`Program Files\WinGet\Packages`, a `rufus.exe` link in `Program Files\WinGet\Links`), so
+> `sources\rufus.ps1` resolves it and script 2 writes the all-users Start menu shortcut;
+> `optional\open-rufus-latest.bat` opens that copy. Chrome Remote Desktop used to be a direct MSI
+> download (`Install-DirectMsi`, removed); it is the winget row `Google.ChromeRemoteDesktopHost`
+> now. Clink's autorun is installed with `--allusers` and the old HKCU entry removed. The Scoop
+> apps are installed `-g` (`Install-ScoopGlobalApp` in `sources\remove-scoop-copy.ps1`), and the
+> per-user copy is retired once the global one verified.
+>
+> **The WezTerm config now finds pwsh at run time and uses the Nerd Font with a fallback.** The
+> shipped `.wezterm.lua` hardcoded `C:\Program Files\PowerShell\7\pwsh.exe`, which the MSIX
+> PowerShell does not have, so WezTerm silently opened 5.1. `find_pwsh()` globs Program Files and
+> `%LOCALAPPDATA%\Microsoft\WindowsApps` (the MSIX alias is a reparse point `io.open` cannot read;
+> `wezterm.glob` sees it). The font is `font_with_fallback({ 'JetBrainsMono Nerd Font', 'JetBrains
+> Mono' })`. An existing file is still the user's, but exactly those two blocks as this script
+> once wrote them are replaced, after a `.before-pcsetup-<stamp>` backup; a hand-edited file is
+> left alone with a note.
+>
+> **IceDrive and Dokan signatures are checked against the real publishers:** IceDrive's installer
+> must be Authenticode-valid and signed by `O=Ice Privacy LTD`; the Dokan MSI fallback is
+> `Dokan_x64.msi` (the 2.x asset name; the old `DokanSetup_..._x64.msi` pattern matched nothing)
+> signed by `CN=LEOSAC`. Claude Code's Windows `install.ps1` is downloaded to a file and checked
+> before it runs (never `irm | iex`), and Claude Code in WSL targets `Ubuntu-24.04` by name.
 
 > **GUI apps come from their real installers, never from Scoop (2026-12-01).** Scoop's GUI
 > manifests are portable: a zip, or the vendor's setup opened with 7-Zip (`setup.exe#/dl.7z`) and
@@ -881,9 +1128,8 @@ that failed is listed at the end, with the script exiting non-zero.
 > kept. Checked before the switch on this PC: every persist folder held stock files only, Chrome's
 > profile lives in `%LOCALAPPDATA%\Google\Chrome\User Data` either way, and the Scoop Steam was
 > the unrun 7 MB setup. **Spotify comes from the Store** (`9NCBCSZSJRSB`), because its own
-> installer refuses to run elevated. Git, Python and Java moved to installers in step 0 too (see
-> `0-init-prereqs.bat`); gh, nvm and Scoop's own 7-Zip stay on Scoop by design. The 7-Zip there is Scoop's extractor; the user-facing
-> 7-Zip with its context menu is the winget row.
+> installer refuses to run elevated. Git, gh, 7-Zip, Python, Java and Node moved to installers in
+> step 0 too (see `0-init-prereqs.bat`); the installed 7-Zip is also Scoop's extractor now.
 >
 > **Retiring a Scoop copy broke every shortcut that pointed into it, Scoop's own excepted.** After
 > the switch, Chrome's taskbar pin was a blank icon: `scoop uninstall` deletes its `Scoop Apps`
@@ -894,8 +1140,10 @@ that failed is listed at the end, with the script exiting non-zero.
 > whose target is missing and under `scoop\apps` to the same file name in the installed copy
 > (found through App Paths and the all-users Start shortcuts). It edits the file **in place**,
 > because pins are bound to that exact file; arguments and the web apps' AppUserModelID survive
-> (checked). Not found = yellow warning, nothing deleted. Re-take `setup-start-menu.bat backup`
-> afterwards: the committed `start-menu-shortcuts\` copies still hold the Scoop paths.
+> (checked). Not found = nothing deleted; in script 2 every shortcut left unrepaired is a failure
+> (`Repair-ScoopShortcuts` returns the count; scripts 6 and setup-work only report it). Re-take
+> `setup-start-menu.bat backup` afterwards: the committed `start-menu-shortcuts\` copies still hold
+> the Scoop paths.
 >
 > **The real WinRAR installer still left no right-click menu here, because script 7 forces the
 > classic menu.** WinRAR 7 registers its commands only in Windows 11's new menu (the sparse package
@@ -936,9 +1184,10 @@ that failed is listed at the end, with the script exiting non-zero.
 > Windows Server Core image needs Windows containers —
 > `& "$env:ProgramFiles\Docker\Docker\DockerCli.exe" -SwitchDaemon` with Docker running, or
 > right-click the tray icon → *Switch to Windows containers*.
-> **Laptop limits after the 2026-11-20 FFXIV crashes: CPU max 90 %, WSL capped at 4 GB.** Script 2
-> sets `PROCTHROTTLEMAX` 90 on AC and DC in every power plan (at 100 % the i9-14900HX overheated) and
-> writes `%USERPROFILE%\.wslconfig` with `memory=4GB` only when no `.wslconfig` exists. Diagnosis,
+> **Laptop limits after the 2026-11-20 FFXIV crashes: CPU max 90 %, WSL capped at 4 GB.** Since
+> 2026-12-01 step 0 owns both (`Set-CpuMaxProcessorState`, `Set-WslMemoryCap`): `PROCTHROTTLEMAX`
+> 90 on AC and DC in every power plan (at 100 % the i9-14900HX overheated), read back per plan,
+> and `%USERPROFILE%\.wslconfig` with `memory=4GB` only when no `.wslconfig` exists. Diagnosis,
 > for next time: the "laptop shut off" was **commit exhaustion, not a power-off** - no Kernel-Power
 > 41; the Resource-Exhaustion operational log (id 1003) shows commit charge 42.55 of 42.64 GB,
 > `dwm.exe` crashed with `0xc00001ad` (black screen) and Windows was thrashing 26 GB of page file.
@@ -948,7 +1197,7 @@ that failed is listed at the end, with the script exiting non-zero.
 > Read `dalamud.log` by counting lines per `[Plugin]` per minute; the multi-MB size is Dalamud's
 > `TROUBLESHOOTING:` blob repeated per plugin load, not an error.
 
-**Direct download:** Discord, Discord Canary (both through `sources\repair-discord.ps1`, see below), Chrome Remote Desktop, IceDrive (+ Dokan)
+**Direct download:** Discord, Discord Canary (both through `sources\repair-discord.ps1`, see below), IceDrive (+ Dokan)
 
 > **IceDrive goes in before Dokan, and its installer is never run twice.** IceDrive bundles its own
 > (older) Dokan driver and copies `dokan2.sys` with the shell copy UI, so when script 2 installed
@@ -1042,7 +1291,7 @@ that failed is listed at the end, with the script exiting non-zero.
 > `scoop prefix <app>`, which resolves the `current` junction that a failed install does not have;
 > `scoop install` then purges the broken copy and retries on its own.
 
-> **A direct-installer failure must not `throw`.** `Install-DirectExe`/`Install-DirectMsi` and the
+> **A direct-installer failure must not `throw`.** `Install-DirectExe` (and the `Install-DirectMsi` of the time) and the
 > Mudfish/IceDrive blocks used to throw on failure, which aborted the entire script — one bad
 > download meant *everything after it* (2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7,
 > WezTerm, the config deployment, Claude Code and the whole WSL section) silently never ran. They
@@ -1066,13 +1315,25 @@ that failed is listed at the end, with the script exiting non-zero.
 
 Also deploys `%USERPROFILE%\.wezterm.lua` (GPU-accelerated config with Catppuccin Mocha theme, multi-shell profiles, Ctrl+Shift keybindings for tabs/panes) and appends a WezTerm bell-notification block to `$PROFILE` (fires a Windows toast + tab flash when a command takes ≥ 10 seconds).
 
-### 3-setup-node.bat
-Installs the npm-based CLI tools. **nvm and Node LTS are installed by `0-init-prereqs.bat`**, not
-here — this script requires them and exits 1 with a pointer to script 0 if they are missing. Each
-package is retried up to 3 times and verified by resolving its shim afterwards; the script exits
-non-zero listing anything that failed.
+> **The block never reached an empty profile, and on this PC the 5.1 profile was a folder.**
+> Found 2026-12-01: `Get-Content -Raw` of an empty file returns nothing, and "nothing `-notmatch`
+> x" is false in 5.1, so the append was skipped while the check after it reported the failure. The
+> content is now cast to `[string]`. Separately, `Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`
+> was an empty **folder** (since 2026-02-25, origin unknown); an empty folder there is replaced by
+> the file, a non-empty one is a failure that says so.
 
-**Installed packages:** OpenAI Codex CLI (`@openai/codex`), GitHub Copilot CLI (`@github/copilot`)
+### 3-setup-node.bat
+Installs the npm-based CLI tools for every account. **Node.js LTS, npm and the machine npm prefix
+`C:\ProgramData\npm` belong to `0-init-prereqs.bat`**, not here: this script checks that `node` and
+`npm` run, that `npm config get prefix` is `C:\ProgramData\npm` and that the prefix is on the
+machine PATH, and exits 1 with a pointer to step 0 otherwise. Each package is retried up to 4
+times and verified by **running** `<prefix>\<command>.cmd --version` (a shim that exists is not a
+CLI that works); the script exits non-zero listing anything that failed. It no longer touches
+PATH. `PCSETUP_GENERATE_ONLY=1` writes the PowerShell file and stops (parsed under 5.1 by the tests).
+
+**Installed packages:** OpenAI Codex CLI (`@openai/codex`), GitHub Copilot CLI (`@github/copilot`),
+pnpm (Node 25+ no longer ships corepack; `verify-public-routes.ps1` and `1-delete-node-modules.bat`
+use it, and only check for it)
 
 Packages are declared in one `$npmPackages` table — add a CLI by adding a row (`Package`, `Name`,
 `Command`). The installed-check lives *inside* `Install-NpmGlobalPackage`, mirroring
@@ -1095,25 +1356,20 @@ installed or reported as a failure; no call site can quietly opt a package out.
 > the script still exited 0. Only a *standalone* digit triggers this — the neighbouring
 > `-bor 3072>>"%SCRIPT%"` is fine because `2` is preceded by `7`, not a space.
 
-> **In the CI container nvm 2.x cannot run npm, and script 3 falls back to the real `node.exe`**
-> (2026-11-29). nvm 2.x signs the scripts it installs and refuses to run `npm-cli.js` when it cannot
-> verify them. On Windows Server Core the API it uses does not exist. `nvm install` logs
-> `unable to read script security state: The request is not supported`, and every npm call then
-> fails with `Reason: unable to read delegated script identity`. That failed every container run
-> since nvm 2.0, at script 3, while every earlier script passed. Only on those two messages (the
-> API is missing, not a changed file), `Install-NpmGlobalPackage` switches to
-> `<version folder>\node.exe <version folder>\node_modules\npm\bin\npm-cli.js install -g ...`.
-> `Get-NvmVersionDir` finds that folder through the node on PATH: either the folder itself, or the
-> shim's sibling `nodejs\v<ver>`. The folder, which is npm's global prefix, goes first in the User
-> PATH. `tests\run-tests.ps1` rebuilds PATH from Machine + User, so the next container step
-> resolves `npm`/`codex` there. On a desktop, signing works and the fallback never triggers.
-> Tested with a fake nvm layout and the exact CI message, extracted from the CMD-generated script.
+> **(History) The nvm 2.x fallback is gone with nvm (2026-12-01).** On Server Core nvm 2.x could not
+> verify the scripts it signs (`unable to read delegated script identity`), so every npm call failed
+> and script 3 ran `npm-cli.js` through the real `node.exe` (`Get-NvmVersionDir`) and prepended
+> nvm's version folder to the User PATH. With Node from its MSI in Program Files and the machine
+> prefix on the machine PATH, none of that is needed, in the container or on a desktop.
 >
 > **Script 3 no longer needs `gh` at all**, now that the extension step is gone — it only reports
 > that `gh copilot` is built in. Nothing here depends on `gh auth login` having been run.
 
 ### 4-fix-execution-policy.bat
-Sets PowerShell execution policy to `RemoteSigned` for the current user, allowing scripts like Claude Code to run in PowerShell.
+Sets the Windows PowerShell execution policy to `RemoteSigned` for **LocalMachine** (every
+account) and **CurrentUser**, verifies each scope, and reports the effective policy, so scripts like
+Claude Code run in PowerShell. See the per-script notes above for the `Security error.` throw and
+for why it must be checked under 5.1. `PCSETUP_GENERATE_ONLY=1` writes the file and stops.
 
 ### 5-move-profile-folders.bat
 Relocates Windows user profile folders (Desktop, Documents, Music, Pictures, Videos, etc.) to a different drive (default: Z:). Updates registry entries and optionally moves existing files. Run early before accumulating files. Note: Downloads folder is handled separately in `optional/move-downloads-folder.bat`.
@@ -1167,12 +1423,42 @@ Relocates Windows user profile folders (Desktop, Documents, Music, Pictures, Vid
 > `PCSETUP_GENERATE_ONLY=1` is the same test hook `update-all.bat` has; `setup.tests.ps1` uses it
 > to run a copy from a temp folder with its own `profile-folders.config` without relocating anything.
 
+> **The relocated profile is private, like `C:\Users\<name>` (2026-12-01).** On a second drive the
+> base (`Z:\Users\<user>`) inherited the drive root's ACL - `Z:\` gives Authenticated Users Modify
+> and Users Read - so every other account on the PC could open this account's Desktop and
+> Documents. On every real run (move or registry-only, after the moves) the base gets a protected
+> ACL with only SYSTEM, Administrators and this account's SID, full control, inherited by
+> everything below; Windows then re-computes the inherited entries of every file (the same walk as
+> Explorer's Security tab, which takes a while on a large profile). Explicit broad entries
+> (Everyone, Authenticated Users, Users, Interactive, ...) on the eleven profile folders themselves
+> are removed. **Then every item below the base is reset to inherit only those three entries**
+> (`icacls /reset`): explicit entries deeper down survive a new DACL on the base, and on this PC
+> five SIDs of earlier Windows installs sat on ~15,700 files (none is an account here, but each
+> would be on the PC that SID came from if the disk moved). The reset goes through
+> `sources\link-safe-tree.ps1`, the walk step 0.1 uses, because `icacls /t` follows junctions too
+> and one pointing at `C:\Windows` would reset Windows; the base itself is skipped. Measured here:
+> a one-off run over the 230,000-item profile after the first privatization (that first run had
+> only re-applied inheritance, in 23 s).
+> It checks first and acts only when needed, reads it back, and a mismatch is the failure
+> `private <base>`. SIDs, never names (they are localized). Back on the system drive the base is the
+> real profile folder, whose ACL is Windows' own and is not touched. The plan menu says so.
+
 ### 6-setup-games.bat
 Game-related applications setup. Installs gaming platforms, launchers, and tools. Every item is
-verified after install (`scoop prefix`, `winget list`, or a known install path) rather than trusted
-to have worked, and the script exits non-zero listing whatever failed.
+verified after install (`winget list`, the uninstall entry, a signature, or a known install path)
+rather than trusted to have worked, and the script exits non-zero listing whatever failed.
 
 **Installed packages:** Steam (`Valve.Steam`), Epic Games Launcher (`EpicGames.EpicGamesLauncher`), Prism Launcher (`PrismLauncher.PrismLauncher`), CurseForge and PURPLE (NCSOFT, `NCSoft.Purple`) via winget, XIVLauncher (Custom FFXIV Launcher), TexTools (FFXIV Modding Tool), FFLogs Uploader. Java (Temurin 17/8) is **not** here; step 0 owns it.
+
+> **All users where an all-users installer exists (2026-12-01).** CurseForge goes in with
+> `--scope machine` (`Program Files\CurseForge`); its default is a per-user electron-builder install
+> in `%LOCALAPPDATA%\Programs\CurseForge`, which winget also calls "installed", so detection is by
+> scope (the HKLM uninstall entry and its exe), and a per-user copy is removed first (its settings in
+> `%APPDATA%\CurseForge` stay). **Per-user exceptions**, each with no machine installer: Prism
+> Launcher (`winget show --scope machine` = "No applicable installer found", checked 2026-12-01),
+> XIVLauncher (Squirrel) and FFLogs. Steam is verified through
+> `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` `InstallPath` -> `steam.exe`, because that is how
+> scripts 8 and 10 find it.
 
 > **Steam, Epic and Prism moved from the Scoop `games` bucket to their installers (2026-12-01).**
 > Those manifests were portable (SteamSetup.exe and the Epic MSI opened with 7-Zip, Prism's
@@ -1208,25 +1494,36 @@ to have worked, and the script exits non-zero listing whatever failed.
 > comes from `Valve.Steam`, and `winget list` recognises a hand-installed Steam by its uninstall
 > entry, so it is skipped rather than installed twice; script 10 excludes the Steam Valve registers.
 
-> **TexTools shipped zip-only from v3.1.1.3b; the installer is back in v3.1.1.7.** The script
-> prefers `Install_TexTools.exe` (`/S`, lands in `Program Files\FFXIV TexTools\FFXIV_TexTools\`)
-> and only falls back to extracting the zip into `%LOCALAPPDATA%\TexTools`. `Get-TexToolsExe`
-> checks both plus the uninstall entry's `InstallLocation`: checking only the zip path reported a
-> good install as FAILED and reinstalled it every run (2026-11-18). The old code piped an empty
-> URL into curl and then tried to run a file that was never downloaded.
+> **TexTools comes only from `Install_TexTools.exe`, verified before it runs elevated.** It
+> shipped zip-only from v3.1.1.3b; the installer is back since v3.1.1.7 (`/S`, every account, into
+> `Program Files\FFXIV TexTools\FFXIV_TexTools\`). The zip fallback into `%LOCALAPPDATA%\TexTools`
+> was removed on 2026-12-01: it was a portable per-user copy. A release without the installer is a
+> failure, and a portable copy left by older runs does not count as installed (it is named, not
+> deleted). The TexTools binaries are signed with a self-signed certificate, so the installer
+> must either carry a trusted signature or match the SHA-256 `digest` GitHub publishes for the
+> release asset. `Get-TexToolsExe` checks Program Files and the uninstall entry's
+> `InstallLocation`. The old code piped an empty URL into curl and then tried to run a file that
+> was never downloaded.
 
 > **FFLogs installs to `%LOCALAPPDATA%\Programs\FF Logs Uploader`** — not `\FFLogs` or
 > `\Programs\fflogs`. Checking only those two meant the 178 MB installer was re-downloaded and
-> re-run on every single invocation.
+> re-run on every single invocation. Per-user by necessity (its installer has no machine mode).
+> The installer must be Authenticode-valid and signed by *Irksome and Strange, LLC* (read from the
+> installed copy, 2026-12-01) before it runs.
 
 ### 7-context-menu-terminal-install.bat
-Enables the classic Windows context menu (always shows full menu instead of Windows 11's simplified version) and adds "Open in Terminal as Administrator", "Open in PowerShell as Administrator", "Open Git Bash here as Administrator", and "Open in WezTerm as Administrator" to the context menu for directories, directory backgrounds, and drives. Also removes the default non-admin "Open WezTerm here" entries added by WezTerm's own installer (so only the admin entry appears).
+Enables the classic Windows context menu (always shows full menu instead of Windows 11's simplified version) and adds "Open in Terminal as Administrator", "Open in PowerShell as Administrator", "Open Git Bash here as Administrator", and "Open in WezTerm as Administrator" to the context menu for directories, directory backgrounds, and drives. Also removes the default non-admin "Open WezTerm here" entries added by WezTerm's own installer and Git's own "Git Bash Here" / "Git GUI Here" (`git_shell` / `git_gui`; step 0 installs Git without them, so on a fresh machine this is a check), so only the admin entries appear.
 
 ### 8-fix-steam-icons.bat
-Fixes broken Steam game shortcut icons on the desktop. Scans for Steam URL shortcuts, downloads missing icons from Steam CDN, and clears the Windows icon cache. Run after Steam games are installed and shortcuts created.
+Fixes broken Steam game shortcut icons on the desktop. Scans for Steam URL shortcuts, downloads missing icons from Steam CDN, and clears the Windows icon cache. Run after Steam games are installed and shortcuts created. No Steam (HKCU `SteamPath`, HKLM `InstallPath`, `Program Files (x86)\Steam`) is a failure pointing to script 6, except in CI.
 
 ### 9-context-menu-take-ownership.bat
 Enables Windows long paths support and adds "Take Ownership" to the context menu for files, folders, and drives. Useful for fixing permission issues on files/folders you can't access.
+
+> **Known risk, left as is: the drive entry follows junctions.** It runs `takeown /r` +
+> `icacls /t`, which both walk into junctions and symbolic links (`/l` included, checked
+> 2026-12-01). On a drive holding a junction into `C:\` it takes those files too. For whole drives
+> use `0.1-ownerships.bat`, which walks the tree without following links.
 
 ### 10-setup-exclusions.bat
 Adds Windows Security (Defender) folder exclusions to prevent false positives and DLL blocking for trusted applications. Run after installing applications that need exclusions.
@@ -1237,7 +1534,9 @@ Adds Windows Security (Defender) folder exclusions to prevent false positives an
 - the game folder from each profile's `launcherConfigV3.json` `GamePath`, and from every Steam library in `libraryfolders.vdf`;
 - the stock Square Enix folder;
 - WezTerm;
-- the real Steam (from `HKCU\Software\Valve\Steam`).
+- the real Steam (HKCU `SteamPath`, then HKLM `InstallPath`, then `Program Files (x86)\Steam`;
+  on this PC only HKLM knew it, so until 2026-12-01 neither Steam nor its libraries were excluded).
+  Old exclusions for removed Scoop copies of Steam and WezTerm are dropped.
 
 > **Until 2026-11-30 neither the Dalamud that loads nor the game had an exclusion.** The list was
 > hardcoded, even though its comment said the paths were resolved. Me's XIVLauncher runs with
@@ -1248,11 +1547,11 @@ Adds Windows Security (Defender) folder exclusions to prevent false positives an
 
 ### WezTerm configuration
 
-WezTerm is installed by `2-setup-windows.bat` via winget to `%PROGRAMFILES%\WezTerm\` (system-wide, since setup runs as admin). Its config lives at `%USERPROFILE%\.wezterm.lua` and is deployed by the same script (only if the file doesn't already exist).
+WezTerm is installed by `2-setup-windows.bat` via winget to `%PROGRAMFILES%\WezTerm\` (system-wide, since setup runs as admin). Its config lives at `%USERPROFILE%\.wezterm.lua` and is deployed by the same script when the file does not exist; an existing file only gets the two blocks below replaced when they are still exactly what the script once wrote (backup first).
 
-**Font:** Uses WezTerm's bundled `JetBrains Mono` by default (no install needed). Automatically switches to `JetBrainsMono Nerd Font` once `choco install nerd-fonts-jetbrainsmono` has run — just change the font line in `.wezterm.lua`.
+**Font:** `font_with_fallback({ 'JetBrainsMono Nerd Font', 'JetBrains Mono' })`: the Nerd Font script 2 installs for all users (`scoop install -g JetBrainsMono-NF`), and WezTerm's bundled JetBrains Mono while it is not there.
 
-**Default shell:** Auto-detects PS7 at `C:\Program Files\PowerShell\7\pwsh.exe`; falls back to `powershell.exe` (PS5) if PS7 is not installed.
+**Default shell:** `find_pwsh()` looks for `pwsh.exe` in `C:\Program Files\PowerShell\7` and in `%LOCALAPPDATA%\Microsoft\WindowsApps` (the MSIX PowerShell 7 that winget installs only has its App Execution Alias there); falls back to `powershell.exe` (PS5) if neither exists.
 
 **Profiles available** (launch menu via `Ctrl+Shift+L` or right-click the `+` button):
 - PowerShell 7 (if installed, otherwise PS5 is used as default)
@@ -1311,6 +1610,17 @@ Runs Win11Debloat in unattended mode to apply default tweaks and remove common o
 > The Run-key cleanup also matches by **value**: a new account gets `OneDriveSetup =
 > OneDriveSetup.exe /thfirstsetup`, which reinstalls OneDrive at the next sign-in, and only the
 > value *named* `OneDrive` used to be removed.
+>
+> **The defaults reach accounts created later too (2026-12-01).** Most options are per-user
+> registry values, so they applied only to the account running the setup. A second Win11Debloat
+> pass with `-Sysprep` writes the same options into the Default user profile
+> (`C:\Users\Default\NTUSER.DAT`, the template every new account is copied from): Win11Debloat
+> loads it as `HKEY_USERS\Default` and imports `Regfiles\Sysprep\<file>`.
+> `Get-Win11DebloatSysprepFeature` picks the options that have a Sysprep file, and
+> `Test-Win11DebloatDefaultUserFeature` verifies them by loading the hive itself as
+> `HKU\PCSetupDefault` (`reg load`, checked, `reg unload` in a `finally`; while it is loaded
+> Windows cannot create a new profile from it). A mismatch fails the script; an unload that does
+> not work is reported with the command to run by hand. Script 99 does the same for its AI options.
 
 ### 99-remove-windows-ai.bat
 Removes Windows AI features (Copilot, Recall, Click to Do, Paint/Notepad/Edge AI, the AI service
@@ -1328,8 +1638,9 @@ autostart) through Win11Debloat's AI options, then removes the Copilot/AIX Appx 
 > Copilot/AIX Appx packages, so Recall, Click to Do, the AI service and the Paint/Notepad/Edge
 > switches (all policies) could fail to apply and the script still said done. It now runs
 > Win11Debloat through `sources\win11debloat.ps1` (no launcher; see script 11) and checks all 7
-> options with `Test-Win11DebloatFeature`. Any mismatch, a failed download, or a package that
-> survives exits 1 and names it.
+> options with `Test-Win11DebloatFeature`, then runs the `-Sysprep` pass for new accounts and
+> checks it in the Default user's hive (see script 11). Any mismatch, a failed download, or a
+> package that survives exits 1 and names it.
 >
 > **Script 11's package check returned `$null` once there was nothing left to remove.**
 > `return @(...)` unrolls an empty array to `$null`, which the caller took for "Get-AppxPackage
@@ -1340,17 +1651,15 @@ autostart) through Win11Debloat's AI options, then removes the Copilot/AIX Appx 
 
 Utility script (no number prefix, run whenever). One double-click updates everything the numbered
 scripts installed, **through the package manager that installed it**, then runs Patch My PC as a
-sweep for the direct-download apps no manager owns (Discord Canary, Chrome Remote Desktop, Mudfish,
-IceDrive). Patch My PC itself is installed by `2-setup-windows.bat` (`PatchMyPC.PatchMyPC`, MSI, lands
+sweep for the direct-download apps no manager owns (Discord Canary, Mudfish, IceDrive). Patch My PC itself is installed by `2-setup-windows.bat` (`PatchMyPC.PatchMyPC`, MSI, lands
 in `%ProgramFiles%\Patch My PC\Patch My PC Home Updater\`). Order and verification:
 
 | Step | Act | Verify (what counts as a failure) |
 |---|---|---|
-| Scoop | `scoop update`, then `scoop update *` | `scoop status` rows that still have a Latest Version. Held packages are ignored; "Manifest removed" rows are reported as notes, not failures |
+| Scoop | `scoop update`, then `scoop update *` and `scoop update * --global` (the all-users `-g` apps: OnTopReplica, the Nerd Font, TwitchDownloaderCLI) | `scoop status` rows that still have a Latest Version. Held packages are ignored; "Manifest removed" rows are reported as notes, not failures |
 | winget | parse `winget upgrade`, then `winget upgrade --id <id> -e --silent` **per ID** | re-parse the list; anything still there and not in the skip table |
 | Driver Booster autostarts | `sources\remove-driver-booster-autostart.ps1` (an upgrade re-registers its logon tasks) | anything under `\IObit\` still autostarting |
-| Chocolatey | `choco upgrade all -y` | `choco outdated --limit-output` rows not pinned |
-| npm | `npm install -g <pkg>@latest` per outdated package | `npm outdated -g --json` entries whose current differs from latest |
+| npm | `npm install -g <pkg>@latest` per outdated package, only when `npm config get prefix` is the machine prefix `C:\ProgramData\npm` (another prefix would update, or miss, a different set) | `npm outdated -g --json` entries whose current differs from latest |
 | Patch My PC | `PatchMyPC-HomeUpdater.exe /s` (silent, no GUI, exits when done) | non-zero exit code |
 
 The window closes on its own, so the run is logged to `C:\PCSetup-logs\update-all-<stamp>.log`
@@ -1361,10 +1670,9 @@ a running app.
 
 > **Since 2026-11-30 a step that could not look is a failure, not "up to date".** These used to be
 > notes, and the script exited 0:
-> - a missing Scoop, winget, Chocolatey, npm or Patch My PC (each now names the script that installs it);
+> - a missing Scoop, winget, npm or Patch My PC (each now names the script that installs it), or an npm prefix other than `C:\ProgramData\npm`;
 > - `winget upgrade` output with no `Name Id Version` table and no "no upgrade" message (another
 >   display language, or a winget error);
-> - `choco outdated` exiting with anything but 0 or 2;
 > - `npm outdated -g --json` output that is not JSON.
 >
 > Patch My PC is still checked by its exit code only. It updates whatever it recognises, so there is
@@ -1377,6 +1685,9 @@ a running app.
 > The Spotify bridge is **not** affected: it runs on the VPS, not in local WSL (see the Spotify
 > section). Add a row to skip anything else. Patch My PC does not know about WSL, so the sweep
 > cannot reintroduce it.
+
+> **There is no Chocolatey step any more (2026-12-01).** The setup neither installs nor uses
+> Chocolatey; everything it held comes from winget (machine scope) or Scoop.
 
 > **npm is `install -g <pkg>@latest` per package, not `npm update -g`.** `update -g` stays inside the
 > semver range recorded at install time, so a new major of Codex or Copilot CLI would never arrive.
@@ -1406,8 +1717,9 @@ a running app.
 > available `5.92.0.10042` and reports it every run even right after a successful install. That is
 > a winget version-string quirk, not a failed upgrade, and it is deliberately **not** in the skip
 > table: the install still runs, and the summary line is accepted noise. The same goes for a Scoop
-> app that is open (Chrome, typically) - it lands in the failure list because Scoop refuses to
-> replace a running app, and the fix is to close it, not to change the script.
+> app that is open (OnTopReplica, typically, now that the GUI apps left Scoop) - it lands in the
+> failure list because Scoop refuses to replace a running app, and the fix is to close it, not to
+> change the script.
 
 > **Test hook: `PCSETUP_GENERATE_ONLY=1`** makes the `.bat` skip elevation, write the PowerShell file
 > to `%TEMP%\temp-update-all.ps1` and stop. The tests use it to parse the output under Windows
@@ -1416,11 +1728,15 @@ a running app.
 ## Optional Scripts (`optional/`)
 
 ### optional/setup-work.bat
-Work environment setup. Installs work-related applications with their real installers via winget
-(Slack and the AWS CLI moved off Scoop on 2026-12-01; old Scoop copies are retired the same way as
-in script 2).
+Work environment setup. Installs work-related applications with their real installers via winget,
+**for every account** (2026-12-01): Slack (MSIX, provisioned), AWS CLI, Linear, Figma and Windsurf
+in machine scope, a per-user copy migrated the way script 2 does it, every install polled with
+`Wait-InstalledCheck` and verified. Slack and the AWS CLI moved off Scoop the same day; old Scoop
+copies are retired as in script 2. It follows the numbered-script conventions (start-log, status
+line, `PSModulePath`, CRLF, `PCSETUP_GENERATE_ONLY`).
 
-**Installed packages:** Slack, AWS CLI, Linear, Figma, Docker Desktop, Windsurf
+**Installed packages:** Slack, AWS CLI, Linear, Figma, Windsurf. **Docker Desktop is only
+checked** (script 2 owns it); missing is a failure that points there.
 
 ### optional/move-downloads-folder.bat
 Relocates the Windows Downloads folder to a different drive (default: Z:). Separated from the main profile folders script for users who prefer Downloads on the system drive.
@@ -1475,8 +1791,13 @@ One clipboard-driven downloader for **Twitch VODs, YouTube videos, Instagram ree
 (Twitter) posts and TikTok videos** (TikTok added 2026-10-01)
 (it replaced three per-site scripts on 2026-09-14). Double-click with a link in the clipboard; the
 `.bat` only elevates, clears `PSModulePath`, and runs `download-video.ps1`, which detects the site
-from the URL, installs only what that site needs (scoop itself first on a fresh PC — same
-get.scoop.sh-to-file + `-RunAsAdmin` route as `sources\init-prereqs.ps1`, then `git`), downloads
+from the URL, installs only the tools that site needs, **for every account** (2026-12-01: yt-dlp,
+ffmpeg/ffprobe (`Gyan.FFmpeg`), deno and gallery-dl with `winget --scope machine`, which puts their
+commands in `Program Files\WinGet\Links` on the machine PATH; TwitchDownloaderCLI, which has no
+winget package, with `scoop install -g`). `Resolve-Tool` finds the all-users copy (a per-user Scoop
+shim does not count), installs it when missing, verifies it by running its version command, and
+retires an old per-user Scoop copy. It no longer bootstraps Scoop or git: winget and Scoop come from
+step 0, and a missing one is a failure that says so. It downloads
 into `[Environment]::GetFolderPath('MyVideos')` (Pictures for Instagram photo posts), shows the
 tool's live progress, opens Explorer on the finished file and closes after 8 s; failures end in a
 message box. Output names are `<date> <channel> - <title> [<id>] [<quality>].mp4` for Twitch/YouTube (`[1080p60]`,
@@ -1491,7 +1812,7 @@ Manual runs accept `-Url`,
 (AV1-compress an existing file in place and stop), `-Ending` (test aid: Twitch `20s`, YouTube seconds —
 YouTube re-encodes the section) and `-NoMessageBox` (console-only failures so tests cannot block).
 
-| Site | Tools (scoop) | Selection | Speed |
+| Site | Tools | Selection | Speed |
 |---|---|---|---|
 | Twitch | `twitchdownloader-cli`, `ffmpeg` | highest m3u8 variant by resolution then fps (`-q NAME`); `-MaxHeight N` caps it | 24 threads: 10 → 32 Mbit/s, 24 → 176, 40+ slower; 72-min VOD in 56 s |
 | YouTube | `yt-dlp`, `deno` (JS runtime yt-dlp 2026.x needs), `ffmpeg` | `-f 'bv*+ba/b' -S "res,fps,vcodec:h264,acodec:m4a,ext:mp4"` (`res:N` with `-MaxHeight`) — highest resolution wins, h264 only breaks ties at equal resolution so a VP9/AV1-only 1440p/4K is still taken; a 720p-and-below video gets h264, which the stock player can play | `-N 16`: 154 Mbit/s; 10-min 720p60 in ~5 s + merge |
@@ -1907,16 +2228,20 @@ Gotchas that bit while building it:
   `Get-NativeOutput` / `Invoke-Streaming`, which flip the preference to `Continue`. `Invoke-Streaming`
   must `Write-Host` the lines and `return` only `$LASTEXITCODE` — returning the lines too made
   `$exit` an array and the "exited with code" warning printed the whole progress log.
-- The scoop installer needs `Expand-Archive` from `Program Files\WindowsPowerShell\Modules`.
-  Unsetting `PSModulePath` from CMD is fine (5.1 rebuilds its stock path) but an *empty string* from
-  pwsh is not; the script sets 5.1's three stock module folders explicitly before spawning it.
-- A half-finished `%USERPROFILE%\scoop` blocks every retry ("exists and is not empty ... Abort.");
-  scoop counts as installed only if `shims\scoop.ps1` exists, otherwise the folder is moved to
-  `scoop.broken-<timestamp>` and the installer runs again.
 - yt-dlp's `-o` template must end in `%(ext)s` or it appends its own extension; the final path is
   computed as `<base>.mp4` and verified by size.
-- Simulated fresh PC (scoop and git hidden from PATH, `USERPROFILE` in a temp folder, launched via
-  CMD like the `.bat`): full cold run 49 s including a 20 s test download.
+- (History) Until 2026-12-01 the script installed Scoop itself (get.scoop.sh to a file,
+  `-RunAsAdmin`, a half-finished `%USERPROFILE%\scoop` moved to `scoop.broken-<timestamp>`) and git,
+  per user. That is step 0's job now, and the tools are all-users.
+- `PCSETUP_DOCUMENTS` belongs to script 5: the launcher sets it only when it is absent, and warns
+  (using the full path in the shortcuts meanwhile) when it points somewhere else.
+
+### optional/setup-optional-software.bat
+Additional software that may need a person (ASUS DriverHub, HYTE Nexus, **Mudfish**, IceDrive -
+installers here may prompt). Since 2026-12-01 it follows the conventions too: `PSModulePath`
+cleared, every item verified after its installer, failures collected and the script exits 1
+listing them. IceDrive is only offered when a Dokan driver is already present (the case script 2
+cannot do silently).
 
 ### Undocumented optional scripts
 These exist in `optional/` and are **not** covered by the audit above — they still have the original
@@ -1924,7 +2249,6 @@ no-verification shape:
 
 | File | Purpose |
 |---|---|
-| `optional/setup-optional-software.bat` | Additional software installs (ASUS DriverHub, HYTE Nexus, **Mudfish** — installers here may prompt) |
 | `optional/shallow-clone-ffxiv-profiles.bat` | Old single-repo clone of `vaoan/Profiles`; it EMPTIES the destination first - use `restore-ffxiv-profiles.bat` |
 
 ### optional/restore-ffxiv-profiles.bat (FFXIV after a format)
@@ -2014,6 +2338,15 @@ the FFXIVConfig folder). `-Only <names>` restores a subset.
 > script self-elevates (it creates `C:\MINION`) and forwards its parameters. The `.bat` catches a
 > PowerShell-level failure of the helper, so it can no longer exit with the last git command's 0.
 
+> **What it restores stays private (2026-12-01).** `C:\MINION` sits at the drive root, where `C:\`
+> gives Authenticated Users Modify and Users Read, so every account could read and change it. It
+> gets the same protected ACL script 5 gives the profile (`Set-PrivateFolder`: SYSTEM,
+> Administrators, this account's SID, full control, nothing inherited from `C:\`), read back; not
+> private is a failure. Destinations under Documents must instead **inherit** from the private
+> Documents (`Confirm-InheritsPrivacy`): a protected ACL is switched back to inheriting and explicit
+> broad entries are removed; broad entries that come from Documents itself are script 5's to fix,
+> so they are a failure that points there.
+
 > **git runs with `http.version=HTTP/1.1`.** Over HTTP/2 the XIVLauncher clone crawled at
 > 6-13 KiB/s for 20 minutes while the line did ~25 MB/s to GitHub releases; the same clone over
 > HTTP/1.1 ran at ~9 MiB/s. Shallow, all five repos are ~11 GB on disk and took ~10 minutes.
@@ -2054,7 +2387,7 @@ XIVProfiles copies from `Me`), `XIVProfiles\New-PortableShortcut.ps1`, `optional
 > `Z:\Users\Heiner\...` work through the junctions `Z:\Users\Heiner\Documents\Juegos` and
 > `...\PCSetup\optional` (to `Z:\Users\PC-COSITO\Documents\...`) until they are re-pinned on the
 > portable shortcuts and `backup` is taken.
-| `optional/open-rufus-latest.bat` | Opens the latest Rufus |
+| `optional/open-rufus-latest.bat` | Opens the Rufus script 2 installs for every account (`sources\rufus.ps1 -Open`); it no longer downloads its own copy into `%LOCALAPPDATA%\PCSetupCache\Rufus` (that folder is removed on the first run) |
 
 ### optional/installers/ - one installer per program, on demand
 
@@ -2107,7 +2440,9 @@ The itch.io app, **one copy in `%ProgramFiles%\itch` for every account**, from t
 itch.io's own download button (`itch.io/app/download?platform=windows` ->
 `broth.itch.zone/install-itch/windows-amd64/LATEST/...`), Authenticode-checked (signer *itch
 corp.*). A re-run calls the installed `itch-setup.exe --upgrade --silent`, which fetches a newer
-build if there is one and launches nothing. Measured 2026-11-30 (itch-setup 1.31.0, itch 26.22.0):
+build if there is one and launches nothing; since 2026-12-01 that installed copy's signature is
+checked first (`Test-ItchSigned`), because it runs elevated from a folder `BUILTIN\Users` can
+modify (see below). Measured 2026-11-30 (itch-setup 1.31.0, itch 26.22.0):
 17 MB installer, ~11 s.
 
 - **itch-setup is a per-user installer, made shared with `--install-dir`.** By default it goes to
@@ -2135,9 +2470,11 @@ build if there is one and launches nothing. Measured 2026-11-30 (itch-setup 1.31
   Log: `%LOCALAPPDATA%\PCSetup\install-itch.log`, itch-setup's own `%TEMP%\itch-setup-log.txt`.
 
 ### optional/setup-makeplace-ffxiv.bat
-Downloads and installs Re:MakePlace (community-maintained fork) directly from GitHub. Re:MakePlace is a standalone FFXIV housing layout preview/editor tool that lets you design and share housing layouts. Installs to `%LOCALAPPDATA%\ReMakePlace` since the app requires write permissions. Downloads 7-Zip portable if not already installed. Does not require Chocolatey. Launches the app after installation.
+Downloads and installs Re:MakePlace (community-maintained fork) directly from GitHub. Re:MakePlace is a standalone FFXIV housing layout preview/editor tool that lets you design and share housing layouts. Installs to `Documents\ReMakePlace`: it has no installer and writes into its own folder, so it is a per-user copy, kept in the private Documents. Launches the app after installation.
 
-**Installed packages:** Re:MakePlace (from GitHub), 7-Zip (signed installer, if needed)
+Since 2026-12-01: **7-Zip is only checked** (`Program Files\7-Zip\7z.exe`, step 0 owns it; missing is a failure that points there - it used to download its own). The `.7z` asset is verified by size and, when GitHub publishes one, its SHA-256 `digest`; it is extracted into `ReMakePlace.new`, `MakePlace.exe` is verified there, and only then is the old folder swapped out via `ReMakePlace.old`, so a failed update never leaves no app. Every failure exits non-zero. `PCSETUP_GENERATE_ONLY=1` writes the PowerShell file and stops.
+
+**Installed packages:** Re:MakePlace (from GitHub)
 
 ### optional/unlock-pdf.bat
 **Unlock PDF** - a small Java window (added 2026-09-30): drop PDFs or folders in; **every row has its
@@ -2162,16 +2499,20 @@ is why `run`/`runAll`/`model`/`sharedPassword` are package-private.
   `optional/unlock-pdf/README.md`.
 - **`optional/unlock-pdf.bat` is the Windows setup**, run once: builds the jar when it is missing or
   older than `src/` (`unlock-pdf/build.ps1`), writes "Unlock PDF" shortcuts (gold padlock,
-  `imageres.dll,54`) on the Desktop and in Start pointing at Temurin 17's `javaw` through Scoop's
-  `current` junction, and opens the app. PDFs dropped on the shortcut land in the list.
+  `imageres.dll,54`) on the Desktop and in Start pointing at `%JAVA_HOME%\bin\javaw.exe`
+  (unexpanded; the machine `JAVA_HOME` is Temurin 8, which step 0 installs for every account), and
+  opens the app. PDFs dropped on the shortcut land in the list. The shortcuts stay per-user by
+  design: the jar lives in the private Documents. No Scoop JDK and no "any javaw on PATH" fallback
+  any more (2026-12-01): a missing machine `JAVA_HOME` is step 0's to fix. `build.ps1` finds JDK 17
+  through `HKLM\SOFTWARE\Eclipse Adoptium\JDK\17.*\hotspot\MSI` `Path`, then the versioned Program
+  Files folder; no JDK 17 = fail pointing to step 0.
 - **The app must never run elevated.** Windows blocks drag-and-drop from Explorer into an elevated
   window (UIPI), and every script here elevates - so the setup opens the app through `explorer.exe`
   with a shortcut, which starts it at normal integrity. Tested: `Start-Process explorer.exe`, never
   `Start-Process $javaw`.
 - **Build:** the four jars (pdfbox, pdfbox-io, fontbox 3.0.8, commons-logging 1.4.0 - the version
   pdfbox-parent pins) come from Maven Central into `%LOCALAPPDATA%\PCSetup\unlock-pdf-lib`, each
-  checked against Maven's published `.sha1`; `javac --release 8` (JDK 17) or `-source/-target 8`
-  (JDK 8); the fat jar is written with `System.IO.Compression` (manifest first, signature files and
+  checked against Maven's published `.sha1`; `javac --release 8` (JDK 17); the fat jar is written with `System.IO.Compression` (manifest first, signature files and
   `module-info.class` dropped); and the new jar must run `--cli` before it replaces the old one.
 - **Verified** on Java 8 and Java 17 with PDFs made by qpdf (right / wrong / missing password,
   restriction-only, unprotected, a non-ASCII password, a whole folder), every output re-checked with
@@ -2666,18 +3007,21 @@ step checks before it acts. In order:
 | Step | Runs | Verified by |
 |---|---|---|
 | 1 Secrets | `sync-secrets.ps1`, only if `CLOUDFLARE_ACCOUNT_API_TOKEN` / `FFXIVBE_PEM_B64` / `SSHWIFTY_CONF_B64` are missing | the three keys present |
-| 2 cloudflared | official MSI (Smart App Control) | `C:\Program Files (x86)\cloudflared\cloudflared.exe` runs |
+| 2 cloudflared | **checked, never installed**: `2-setup-windows.bat` owns it (winget `Cloudflare.cloudflared`, the official signed MSI) | `C:\Program Files (x86)\cloudflared\cloudflared.exe --version` runs; missing = failure pointing to script 2 |
 | 3 web tunnel | `install-tunnel.ps1` | task `ffxivbe-tunnel` Running |
 | 4 SSH tunnel | `install-ssh-tunnel.ps1 -MacPublicKey <key>`, the key read at run time from `MAC_SSH_PUBLIC_KEY` in `.secrets`, else the one already in `administrators_authorized_keys` (never written in the script: its comment names the owner) | task `ssh-tunnel` Running, `sshd` Running |
-| 5 WSL | `wsl --install -d Ubuntu-24.04` only if the distro does not start | `wsl -d Ubuntu-24.04 -- echo ok` |
+| 5 WSL | **checked, never installed** (step 0 owns WSL + Ubuntu) | `wsl -d Ubuntu-24.04 -- echo ok`; not usable with step 0's reboot flag = resume after the reboot, without it = failure pointing to step 0 |
 | 6 console, WSL | `setup-console-wsl.sh` as root | exit code |
 | 7 console, Windows | `setup-console-windows.ps1 -SkipVerification`, then `console-health.ps1 -Install` | tasks `web-console`, `UpdateWSLPortProxy`, `WSLKeepAlive`, `ConsoleHealth` exist |
 | 8 verify | `verify-console.ps1` | exit 0; report `%USERPROFILE%\.cloudflared\reports\latest.md` |
 
 Failures are collected and listed at the end (exit 1); nothing pauses. Log:
-`%LOCALAPPDATA%\PCSetup\setup-cloudflare.log`. If the distro does not start (WSL enabled but not
-rebooted yet) it writes an HKCU `RunOnce` entry for itself and exits 2 with "REBOOT NOW": the next
-sign-in finishes the console, so it is still one thing to run.
+`%LOCALAPPDATA%\PCSetup\setup-cloudflare.log`. If the distro does not start **and step 0 left its
+reboot flag** (`%ProgramData%\PCSetup\reboot-required.flag`) it writes an HKCU `RunOnce` entry for
+itself and exits 2 with "REBOOT NOW": the next sign-in finishes the console, so it is still one
+thing to run. Without the flag a distro that does not start is step 0's to fix, and a failure here.
+Since 2026-12-01 neither cloudflared nor WSL is installed by these scripts (one owner per thing);
+`install-tunnel.ps1` and `install-ssh-tunnel.ps1` check cloudflared the same way.
 
 > **It replaced `install-all.bat`/`.ps1` and `post-format-recovery.ps1` (2026-09-30), on the user's
 > ask for one install instead of several.** Those two had drifted into a worse copy of the pieces:
@@ -2714,9 +3058,10 @@ sign-in finishes the console, so it is still one thing to run.
 > - **`setup-console-windows.ps1 -SkipVerification` still ran `verify-console.ps1`**, so every
 >   setup verified twice (the public leg flips Access off and on each time). It now leaves
 >   verification to the caller.
-> - **pnpm on PATH is not pnpm that runs:** nvm 2.x's `pnpm.exe` shim answers `CommandNotFound`
->   until pnpm is installed into the active Node version, which failed the public check.
->   `verify-public-routes.ps1` now runs `pnpm --version` and installs it with npm when needed.
+> - **pnpm on PATH is not pnpm that runs:** nvm 2.x's `pnpm.exe` shim answered `CommandNotFound`
+>   until pnpm was installed into the active Node version, which failed the public check.
+>   `verify-public-routes.ps1` runs `pnpm --version`; since 2026-12-01 it no longer installs pnpm
+>   itself (script 3 owns it) and fails with a pointer to scripts 0 and 3 instead.
 > - **`www.ffxiv.be` 502 is reported as a warning, not a failure**, when it and its local origin are
 >   the only failed checks: the 7542 web app is not installed by this repo. Anything else failing
 >   still fails the run.
@@ -2738,7 +3083,7 @@ sign-in finishes the console, so it is still one thing to run.
 > the game open, check `chat-proxy.js` on 7543 (`console-health.ps1 -ReportOnly`) before
 > the plugin.
 
-> **Note on cloudflared installation:** Scripts auto-install the official signed MSI. Do NOT install via Chocolatey — Smart App Control blocks unsigned executables.
+> **Note on cloudflared installation:** `2-setup-windows.bat` installs the official signed MSI (winget `Cloudflare.cloudflared`, `C:\Program Files (x86)\cloudflared\`); the `cloudflared\` scripts only check for it. Do NOT install it any other way (Chocolatey, Scoop) — Smart App Control blocks unsigned executables, and the tunnels run the MSI path.
 
 > **Browser-based MCPs don't work in remote sessions** (Playwright, Chrome DevTools require a local display). All other Claude Code functionality works fine.
 
@@ -2868,11 +3213,10 @@ icacls "C:\ProgramData\ssh\administrators_authorized_keys" /inheritance:r /grant
 Restart-Service sshd
 
 
-# Cloudflared blocked by Smart App Control
-# → Uninstall Chocolatey version, install from official MSI:
-choco uninstall cloudflared -y
-Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.msi' -OutFile "$env:TEMP\cloudflared.msi"
-Start-Process msiexec.exe -ArgumentList '/i', "$env:TEMP\cloudflared.msi", '/quiet' -Wait
+# Cloudflared missing or blocked by Smart App Control (an unsigned copy from elsewhere)
+# → the official MSI, the way 2-setup-windows.bat installs it:
+winget install --id Cloudflare.cloudflared -e --silent --accept-package-agreements --accept-source-agreements
+& 'C:\Program Files (x86)\cloudflared\cloudflared.exe' --version
 ```
 
 ## Spotify → Discord Bridge (`spotify-discord/`)

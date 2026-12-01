@@ -38,7 +38,27 @@ if ([string]::IsNullOrWhiteSpace($env:PCSETUP_LOG)) {
 }
 function Start-RunLog {
     try {
-        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $env:PCSETUP_LOG) -Force -ErrorAction SilentlyContinue
+        $logDir = Split-Path -Parent $env:PCSETUP_LOG
+        $null = New-Item -ItemType Directory -Path $logDir -Force -ErrorAction SilentlyContinue
+        # Admins-only log folder (Administrators + SYSTEM, inheritance from C:\ cut), the same rule
+        # sources\start-log.ps1 applies - inline here because sources\ is not on disk yet. C:\
+        # would otherwise give Authenticated Users Modify on everything the setup logs.
+        if ($logDir.TrimEnd('\') -ieq (Join-Path $env:SystemDrive 'PCSetup-logs')) {
+            try {
+                $acl = Get-Acl -LiteralPath $logDir
+                $others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                    Where-Object { @('S-1-5-32-544', 'S-1-5-18') -notcontains $_.IdentityReference.Value })
+                if (-not $acl.AreAccessRulesProtected -or $others.Count -gt 0) {
+                    $new = New-Object Security.AccessControl.DirectorySecurity
+                    $new.SetAccessRuleProtection($true, $false)
+                    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+                        $new.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+                    }
+                    (Get-Item -LiteralPath $logDir).SetAccessControl($new)
+                }
+            }
+            catch { Write-Host ("Could not restrict {0} to administrators: {1}" -f $logDir, $_.Exception.Message) -ForegroundColor Yellow }
+        }
         $null = Start-Transcript -LiteralPath $env:PCSETUP_LOG -Append -ErrorAction Stop
     }
     catch { }
@@ -180,7 +200,7 @@ try {
     $env:PCSETUP_REMOTE_CALL = "1"
 
     # No CI special case here: CI and a real machine both go straight to run-all.bat, and step 0
-    # installs the toolchain (git, gh, Chocolatey, Scoop, Python, nvm, Node) in both. Until
+    # installs the toolchain (git, gh, Scoop, Python, Java, Node) in both. Until
     # 2026-11-30 a ~120-line PCSETUP_CI branch here installed its own Chocolatey git/python/gh/nvm
     # and a pinned Node 22.19.0 first. That duplicated step 0 and made the container NOT the
     # machine being tested: two nvms (choco + scoop) and two Nodes. It also added failure points
@@ -234,6 +254,12 @@ try {
                 Write-Host "  the setup continues by itself after you sign in." -ForegroundColor Yellow
             }
             else {
+                # Step 0.1 may still be taking ownership of the other drives in the background;
+                # a reboot would cut it off half way, so wait for it first.
+                $ownershipScript = Join-Path $workDir "sources\ownership-drives.ps1"
+                if (Test-Path -LiteralPath $ownershipScript) {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ownershipScript -Mode Wait
+                }
                 Write-Host "  Rebooting automatically in 60 seconds (cancel: shutdown /a)." -ForegroundColor Yellow
                 Write-Host "  The setup continues by itself after you sign in, no prompts." -ForegroundColor Yellow
                 & shutdown.exe /r /t 60 /c "PCSetup: reboot to finish WSL/Ubuntu. The setup resumes after sign-in."

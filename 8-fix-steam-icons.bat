@@ -24,22 +24,24 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Fixing Steam shortcut icons..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Steam moved to Scoop, so 'C:\Program Files (x86)\Steam' no longer exists on a fresh
->>"%SCRIPT%" echo # machine. The old code hardcoded it and created an empty 'steam\games' folder there
->>"%SCRIPT%" echo # that Steam never reads. Resolve the real install instead.
->>"%SCRIPT%" echo $steamRoot = $null
->>"%SCRIPT%" echo if (Get-Command scoop -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo     $p = ^& scoop prefix steam 2^>$null 6^>$null
->>"%SCRIPT%" echo     if ($LASTEXITCODE -eq 0 -and $p -and (Test-Path (Join-Path $p 'steam.exe'))) { $steamRoot = $p }
->>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Steam comes from its real installer (6-setup-games.bat, winget Valve.Steam), no longer Scoop. Resolved
+>>"%SCRIPT%" echo # the way Valve records it: this account's SteamPath (HKCU, written once Steam has run for it, with
+>>"%SCRIPT%" echo # forward slashes), then the installer's InstallPath (HKLM, every account - on this PC HKCU was empty
+>>"%SCRIPT%" echo # while HKLM held C:\Program Files (x86)\Steam), then the default folder. Each must hold steam.exe.
+>>"%SCRIPT%" echo $steamCandidates = @(
+>>"%SCRIPT%" echo     [string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name SteamPath -ErrorAction SilentlyContinue).SteamPath,
+>>"%SCRIPT%" echo     [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' -Name InstallPath -ErrorAction SilentlyContinue).InstallPath,
+>>"%SCRIPT%" echo     "${env:ProgramFiles(x86)}\Steam"
+>>"%SCRIPT%" echo )
+>>"%SCRIPT%" echo $steamRoot = $steamCandidates ^| Where-Object { $_ } ^| ForEach-Object { $_ -replace '/', '\' } ^| Where-Object { Test-Path -LiteralPath (Join-Path $_ 'steam.exe') } ^| Select-Object -First 1
 >>"%SCRIPT%" echo if (-not $steamRoot) {
->>"%SCRIPT%" echo     $steamRoot = @("${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam") ^| Where-Object { Test-Path (Join-Path $_ 'steam.exe') } ^| Select-Object -First 1
+>>"%SCRIPT%" echo     # Steam belongs to 6-setup-games.bat; this script does not install it, it says so. In the CI container
+>>"%SCRIPT%" echo     # script 6 does not run (game launchers do not install headless), so there it is expected.
+>>"%SCRIPT%" echo     if ($env:PCSETUP_CI -eq '1') { Write-Host "Steam is not installed (CI: script 6 does not run here); nothing to fix." -ForegroundColor Yellow; exit 0 }
+>>"%SCRIPT%" echo     Write-Host "Steam is not installed - run 6-setup-games.bat; Steam shortcut icons were NOT checked." -ForegroundColor Red
+>>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo if (-not $steamRoot) {
->>"%SCRIPT%" echo     $reg = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -Name SteamPath -ErrorAction SilentlyContinue).SteamPath
->>"%SCRIPT%" echo     if ($reg -and (Test-Path $reg)) { $steamRoot = $reg }
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo if (-not $steamRoot) { Write-Host "Steam is not installed; nothing to fix." -ForegroundColor Yellow; exit 0 }
+>>"%SCRIPT%" echo $steamRoot = (Get-Item -LiteralPath $steamRoot).FullName
 >>"%SCRIPT%" echo Write-Host "Steam: $steamRoot" -ForegroundColor Cyan
 >>"%SCRIPT%" echo $gamesDir = Join-Path $steamRoot 'steam\games'
 >>"%SCRIPT%" echo if (-not (Test-Path $gamesDir)) { New-Item -ItemType Directory -Path $gamesDir -Force ^| Out-Null }

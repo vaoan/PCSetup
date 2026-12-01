@@ -81,7 +81,7 @@ $sshTunnelId = "8dffdb51-77cc-43ca-8dc8-8a0c720607a5"
 $sshTunnelName = "ssh-tunnel"
 $sshHostname = "pc.ffxiv.be"
 
-# Step 1: Check/Install cloudflared
+# Step 1: Check cloudflared (owned by 2-setup-windows.bat)
 Write-Host "[1/6] Checking cloudflared..." -ForegroundColor Yellow
 
 # MUST use official MSI path (not Chocolatey) for Smart App Control compatibility
@@ -108,32 +108,19 @@ function Invoke-CloudflaredCommand {
     }
 }
 
-if (Test-Path $cloudflaredPath) {
-    $cfVersionResult = Invoke-CloudflaredCommand -Arguments @('--version')
-    Write-Host "  OK Cloudflared: $($cfVersionResult.Output.Trim())" -ForegroundColor Green
-} else {
-    Write-Host "  Cloudflared not found, installing from official MSI..." -ForegroundColor Yellow
-    Write-Host "  (Using official MSI for Smart App Control compatibility)" -ForegroundColor Gray
-
-    $msiUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.msi'
-    $msiPath = "$env:TEMP\cloudflared.msi"
-
-    Write-Host "  Downloading..." -ForegroundColor Gray
-    Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath
-
-    Write-Host "  Installing..." -ForegroundColor Gray
-    Start-Process msiexec.exe -ArgumentList '/i', $msiPath, '/quiet', '/norestart' -Wait
-
-    Remove-Item $msiPath -Force -ErrorAction SilentlyContinue
-
-    if (Test-Path $cloudflaredPath) {
-        $cfVersionResult = Invoke-CloudflaredCommand -Arguments @('--version')
-        Write-Host "  OK Cloudflared installed: $($cfVersionResult.Output.Trim())" -ForegroundColor Green
-    } else {
-        Write-Host "  X Failed to install cloudflared" -ForegroundColor Red
-        exit 1
-    }
+# Checked, never installed here: 2-setup-windows.bat owns cloudflared (winget Cloudflare.cloudflared,
+# the official MSI, which lands at exactly this path - tunnel-supervisor.ps1 runs it from there).
+if (-not (Test-Path -LiteralPath $cloudflaredPath)) {
+    Write-Host "  X cloudflared is not installed at $cloudflaredPath." -ForegroundColor Red
+    Write-Host "    It is installed by 2-setup-windows.bat (winget Cloudflare.cloudflared) - run that first." -ForegroundColor Red
+    exit 1
 }
+$cfVersionResult = Invoke-CloudflaredCommand -Arguments @('--version')
+if ($cfVersionResult.ExitCode -ne 0 -or $cfVersionResult.Output -notmatch 'version') {
+    Write-Host "  X cloudflared at $cloudflaredPath does not run (exit $($cfVersionResult.ExitCode)) - reinstall it with 2-setup-windows.bat." -ForegroundColor Red
+    exit 1
+}
+Write-Host "  OK Cloudflared: $($cfVersionResult.Output.Trim())" -ForegroundColor Green
 
 # Step 2: Install OpenSSH Server
 Write-Host ""

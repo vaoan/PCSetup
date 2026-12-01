@@ -123,6 +123,7 @@ function Show-Plan([string]$Drive, [string]$Action) {
     }
     Write-Host ''
     Write-Host 'Then:' -ForegroundColor Cyan
+    Write-Host "  - $base is made private: only you, SYSTEM and Administrators can open it (other accounts cannot)."
     Write-Host '  - Windows is told the new locations (User Shell Folders / Shell Folders in the registry).'
     Write-Host "  - PCSETUP_DOCUMENTS is set to $base\Documents (the FFXIV and PCSetup shortcuts use it)."
     Write-Host '  - Explorer restarts once so the desktop shows the new folders.'

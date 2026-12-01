@@ -6,7 +6,7 @@
 #   vaoan/XIVLauncher  -> <Documents>\Juegos\FFXIV\Profiles\Me\XIVLauncher   (Me's roaming path)
 #   vaoan/XIVProfiles  -> <Documents>\Juegos\FFXIV\XIVProfiles                (profile manager)
 #   vaoan/FFXIVConfig  -> <Documents>\My Games\FINAL FANTASY XIV - A Realm Reborn
-#   vaoan/MINION       -> C:\MINION
+#   vaoan/MINION       -> C:\MINION   (made private: SYSTEM + Administrators + this account only)
 #   vaoan/ffxiv-secrets -> <Documents>\Juegos\FFXIV\Secrets                   (keys + plugin repo list)
 #
 # Then the plugin repositories (phase "plugins"): Secrets\sync-secrets.mjs rebuilds Juegos\FFXIV\.secrets
@@ -371,6 +371,81 @@ function Restore-DalamudPlugins {
     foreach ($f in $failed) { Write-Host "    failed: $f" -ForegroundColor Red; $null = $failures.Add("plugin $(($f -split ' ')[0])") }
 }
 
+# Privacy. C:\MINION sits at the drive root, where C:\ hands Authenticated Users Modify and Users Read
+# to everything created below it: every account on the PC could read (and change) it. It gets the
+# same protected ACL 5-move-profile-folders.bat gives the profile base: SYSTEM, Administrators and
+# this account, full control, inherited by everything inside, nothing inherited from C:\. SIDs, never
+# names (localized). Setting it on the folder makes Windows re-apply inheritance to every file below.
+$script:PrivateSids = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+# OWNER RIGHTS / CREATOR OWNER only ever reach the owner.
+$script:OwnerSids = @('S-1-3-4', 'S-1-3-0')
+# Everyone, Authenticated Users, Users, Interactive, Anonymous, Local, Guests.
+$script:BroadSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4', 'S-1-5-7', 'S-1-2-0', 'S-1-5-32-546')
+
+function Get-PrivateFolderProblem {
+    # What keeps $Path from being private, as text (nothing = private). Collect with @(...).
+    param([string]$Path)
+    try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { return "cannot read the ACL of $Path" }
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected) { "$Path still inherits from its parent" }
+    foreach ($r in $rules) {
+        $sid = $r.IdentityReference.Value
+        if ($r.AccessControlType -eq 'Allow' -and $script:PrivateSids -notcontains $sid -and $script:OwnerSids -notcontains $sid) { "$Path grants $sid" }
+    }
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    foreach ($sid in $script:PrivateSids) {
+        $ok = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and (($_.FileSystemRights -band $full) -eq $full) -and (([int]$_.InheritanceFlags -band 3) -eq 3) -and ([int]$_.PropagationFlags -eq 0) })
+        if ($ok.Count -eq 0) { "$Path gives $sid no full control inherited by files and subfolders" }
+    }
+}
+
+function Set-PrivateFolder {
+    # Check -> act -> verify. Records a failure under $Name when the folder does not end up private.
+    param([string]$Path, [string]$Name)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if (@(Get-PrivateFolderProblem $Path).Count -eq 0) { Write-Host "  $Path is private" -ForegroundColor Green; return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $sec = New-Object System.Security.AccessControl.DirectorySecurity
+        $sec.SetAccessRuleProtection($true, $false)
+        foreach ($sid in $script:PrivateSids) {
+            $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), [Security.AccessControl.FileSystemRights]::FullControl, 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        }
+        # Only the DACL is written; the owner stays as it is.
+        [IO.Directory]::SetAccessControl($Path, $sec)
+    }
+    catch { Write-Host "  setting the ACL on $Path failed: $($_.Exception.Message)" -ForegroundColor Red }
+    $left = @(Get-PrivateFolderProblem $Path)
+    if ($left.Count -eq 0) { Write-Host ("  {0} made private (SYSTEM, Administrators, {1}) in {2:N0} s" -f $Path, $env:USERNAME, $sw.Elapsed.TotalSeconds) -ForegroundColor Green }
+    else { foreach ($p in $left) { Write-Host "  $p" -ForegroundColor Red }; $null = $failures.Add("$Name (not private)") }
+}
+
+function Confirm-InheritsPrivacy {
+    # A destination under Documents must take its ACL from the (private) Documents, which belongs to
+    # 5-move-profile-folders.bat: a protected ACL is switched back to inheriting (its explicit entries
+    # are kept) and explicit broad entries are removed. Broad entries that come FROM Documents are
+    # script 5's to fix, so they are a failure that points there.
+    param([string]$Path, [string]$Name)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $changed = $false
+        if ($acl.AreAccessRulesProtected) { $acl.SetAccessRuleProtection($false, $true); $changed = $true }
+        foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+            if ($script:BroadSids -contains $r.IdentityReference.Value) { $acl.RemoveAccessRuleSpecific($r); $changed = $true }
+        }
+        if ($changed) { [IO.Directory]::SetAccessControl($Path, $acl); Write-Host "  $Path now inherits from Documents" -ForegroundColor Yellow }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    }
+    catch { Write-Host "  cannot check the ACL of ${Path}: $($_.Exception.Message)" -ForegroundColor Red; $null = $failures.Add("$Name (ACL unreadable)"); return }
+    $broad = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' -and $script:BroadSids -contains $_.IdentityReference.Value })
+    if ($acl.AreAccessRulesProtected) { Write-Host "  $Path still does not inherit from Documents" -ForegroundColor Red; $null = $failures.Add("$Name (ACL)") }
+    elseif ($broad.Count -gt 0) {
+        Write-Host "  $Path is readable by other accounts ($(@($broad | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique) -join ', ')), inherited from Documents - run 5-move-profile-folders.bat, which makes the profile private" -ForegroundColor Red
+        $null = $failures.Add("$Name (Documents not private: run 5-move-profile-folders.bat)")
+    }
+}
+
 $failures = New-Object System.Collections.ArrayList
 try {
     foreach ($r in $repos) {
@@ -420,6 +495,14 @@ try {
         else {
             Write-Host ("  OK in {0} s ({1:N2} GB)" -f $secs, ((Get-ChildItem -LiteralPath $dest -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB)) -ForegroundColor Green
         }
+    }
+    # Privacy of what was restored: C:\MINION gets its own private ACL (nothing above it is private),
+    # the Documents destinations inherit from the private profile.
+    Write-Host ""
+    Write-Host "== privacy of the restored folders" -ForegroundColor Cyan
+    foreach ($r in $repos) {
+        if ($r.Dest -like "$($docs.TrimEnd('\'))\*") { Confirm-InheritsPrivacy -Path $r.Dest -Name $r.Name }
+        else { Set-PrivateFolder -Path $r.Dest -Name $r.Name }
     }
     if ($doPlugins) { Restore-PluginRepos; Restore-DalamudPlugins }
 }

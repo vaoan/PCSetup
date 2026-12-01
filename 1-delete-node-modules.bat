@@ -1,4 +1,5 @@
 @echo off
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
@@ -19,7 +20,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
 >"%SCRIPT%" echo if (Test-Path -LiteralPath "%~dp0sources\start-log.ps1") { . "%~dp0sources\start-log.ps1" }
 >>"%SCRIPT%" echo # PATH as a fresh logon sees it (run-all.bat's one cmd process predates step 0's installs):
->>"%SCRIPT%" echo # without it a fresh machine's pnpm (from step 0's nvm) read as "not installed" here.
+>>"%SCRIPT%" echo # without it a pnpm installed in this run (3-setup-node.bat, into C:\ProgramData\npm) reads as missing.
 >>"%SCRIPT%" echo $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
 >>"%SCRIPT%" echo $skip = @(%SKIP_DRIVES%)
 >>"%SCRIPT%" echo $excludePaths = @(
@@ -69,8 +70,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # node_modules//.pnpm folders are only hardlinks into it), so deleting node_modules
 >>"%SCRIPT%" echo # reclaims almost nothing until the store is pruned as well.
 >>"%SCRIPT%" echo Write-Host ""
->>"%SCRIPT%" echo # On PATH is not the same as working: nvm 2.x ships a pnpm.exe shim that answers
->>"%SCRIPT%" echo # "error: CommandNotFound" until pnpm is installed into the active Node version.
+>>"%SCRIPT%" echo # On PATH is not the same as working (an old nvm 2.x pnpm.exe shim answered with
+>>"%SCRIPT%" echo # CommandNotFound), so pnpm has to run. On a fresh machine script 3 installs it after this one.
 >>"%SCRIPT%" echo $pnpmWorks = $false
 >>"%SCRIPT%" echo if (Get-Command pnpm -ErrorAction SilentlyContinue) { ^& cmd.exe /c "pnpm --version >nul 2>&1"; $pnpmWorks = ($LASTEXITCODE -eq 0) }
 >>"%SCRIPT%" echo if (-not $pnpmWorks) {
@@ -120,6 +121,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Done!" -ForegroundColor Green
+
+:: Test hook: write the PowerShell file and stop (parse it under 5.1 without deleting anything).
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated %SCRIPT%
+    endlocal & exit /b 0
+)
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "NM_EXIT=%errorlevel%"

@@ -32,6 +32,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # One-line live status for long native commands (installers, npm). Shared with
 >>"%SCRIPT%" echo # sources\init-prereqs.ps1 - see sources\status-line.ps1.
 >>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
+>>"%SCRIPT%" echo # Invoke-UserUninstall: removes a per-user copy with this elevated process's own rights (no UAC prompt).
+>>"%SCRIPT%" echo . "%~dp0sources\winget-scope.ps1"
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host "Installing game-related applications..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Write-Host ""
@@ -83,7 +85,15 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     @{ Id = 'EpicGames.EpicGamesLauncher'; Name = 'Epic Games Launcher'; Scoop = 'epic-games-launcher' },
 >>"%SCRIPT%" echo     @{ Id = 'PrismLauncher.PrismLauncher'; Name = 'Prism Launcher';      Scoop = 'prismlauncher' }
 >>"%SCRIPT%" echo )
+>>"%SCRIPT%" echo # Prism Launcher stays per-user (%%LOCALAPPDATA%%\Programs\PrismLauncher): its winget manifest has no
+>>"%SCRIPT%" echo # machine-scope installer ("winget show --id PrismLauncher.PrismLauncher --scope machine" = "No
+>>"%SCRIPT%" echo # applicable installer found", checked 2026-12-01). Same for XIVLauncher below (Squirrel, per-user only).
 >>"%SCRIPT%" echo foreach ($entry in $gameApps) { Install-WingetApp $entry.Id $entry.Name }
+>>"%SCRIPT%" echo # Scripts 8 and 10 find Steam through HKLM\SOFTWARE\WOW6432Node\Valve\Steam InstallPath, so that is
+>>"%SCRIPT%" echo # what this script promises: the key exists and steam.exe is really there.
+>>"%SCRIPT%" echo $steamDir = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' -Name InstallPath -ErrorAction SilentlyContinue).InstallPath
+>>"%SCRIPT%" echo if ($steamDir -and (Test-Path -LiteralPath (Join-Path $steamDir 'steam.exe'))) { Write-Host "Steam verified: $steamDir\steam.exe (HKLM InstallPath)" -ForegroundColor Green }
+>>"%SCRIPT%" echo else { Write-Host "Steam FAILED: HKLM\SOFTWARE\WOW6432Node\Valve\Steam InstallPath does not lead to steam.exe ('$steamDir'); scripts 8 and 10 rely on it." -ForegroundColor Red; $null = $failures.Add('Steam (HKLM InstallPath)') }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Retire the old portable Scoop copies once the installed version verified (persist data kept:
 >>"%SCRIPT%" echo # "scoop uninstall" without -p). Games in a Steam library on another drive are untouched; add the
@@ -97,7 +107,48 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # Repoint pins and shortcuts left aiming at a removed Scoop copy (warns only).
 >>"%SCRIPT%" echo $null = Repair-ScoopShortcuts
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo Install-WingetApp "Overwolf.CurseForge" "CurseForge"
+>>"%SCRIPT%" echo # CurseForge: for every account (winget --scope machine; the manifest has a machine installer). Its
+>>"%SCRIPT%" echo # default is a per-user electron-builder install in %%LOCALAPPDATA%%\Programs\CurseForge, which winget
+>>"%SCRIPT%" echo # also calls "installed", so detection is by scope: the HKLM uninstall entry and its exe. A per-user
+>>"%SCRIPT%" echo # copy is uninstalled first (winget would otherwise treat the machine install as already done);
+>>"%SCRIPT%" echo # its settings in %%APPDATA%%\CurseForge stay.
+>>"%SCRIPT%" echo function Get-CurseForgeExe([ValidateSet('Machine', 'User')][string]$Scope) {
+>>"%SCRIPT%" echo     $keys = if ($Scope -eq 'Machine') { @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') } else { @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') }
+>>"%SCRIPT%" echo     $dirs = @()
+>>"%SCRIPT%" echo     foreach ($e in @(Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue ^| Where-Object { $_.DisplayName -like 'CurseForge*' })) {
+>>"%SCRIPT%" echo         if ($e.InstallLocation) { $dirs += $e.InstallLocation.Trim('"') }
+>>"%SCRIPT%" echo         $u = [string]$e.UninstallString
+>>"%SCRIPT%" echo         if ($u.StartsWith('"') -and $u.IndexOf('"', 1) -gt 1) { $dirs += (Split-Path -Parent $u.Substring(1, $u.IndexOf('"', 1) - 1)) }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     $dirs += $(if ($Scope -eq 'Machine') { "$env:ProgramFiles\CurseForge" } else { "$env:LOCALAPPDATA\Programs\CurseForge" })
+>>"%SCRIPT%" echo     foreach ($d in $dirs) { $exe = Join-Path $d 'CurseForge.exe'; if (Test-Path -LiteralPath $exe) { return $exe } }
+>>"%SCRIPT%" echo     return $null
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo function Remove-CurseForgeUserCopy {
+>>"%SCRIPT%" echo     $userExe = Get-CurseForgeExe -Scope User
+>>"%SCRIPT%" echo     if (-not $userExe) { return $true }
+>>"%SCRIPT%" echo     $userDir = Split-Path -Parent $userExe
+>>"%SCRIPT%" echo     Write-Host "Removing the per-user CurseForge in $userDir (settings in %%APPDATA%%\CurseForge are kept)..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     # Only processes running from that folder are closed.
+>>"%SCRIPT%" echo     Get-Process -ErrorAction SilentlyContinue ^| Where-Object { $_.Path -and $_.Path.StartsWith($userDir + '\', [StringComparison]::OrdinalIgnoreCase) } ^| Stop-Process -Force -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo     Start-Sleep -Seconds 2
+>>"%SCRIPT%" echo     # Not "winget uninstall --scope user": winget refuses it elevated, and run unelevated an
+>>"%SCRIPT%" echo     # uninstaller can raise a UAC prompt. The app's own silent uninstaller, started from here.
+>>"%SCRIPT%" echo     foreach ($e in @(Get-UserUninstallEntries -DisplayName 'CurseForge')) { $null = Invoke-UserUninstall $e }
+>>"%SCRIPT%" echo     return (Wait-InstalledCheck { -not (Get-CurseForgeExe -Scope User) } 60)
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if (Get-CurseForgeExe -Scope Machine) { Write-Host "CurseForge already installed for all users ($(Get-CurseForgeExe -Scope Machine)), skipping..." -ForegroundColor Yellow }
+>>"%SCRIPT%" echo elseif (-not $wingetReady) { Write-Host "CurseForge FAILED: winget is missing." -ForegroundColor Red; $null = $failures.Add('CurseForge') }
+>>"%SCRIPT%" echo elseif (-not (Remove-CurseForgeUserCopy)) { Write-Host "CurseForge FAILED: the per-user copy could not be removed, so the all-users install was not attempted." -ForegroundColor Red; $null = $failures.Add('CurseForge (per-user copy)') }
+>>"%SCRIPT%" echo else {
+>>"%SCRIPT%" echo     Write-Host "Installing CurseForge for all users via winget..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     $null = Invoke-CommandWithStatus -Label "Installing CurseForge (winget, all users)" -FilePath winget.exe -ArgumentList "install", "--id", "Overwolf.CurseForge", "-e", "--scope", "machine", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"
+>>"%SCRIPT%" echo     if (Wait-InstalledCheck { [bool](Get-CurseForgeExe -Scope Machine) }) { Write-Host "CurseForge installed for all users: $(Get-CurseForgeExe -Scope Machine)" -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "CurseForge FAILED to install for all users." -ForegroundColor Red; $null = $failures.Add('CurseForge') }
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # A per-user copy next to a verified all-users one (installed by hand later) is retired too.
+>>"%SCRIPT%" echo if ((Get-CurseForgeExe -Scope Machine) -and (Get-CurseForgeExe -Scope User)) { if (-not (Remove-CurseForgeUserCopy)) { Write-Host "The per-user CurseForge could not be removed." -ForegroundColor Red; $null = $failures.Add('CurseForge (per-user copy)') } }
+>>"%SCRIPT%" echo # XIVLauncher stays per-user (Squirrel in %%LOCALAPPDATA%%\XIVLauncher): no machine-scope installer exists.
 >>"%SCRIPT%" echo Install-WingetApp "goatcorp.XIVLauncher" "XIVLauncher"
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # NCSOFT's PURPLE launcher (purple.plaync.com/download). Installed by winget (Nullsoft, so
@@ -121,16 +172,15 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     else { Write-Host "PURPLE (NCSOFT) FAILED to install." -ForegroundColor Red; $null = $failures.Add("PURPLE (NCSOFT)") }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # FFXIV TexTools (Modding Tool) - not on any package manager
->>"%SCRIPT%" echo # The installer (back since v3.1.1.7) puts it in Program Files\FFXIV TexTools\FFXIV_TexTools; the zip
->>"%SCRIPT%" echo # fallback in %%LOCALAPPDATA%%\TexTools. Checking only the zip path called a good install FAILED.
->>"%SCRIPT%" echo $ttPath = "$env:LOCALAPPDATA\TexTools"
->>"%SCRIPT%" echo # Install_TexTools.exe (back as a release asset since v3.1.1.7) installs to
->>"%SCRIPT%" echo # "C:\Program Files\FFXIV TexTools\FFXIV_TexTools\", not to the zip folder below. Checking only
->>"%SCRIPT%" echo # the zip folder reported a good install as FAILED and reinstalled it on every run.
+>>"%SCRIPT%" echo # FFXIV TexTools (Modding Tool) - not on any package manager. Install_TexTools.exe (a release asset
+>>"%SCRIPT%" echo # again since v3.1.1.7) installs for every account into Program Files\FFXIV TexTools\FFXIV_TexTools.
+>>"%SCRIPT%" echo # The release zip is a portable per-user copy and is NOT a fallback any more: a release without the
+>>"%SCRIPT%" echo # installer, or an installer that does not verify, is a recorded failure. A zip copy left in
+>>"%SCRIPT%" echo # %%LOCALAPPDATA%%\TexTools by older runs does not count as installed (it is named, not deleted).
+>>"%SCRIPT%" echo $ttPortable = "$env:LOCALAPPDATA\TexTools"
 >>"%SCRIPT%" echo function Get-TexToolsExe {
->>"%SCRIPT%" echo     $dirs = @($ttPath, "$env:ProgramFiles\FFXIV TexTools\FFXIV_TexTools")
->>"%SCRIPT%" echo     foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+>>"%SCRIPT%" echo     $dirs = @("$env:ProgramFiles\FFXIV TexTools\FFXIV_TexTools")
+>>"%SCRIPT%" echo     foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
 >>"%SCRIPT%" echo         foreach ($e in @(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue ^| Where-Object { $_.DisplayName -like '*TexTools*' -and $_.InstallLocation })) { $loc = $e.InstallLocation.Trim('"'); $dirs += $loc; $dirs += (Join-Path $loc 'FFXIV_TexTools') }
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo     foreach ($d in $dirs) { $exe = Join-Path $d 'FFXIV_TexTools.exe'; if (Test-Path -LiteralPath $exe) { return $exe } }
@@ -139,29 +189,36 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if (Get-TexToolsExe) { Write-Host "TexTools already installed ($(Get-TexToolsExe)), skipping..." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo else {
 >>"%SCRIPT%" echo     Write-Host "Installing TexTools..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     $ttFile = Join-Path $env:TEMP 'Install_TexTools.exe'
 >>"%SCRIPT%" echo     try {
 >>"%SCRIPT%" echo         $ttRel = Invoke-RestMethod "https://api.github.com/repos/TexTools/FFXIV_TexTools_UI/releases/latest" -Headers @{ "User-Agent" = "PCSetup" }
->>"%SCRIPT%" echo         # Releases since v3.1.1.3b ship the portable zip only - the installer asset is gone,
->>"%SCRIPT%" echo         # so fall back to extracting the zip (it has no top-level folder) rather than
->>"%SCRIPT%" echo         # handing curl an empty URL.
->>"%SCRIPT%" echo         $ttInst = $ttRel.assets ^| Where-Object { $_.name -like "Install_TexTools*.exe" } ^| Select-Object -First 1
->>"%SCRIPT%" echo         if ($ttInst) {
->>"%SCRIPT%" echo             $ttFile = "$env:TEMP\Install_TexTools.exe"
->>"%SCRIPT%" echo             curl.exe -L --progress-bar -o $ttFile $ttInst.browser_download_url
->>"%SCRIPT%" echo             $null = Invoke-CommandWithStatus -Label "Installing TexTools" -FilePath $ttFile -ArgumentList "/S"
->>"%SCRIPT%" echo         } else {
->>"%SCRIPT%" echo             $ttZipAsset = $ttRel.assets ^| Where-Object { $_.name -like "*.zip" } ^| Select-Object -First 1
->>"%SCRIPT%" echo             if (-not $ttZipAsset) { throw "No TexTools installer or zip asset in release $($ttRel.tag_name)" }
->>"%SCRIPT%" echo             $ttZip = "$env:TEMP\FFXIV_TexTools.zip"
->>"%SCRIPT%" echo             curl.exe -L --progress-bar -o $ttZip $ttZipAsset.browser_download_url
->>"%SCRIPT%" echo             New-Item -ItemType Directory -Path $ttPath -Force ^| Out-Null
->>"%SCRIPT%" echo             Expand-Archive -Path $ttZip -DestinationPath $ttPath -Force
->>"%SCRIPT%" echo             Remove-Item $ttZip -Force -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo         $ttInst = @($ttRel.assets ^| Where-Object { $_.name -like 'Install_TexTools*.exe' }) ^| Select-Object -First 1
+>>"%SCRIPT%" echo         if (-not $ttInst) { throw "release $($ttRel.tag_name) has no Install_TexTools.exe (the portable zip is not used)" }
+>>"%SCRIPT%" echo         Remove-Item -LiteralPath $ttFile -Force -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo         curl.exe -L --fail --retry 3 --progress-bar -o $ttFile $ttInst.browser_download_url
+>>"%SCRIPT%" echo         if (-not (Test-Path -LiteralPath $ttFile)) { throw "the download failed (curl exit $LASTEXITCODE)" }
+>>"%SCRIPT%" echo         # Verify before running it elevated. The TexTools binaries are signed with a self-signed
+>>"%SCRIPT%" echo         # certificate (CN=FFXIV_Textools; Windows says UnknownError, checked 2026-12-01 on the installed
+>>"%SCRIPT%" echo         # copy), so a trusted Authenticode signature cannot be required. A Valid one is accepted; otherwise
+>>"%SCRIPT%" echo         # the file must match the SHA-256 digest and size GitHub publishes for the release asset.
+>>"%SCRIPT%" echo         $ttSig = Get-AuthenticodeSignature -LiteralPath $ttFile
+>>"%SCRIPT%" echo         if ($ttSig.Status -eq 'Valid') { Write-Host "  installer signature valid: $($ttSig.SignerCertificate.Subject)" -ForegroundColor DarkGray }
+>>"%SCRIPT%" echo         else {
+>>"%SCRIPT%" echo             $ttDigest = [string]$ttInst.digest
+>>"%SCRIPT%" echo             if (-not $ttDigest.StartsWith('sha256:') -or $ttDigest.Length -ne 71) { throw "the installer has no trusted signature ($($ttSig.Status)) and GitHub publishes no SHA-256 digest for it; not run" }
+>>"%SCRIPT%" echo             $ttLen = (Get-Item -LiteralPath $ttFile).Length
+>>"%SCRIPT%" echo             if ($ttLen -ne [int64]$ttInst.size) { throw "the installer is $ttLen bytes, the release says $($ttInst.size); not run" }
+>>"%SCRIPT%" echo             $ttHash = (Get-FileHash -LiteralPath $ttFile -Algorithm SHA256).Hash
+>>"%SCRIPT%" echo             if ($ttHash -ine $ttDigest.Substring(7)) { throw "the installer does not match the release digest ($ttHash); not run" }
+>>"%SCRIPT%" echo             Write-Host "  installer matches the release's SHA-256 digest (no trusted signature: $($ttSig.Status))" -ForegroundColor DarkGray
 >>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo     } catch { Write-Host "TexTools install error: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo         $null = Invoke-CommandWithStatus -Label "Installing TexTools" -FilePath $ttFile -ArgumentList "/S"
+>>"%SCRIPT%" echo     } catch { Write-Host "TexTools: $($_.Exception.Message)" -ForegroundColor Red }
+>>"%SCRIPT%" echo     finally { Remove-Item -LiteralPath $ttFile -Force -ErrorAction SilentlyContinue }
 >>"%SCRIPT%" echo     if (Wait-InstalledCheck { [bool](Get-TexToolsExe) } 30) { Write-Host "TexTools installed: $(Get-TexToolsExe)" -ForegroundColor Green }
 >>"%SCRIPT%" echo     else { Write-Host "TexTools FAILED to install." -ForegroundColor Red; $null = $failures.Add("TexTools") }
 >>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath (Join-Path $ttPortable 'FFXIV_TexTools.exe')) { Write-Host "Note: an old portable TexTools copy is still in $ttPortable (not used, not deleted); remove it once the installed one works." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # FFLogs Uploader - not on any package manager. Its electron-builder installer lands in
 >>"%SCRIPT%" echo # "Programs\FF Logs Uploader"; checking only the old paths re-downloaded 178 MB every run.
@@ -182,9 +239,18 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         $ffAsset = $ffRel.assets ^| Where-Object { $_.name -like "*.exe" } ^| Select-Object -First 1
 >>"%SCRIPT%" echo         if (-not $ffAsset) { throw "No FFLogs installer asset in release $($ffRel.tag_name)" }
 >>"%SCRIPT%" echo         $ffFile = "$env:TEMP\FFLogs-Setup.exe"
->>"%SCRIPT%" echo         curl.exe -L --progress-bar -o $ffFile $ffAsset.browser_download_url
+>>"%SCRIPT%" echo         Remove-Item -LiteralPath $ffFile -Force -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo         curl.exe -L --fail --retry 3 --progress-bar -o $ffFile $ffAsset.browser_download_url
+>>"%SCRIPT%" echo         if (-not (Test-Path -LiteralPath $ffFile)) { throw "the download failed (curl exit $LASTEXITCODE)" }
+>>"%SCRIPT%" echo         # Signed by the publisher (Irksome and Strange, LLC - checked 2026-12-01 on the installed copy):
+>>"%SCRIPT%" echo         # anything else is not run.
+>>"%SCRIPT%" echo         $ffSig = Get-AuthenticodeSignature -LiteralPath $ffFile
+>>"%SCRIPT%" echo         if ($ffSig.Status -ne 'Valid' -or [string]$ffSig.SignerCertificate.Subject -notlike '*Irksome and Strange*') { throw "the installer is not signed by Irksome and Strange, LLC ($($ffSig.Status), $($ffSig.SignerCertificate.Subject)); not run" }
+>>"%SCRIPT%" echo         # Per-user on purpose (the one exception to all-users here): the electron-builder installer
+>>"%SCRIPT%" echo         # offers no machine-wide mode and updates itself in %%LOCALAPPDATA%%\Programs\FF Logs Uploader.
 >>"%SCRIPT%" echo         $null = Invoke-CommandWithStatus -Label "Installing FFLogs Uploader" -FilePath $ffFile -ArgumentList "/S"
->>"%SCRIPT%" echo     } catch { Write-Host "FFLogs install error: $($_.Exception.Message)" -ForegroundColor Yellow }
+>>"%SCRIPT%" echo     } catch { Write-Host "FFLogs: $($_.Exception.Message)" -ForegroundColor Red }
+>>"%SCRIPT%" echo     finally { Remove-Item -LiteralPath "$env:TEMP\FFLogs-Setup.exe" -Force -ErrorAction SilentlyContinue }
 >>"%SCRIPT%" echo     if (Wait-InstalledCheck { [bool](Get-FFLogsExe) } 60) { Write-Host "FFLogs Uploader installed: $(Get-FFLogsExe)" -ForegroundColor Green }
 >>"%SCRIPT%" echo     else { Write-Host "FFLogs Uploader FAILED to install." -ForegroundColor Red; $null = $failures.Add("FFLogs Uploader") }
 >>"%SCRIPT%" echo }

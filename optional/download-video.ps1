@@ -1,7 +1,7 @@
 # download-video.ps1
 # One clipboard-driven downloader for Twitch VODs, YouTube videos, Instagram reels/posts, X (Twitter) posts and TikTok videos.
 # Reads the link from the clipboard, detects the site, installs only the tools that site needs
-# (scoop itself included, so it works on a freshly formatted PC), downloads into the Videos
+# (for every account: winget --scope machine / scoop install -g; winget and Scoop come from step 0), downloads into the Videos
 # folder (Pictures for Instagram photo posts), shows progress in the window, opens Explorer on
 # the finished file, and reports failures in a message box. Launched by download-video.bat.
 # Twitch/YouTube names end in a quality tag ([1080p60]); an earlier download of the same video at a
@@ -585,69 +585,92 @@ function Finish([string]$Path, [string]$Summary) {
     exit 0
 }
 
-# ============================================================================ scoop bootstrap
-$scoopDir   = Join-Path $env:USERPROFILE 'scoop'
-$scoopShims = Join-Path $scoopDir 'shims'
+# ============================================================================ tools (all users)
+# The tools are installed for every account, never per user, and never bootstrapped here:
+#   yt-dlp, ffmpeg (+ ffprobe), deno, gallery-dl  winget --scope machine (portable packages: the files go
+#                                                 to Program Files\WinGet\Packages, the commands to
+#                                                 Program Files\WinGet\Links, which is on the machine PATH)
+#   TwitchDownloaderCLI                           scoop install -g (no winget package; C:\ProgramData\scoop)
+# winget and Scoop themselves come from 0-init-prereqs.bat; when one is missing this script says so
+# and stops instead of installing a package manager (it used to install Scoop and git on its own).
+# Old per-user Scoop copies of these tools (%USERPROFILE%\scoop\apps) are retired once the all-users
+# one runs: "scoop uninstall" without -g only ever touches the per-user install.
+$script:ToolSpec = @{
+    'yt-dlp'              = @{ Winget = 'yt-dlp.yt-dlp';   Scoop = 'yt-dlp';               VersionArg = '--version' }
+    'ffmpeg'              = @{ Winget = 'Gyan.FFmpeg';     Scoop = 'ffmpeg';               VersionArg = '-version' }
+    'ffprobe'             = @{ Winget = 'Gyan.FFmpeg';     Scoop = 'ffmpeg';               VersionArg = '-version' }
+    'deno'                = @{ Winget = 'DenoLand.Deno';   Scoop = 'deno';                 VersionArg = '--version' }
+    'gallery-dl'          = @{ Winget = 'mikf.gallery-dl'; Scoop = 'gallery-dl';           VersionArg = '--version' }
+    'TwitchDownloaderCLI' = @{ ScoopGlobal = 'twitchdownloader-cli'; Scoop = 'twitchdownloader-cli'; VersionArg = '--version' }
+}
+$script:UserScoopDir = Join-Path $env:USERPROFILE 'scoop'
 
-# Make sure scoop itself exists (freshly formatted PC: nothing is installed yet).
-# Mirrors sources\init-prereqs.ps1: download get.scoop.sh to a file, run it with -RunAsAdmin
-# because this script is elevated, then put the shims folder on PATH for this process.
-function Ensure-Scoop {
-    $scoopCmd = Join-Path $scoopShims 'scoop.ps1'
-    if ((Test-Path -LiteralPath $scoopCmd) -and ($env:Path -notlike "*$scoopShims*")) { $env:Path = "$scoopShims;$env:Path" }
-    if (Get-Command scoop -ErrorAction SilentlyContinue) { Write-Ok "scoop: $scoopShims"; return }
-
-    Write-Warn 'scoop (package manager) not found - installing it. This only happens on a fresh PC.'
-    if (Test-Path -LiteralPath $scoopDir) {
-        # A previous install died half-way; the installer refuses a non-empty folder. Move it aside, never delete.
-        $aside = "$scoopDir.broken-$(Get-Date -Format yyyyMMdd-HHmmss)"
-        Write-Warn "Found an incomplete scoop folder - moving it to $aside"
-        Move-Item -LiteralPath $scoopDir -Destination $aside
-    }
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-    $installer = Join-Path $env:TEMP 'scoop-install.ps1'
-    try {
-        Invoke-WebRequest -Uri 'https://get.scoop.sh' -OutFile $installer -UseBasicParsing -TimeoutSec 120
-    } catch { Fail "Could not download the scoop installer: $($_.Exception.Message)`n`nIs the internet connected?" }
-    if ((Get-Item -LiteralPath $installer).Length -lt 10KB) { Fail 'The scoop installer download is too small to be real (captive portal or blocked page?).' }
-
-    # The installer runs in Windows PowerShell 5.1 and needs Expand-Archive from
-    # Program Files\WindowsPowerShell\Modules. Hand it 5.1's stock module path explicitly so it
-    # works no matter what shell launched us (a PS7 PSModulePath hides the 5.1 Archive module).
-    $env:PSModulePath = (@(
-        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Modules'),
-        (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'),
-        (Join-Path $env:SystemRoot 'system32\WindowsPowerShell\v1.0\Modules')
-    ) -join ';')
-    Invoke-Native { & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -RunAsAdmin }
-
-    $env:Path = "$scoopShims;$env:Path"
-    if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { Fail "scoop did not install (no 'scoop' command after running the installer).`n`nSee the window output for the installer's message." }
-    Invoke-Native { & scoop config aria2-enabled false } | Out-Null
-    Write-Ok "scoop installed: $scoopShims"
-
-    # scoop needs git for bucket updates; install it now so later 'scoop update' calls work.
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Write-Warn 'git not found - installing it with scoop'
-        Invoke-Native { & scoop install git }
-        if (Get-Command git -ErrorAction SilentlyContinue) { Write-Ok 'git installed' } else { Write-Warn 'git still missing - scoop updates may fail later, continuing anyway' }
-    }
+# PATH as a fresh logon sees it (machine first), plus the two all-users command folders in case this
+# process started before they were created.
+function Update-ToolPath {
+    $extra = @((Join-Path $env:ProgramFiles 'WinGet\Links'), (Join-Path $env:ProgramData 'scoop\shims'))
+    $parts = @([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) + $extra
+    $env:Path = (@($parts | ForEach-Object { "$_" -split ';' } | Where-Object { $_ }) | Select-Object -Unique) -join ';'
 }
 
-# Resolve a scoop-installed command, installing it if missing (check -> act -> verify).
-function Resolve-ScoopTool([string]$Command, [string]$Package) {
-    $cmd = Get-Command $Command -ErrorAction SilentlyContinue
-    if ($cmd) { Write-Ok ("{0,-20}: {1}" -f $Command, $cmd.Source); return $cmd.Source }
-    $shim = Join-Path $scoopShims "$Command.exe"
-    if (Test-Path -LiteralPath $shim) { Write-Ok ("{0,-20}: {1}" -f $Command, $shim); return $shim }
+# The all-users copy of a command, or $null. A per-user Scoop shim does not count.
+function Find-MachineTool([string]$Command) {
+    foreach ($dir in @((Join-Path $env:ProgramFiles 'WinGet\Links'), (Join-Path $env:ProgramData 'scoop\shims'))) {
+        $exe = Join-Path $dir "$Command.exe"
+        if (Test-Path -LiteralPath $exe) { return $exe }
+    }
+    foreach ($c in @(Get-Command $Command -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        $src = $c.Source
+        if (-not $src) { continue }
+        if ($src.StartsWith($script:UserScoopDir + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($src.StartsWith($env:LOCALAPPDATA + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        return $src
+    }
+    return $null
+}
 
-    Write-Warn "$Command not found - installing '$Package' with scoop"
-    Invoke-Native { & scoop install $Package }
+# Retire the per-user Scoop copy of $Package once the all-users tool verified. Never fatal.
+function Remove-UserScoopTool([string]$Package) {
+    if (-not $Package -or -not (Test-Path -LiteralPath (Join-Path $script:UserScoopDir "apps\$Package\current"))) { return }
+    $scoop = Get-Command scoop -ErrorAction SilentlyContinue
+    if (-not $scoop) { Write-Warn "An old per-user copy of $Package is in $script:UserScoopDir\apps\$Package (scoop is missing, so it stays)."; return }
+    Write-Info "Removing the old per-user Scoop copy of $Package (the all-users one replaces it)..."
+    Invoke-Native { & scoop uninstall $Package }
+    if (Test-Path -LiteralPath (Join-Path $script:UserScoopDir "apps\$Package\current")) { Write-Warn "The per-user Scoop copy of $Package is still there (in use?); remove it later with: scoop uninstall $Package" }
+    else { Write-Ok "Old per-user $Package removed" }
+}
 
-    $cmd = Get-Command $Command -ErrorAction SilentlyContinue
-    if ($cmd) { Write-Ok ("{0,-20}: {1}" -f $Command, $cmd.Source); return $cmd.Source }
-    if (Test-Path -LiteralPath $shim) { Write-Ok ("{0,-20}: {1}" -f $Command, $shim); return $shim }
-    Fail "'$Package' did not install correctly ($Command still missing).`n`nTry running in a terminal: scoop install $Package"
+# Resolve a tool for every account (check -> act -> verify -> retire the per-user copy).
+# Verified by RUNNING it: the version output must carry a version number.
+function Resolve-Tool([string]$Command) {
+    $spec = $script:ToolSpec[$Command]
+    if (-not $spec) { Fail "Internal error: no install rule for '$Command'." }
+    Update-ToolPath
+    $exe = Find-MachineTool $Command
+    if (-not $exe) {
+        if ($spec.Winget) {
+            if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Fail "$Command is missing and winget (App Installer) is not available.`n`nwinget comes with Windows; on a fresh PC run 0-init-prereqs.bat first." }
+            Write-Warn "$Command not found - installing $($spec.Winget) for all users (winget)"
+            Invoke-Native { & winget install --id $spec.Winget -e --scope machine --silent --accept-package-agreements --accept-source-agreements --disable-interactivity }
+        }
+        else {
+            if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { Fail "$Command is missing and Scoop is not installed.`n`nScoop is installed by 0-init-prereqs.bat - run that first." }
+            Write-Warn "$Command not found - installing $($spec.ScoopGlobal) for all users (scoop install -g)"
+            Invoke-Native { & scoop install -g $spec.ScoopGlobal }
+        }
+        Update-ToolPath
+        $exe = Find-MachineTool $Command
+        if (-not $exe) {
+            $how = if ($spec.Winget) { "winget install --id $($spec.Winget) -e --scope machine" } else { "scoop install -g $($spec.ScoopGlobal)" }
+            Fail "$Command did not install for all users.`n`nTry in an elevated terminal: $how"
+        }
+    }
+    $verOut = @(Get-NativeOutput { & $exe $spec.VersionArg })
+    $verLine = @($verOut | Where-Object { $_ -match '\d+\.\d+' }) | Select-Object -First 1
+    if (-not $verLine) { Fail "$Command ($exe) does not run: '$(($verOut | Select-Object -First 2) -join ' ')'" }
+    Write-Ok ("{0,-20}: {1}  ({2})" -f $Command, $exe, "$verLine".Trim())
+    Remove-UserScoopTool $spec.Scoop
+    return $exe
 }
 
 # ============================================================================ shortcuts
@@ -673,8 +696,14 @@ function Ensure-Shortcuts {
         # account name it - and its Start pin - did nothing; and since an existing file was never
         # rewritten, it stayed broken.
         $docs = [Environment]::GetFolderPath('MyDocuments').TrimEnd('\')
-        if ([Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User') -ne $docs) { [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $docs, 'User') }
-        $portableBat = if ($bat.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { '%PCSETUP_DOCUMENTS%' + $bat.Substring($docs.Length) } else { $bat }
+        # PCSETUP_DOCUMENTS belongs to 5-move-profile-folders.bat: set here only when it is absent
+        # (this script run before script 5). When it points somewhere else, the shortcut gets the
+        # absolute path instead, so it works now, and script 5 is named as the fix.
+        $docsVar = [Environment]::GetEnvironmentVariable('PCSETUP_DOCUMENTS', 'User')
+        if (-not $docsVar) { [Environment]::SetEnvironmentVariable('PCSETUP_DOCUMENTS', $docs, 'User'); $docsVar = $docs }
+        $useDocsVar = ($docsVar.TrimEnd('\') -ieq $docs)
+        if (-not $useDocsVar) { Write-Warn "PCSETUP_DOCUMENTS is $docsVar, not $docs - run 5-move-profile-folders.bat; the shortcuts use the full path meanwhile." }
+        $portableBat = if ($useDocsVar -and $bat.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { '%PCSETUP_DOCUMENTS%' + $bat.Substring($docs.Length) } else { $bat }
         $wantArgs = "/c `"$portableBat`""
         foreach ($t in @(@{ Path = Join-Path $startMenu 'Download Video.lnk'; Where = 'Start Menu' },
                          @{ Path = Join-Path $videos 'Download Video.lnk';    Where = 'Videos folder' })) {
@@ -688,7 +717,7 @@ function Ensure-Shortcuts {
             $s.WorkingDirectory = ''
             $s.Description = 'Downloads the Twitch, YouTube, Instagram, X or TikTok link in the clipboard'
             $icon = Join-Path $PSScriptRoot 'download-video.ico'
-            $portableIcon = if ($icon.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { '%PCSETUP_DOCUMENTS%' + $icon.Substring($docs.Length) } else { $icon }
+            $portableIcon = if ($useDocsVar -and $icon.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase)) { '%PCSETUP_DOCUMENTS%' + $icon.Substring($docs.Length) } else { $icon }
             $s.IconLocation = if (Test-Path -LiteralPath $icon) { "$portableIcon,0" } else { '%SystemRoot%\System32\imageres.dll,175' }
             $s.Save()
             if (Test-Path -LiteralPath $t.Path) { Write-Ok "Recreated shortcut in $($t.Where): $($t.Path)" } else { Write-Warn "Could not create shortcut: $($t.Path)" }
@@ -1300,9 +1329,8 @@ function Compress-Video([string]$Path, [string]$Ffmpeg) {
 function Invoke-Twitch([string]$VodId) {
     Write-Step 'Checking tools'
     Ensure-Shortcuts
-    Ensure-Scoop
-    $cli    = Resolve-ScoopTool 'TwitchDownloaderCLI' 'twitchdownloader-cli'
-    $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
+    $cli    = Resolve-Tool 'TwitchDownloaderCLI'
+    $ffmpeg = Resolve-Tool 'ffmpeg'
 
     Write-Step 'Fetching VOD info'
     $infoLines = Get-NativeOutput { & $cli info --id $VodId --format Raw --banner false }
@@ -1432,10 +1460,9 @@ function Invoke-YouTube([string]$VideoId) {
     $cleanUrl = "https://www.youtube.com/watch?v=$VideoId"
     Write-Step 'Checking tools'
     Ensure-Shortcuts
-    Ensure-Scoop
-    $ytdlp  = Resolve-ScoopTool 'yt-dlp' 'yt-dlp'
-    $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
-    $deno   = Resolve-ScoopTool 'deno'   'deno'     # JS runtime yt-dlp needs to unlock all YouTube formats
+    $ytdlp  = Resolve-Tool 'yt-dlp'
+    $ffmpeg = Resolve-Tool 'ffmpeg'
+    $deno   = Resolve-Tool 'deno'     # JS runtime yt-dlp needs to unlock all YouTube formats
 
     # Highest resolution available (or <= MaxHeight when given), then highest fps; at equal resolution
     # prefer h264 + aac in mp4: it plays in anything. Resolution outranks codec, so a
@@ -1512,10 +1539,9 @@ function Invoke-Instagram([string]$Shortcode, [string]$Kind) {
     $cleanUrl = "https://www.instagram.com/$Kind/$Shortcode/"
     Write-Step 'Checking tools'
     Ensure-Shortcuts
-    Ensure-Scoop
-    $ytdlp     = Resolve-ScoopTool 'yt-dlp'     'yt-dlp'
-    $ffmpeg    = Resolve-ScoopTool 'ffmpeg'     'ffmpeg'
-    $gallerydl = Resolve-ScoopTool 'gallery-dl' 'gallery-dl'
+    $ytdlp     = Resolve-Tool 'yt-dlp'
+    $ffmpeg    = Resolve-Tool 'ffmpeg'
+    $gallerydl = Resolve-Tool 'gallery-dl'
 
     # Instagram needs a logged-in session for nearly every post; Get-LoginSources says how the login
     # gets here. The extension names the export "www.instagram.com_cookies.txt".
@@ -1733,9 +1759,8 @@ function Invoke-X([string]$TweetId) {
     $cleanUrl = "https://x.com/i/status/$TweetId"
     Write-Step 'Checking tools'
     Ensure-Shortcuts
-    Ensure-Scoop
-    $ytdlp  = Resolve-ScoopTool 'yt-dlp' 'yt-dlp'
-    $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
+    $ytdlp  = Resolve-Tool 'yt-dlp'
+    $ffmpeg = Resolve-Tool 'ffmpeg'
     # The extension names the export "x.com_cookies.txt" (older exports say twitter.com).
     $cookieSets = Get-LoginSources -CookieFile (Join-Path $env:APPDATA 'PCSetup\x-cookies.txt') -ExportFilters @('*x.com_cookies*.txt', '*twitter.com_cookies*.txt') -DomainPattern 'x\.com|twitter\.com'
     $loginHelp = "X only shows this post to a logged-in account, and Chrome does not let tools read its login.`n`n" +
@@ -1859,9 +1884,8 @@ function Invoke-TikTok([string]$Id, [string]$Kind) {
     $cleanUrl = if ($Kind -eq 'short') { "https://vm.tiktok.com/$Id/" } else { "https://www.tiktok.com/@/video/$Id" }
     Write-Step 'Checking tools'
     Ensure-Shortcuts
-    Ensure-Scoop
-    $ytdlp  = Resolve-ScoopTool 'yt-dlp' 'yt-dlp'
-    $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
+    $ytdlp  = Resolve-Tool 'yt-dlp'
+    $ffmpeg = Resolve-Tool 'ffmpeg'
     $cookieSets = Get-LoginSources -CookieFile (Join-Path $env:APPDATA 'PCSetup\tiktok-cookies.txt') -ExportFilters @('*tiktok.com_cookies*.txt') -DomainPattern 'tiktok\.com'
     $loginHelp = "TikTok only shows this video to a logged-in account (usually an age restriction), and Chrome does not let tools read its login.`n`n" +
                  "One-time setup (about a minute):`n" +
@@ -1950,8 +1974,7 @@ function Invoke-CompressFolder([string]$Dir) {
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { Fail "Folder not found: $Dir" }
     $Dir = (Resolve-Path -LiteralPath $Dir).ProviderPath
     Write-Ok "Folder  : $Dir"
-    Ensure-Scoop
-    $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
+    $ffmpeg = Resolve-Tool 'ffmpeg'
     $files = @(Get-CompressCandidates $Dir)
     if (-not $files.Count) { Fail "No videos (.mp4, .m4v, .mov, .mkv, .webm) directly inside $Dir.`n`nSubfolders are not searched - drop one onto compress-folder.bat instead." }
     $totalBytes = ($files | Measure-Object Length -Sum).Sum
@@ -2227,8 +2250,7 @@ try {
         if (-not (Test-Path -LiteralPath $CompressFile -PathType Leaf)) { Fail "File not found: $CompressFile" }
         $CompressFile = (Resolve-Path -LiteralPath $CompressFile).ProviderPath
         Write-Ok "File    : $CompressFile"
-        Ensure-Scoop
-        $ffmpeg = Resolve-ScoopTool 'ffmpeg' 'ffmpeg'
+        $ffmpeg = Resolve-Tool 'ffmpeg'
         $result = Compress-Video $CompressFile $ffmpeg
         if (-not $result) { Fail "The file was not compressed - see the reason above.`n`n$CompressFile" }
         Finish $CompressFile $result

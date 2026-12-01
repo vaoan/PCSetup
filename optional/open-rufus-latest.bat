@@ -1,27 +1,17 @@
 @echo off
-setlocal
-
-set "RUFUS_DIR=%LOCALAPPDATA%\PCSetupCache\Rufus"
-set "RUFUS_EXE=%RUFUS_DIR%\rufus.exe"
-set "RUFUS_TMP=%RUFUS_DIR%\rufus-download.exe"
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference = 'Stop';" ^
-  "$ProgressPreference = 'SilentlyContinue';" ^
-  "$release = Invoke-RestMethod 'https://api.github.com/repos/pbatard/rufus/releases/latest';" ^
-  "$asset = $release.assets | Where-Object { $_.name -match '^rufus-[0-9].*\.exe$' -and $_.name -notmatch 'portable' } | Select-Object -First 1;" ^
-  "if (-not $asset) { throw 'Could not find the latest Rufus EXE asset.' };" ^
-  "New-Item -ItemType Directory -Force -Path '%RUFUS_DIR%' | Out-Null;" ^
-  "if (Test-Path '%RUFUS_TMP%') { Remove-Item '%RUFUS_TMP%' -Force -ErrorAction SilentlyContinue };" ^
-  "Invoke-WebRequest -Uri $asset.browser_download_url -OutFile '%RUFUS_TMP%';" ^
-  "try { Move-Item '%RUFUS_TMP%' '%RUFUS_EXE%' -Force } catch { Remove-Item '%RUFUS_TMP%' -Force -ErrorAction SilentlyContinue };" ^
-  "if (-not (Test-Path '%RUFUS_EXE%')) { throw 'Cached Rufus executable is not available.' };" ^
-  "Start-Process -FilePath '%RUFUS_EXE%';" ^
-  "Write-Host ('Opened ' + $asset.name + ' from %RUFUS_EXE%')"
-
-if errorlevel 1 (
-    echo Failed to download or launch the latest Rufus.
-    exit /b 1
+:: Auto-elevate to Administrator
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    powershell -NoProfile -Command "Start-Process '%~f0' -Verb RunAs"
+    exit /b
 )
 
-endlocal
+:: Opens the Rufus that 2-setup-windows.bat installs for every account (winget Rufus.Rufus,
+:: machine scope; updated by update-all.bat). It no longer downloads and keeps its own copy in
+:: %LOCALAPPDATA%\PCSetupCache\Rufus - that copy is removed on the first run. If Rufus is not
+:: installed it says so and points to script 2.
+setlocal
+set "PSModulePath="
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\sources\rufus.ps1" -Open
+set "RUFUS_EXIT=%errorlevel%"
+endlocal & exit /b %RUFUS_EXIT%

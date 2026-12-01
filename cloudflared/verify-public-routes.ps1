@@ -31,10 +31,10 @@ function Fail {
     throw "[verify-public-routes] $Message"
 }
 
-# "On PATH" is not "works": nvm 2.x puts a pnpm.exe forwarding shim on PATH that answers
-# `error: CommandNotFound` until pnpm is installed into the active Node version (seen on a fresh
-# install 2026-09-30 - the public check died at "pnpm install failed"). So run it, and install
-# pnpm with npm when it does not answer with a version.
+# "On PATH" is not "works" (a stale shim once answered `error: CommandNotFound`), so pnpm is run
+# and must answer with a version. pnpm is installed by 3-setup-node.bat (npm -g into the machine
+# prefix C:\ProgramData\npm, from Node installed by step 0); this script only checks for it - one
+# owner per thing - and fails with a pointer when it is missing.
 function Test-PnpmRuns {
     $pnpmCmd = Get-Command pnpm -ErrorAction SilentlyContinue
     if (-not $pnpmCmd) { return $null }
@@ -50,20 +50,11 @@ function Test-PnpmRuns {
 }
 
 function Ensure-Pnpm {
+    # A fresh logon's PATH: this may run from a process that predates step 0 / script 3.
+    $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';')
     $pnpm = Test-PnpmRuns
     if ($pnpm) { return $pnpm }
-
-    Write-Log "pnpm is missing or does not run; installing it globally with npm..."
-    & npm install -g pnpm | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Failed to install pnpm via npm."
-    }
-
-    $pnpm = Test-PnpmRuns
-    if (-not $pnpm) {
-        Fail "pnpm was installed but still does not run (check nvm's shims: nvm use lts)."
-    }
-    return $pnpm
+    Fail "pnpm is missing or does not run. It is installed by 3-setup-node.bat (Node itself by 0-init-prereqs.bat); run those, then re-run this check."
 }
 
 function Ensure-PlaywrightDependencies {

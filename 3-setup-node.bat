@@ -1,4 +1,5 @@
 @echo off
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
@@ -18,6 +19,12 @@ set "PSModulePath="
 set "SCRIPT=%TEMP%\temp-node-setup.ps1"
 if exist "%SCRIPT%" del "%SCRIPT%" >nul
 
+:: Installs the npm-based CLIs (Codex, Copilot, pnpm) for every account. Node.js itself, npm and
+:: the machine-wide npm prefix C:\ProgramData\npm (NPM_CONFIG_PREFIX, on the machine PATH, admins
+:: write / Users read) belong to 0-init-prereqs.bat: this script only checks them and fails with a
+:: pointer to step 0. nvm is gone (2026-12-01), and with it the nvm 2.x workarounds that lived here
+:: (the npm-cli.js fallback for Server Core, the User PATH prepend of nvm's version folder).
+::
 :: Redirection goes FIRST on every line. Written as `echo ... >>"%SCRIPT%"`, a line ending in a
 :: standalone digit is read by CMD as a file-handle redirect: `echo $maxAttempts = 3>>"%SCRIPT%"`
 :: silently became `$maxAttempts = ` (handle 3 redirected to the file, text sent to the console).
@@ -30,103 +37,62 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # sources\init-prereqs.ps1 - see sources\status-line.ps1.
 >>"%SCRIPT%" echo . "%~dp0sources\status-line.ps1"
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # The npm prefix step 0 sets up. Global CLIs land here as ^<name^>.cmd, machine-wide.
+>>"%SCRIPT%" echo $expectedPrefix = Join-Path $env:ProgramData 'npm'
+>>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # PATH and NPM_CONFIG_PREFIX as a fresh logon sees them: run-all.bat runs every script in one
+>>"%SCRIPT%" echo # cmd process whose environment predates step 0's installs.
 >>"%SCRIPT%" echo function Refresh-SetupEnvironment {
 >>"%SCRIPT%" echo     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 >>"%SCRIPT%" echo     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 >>"%SCRIPT%" echo     $pathParts = @($machinePath, $userPath) ^| Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 >>"%SCRIPT%" echo     $env:Path = ($pathParts -join ';')
->>"%SCRIPT%" echo     foreach ($scope in 'Machine', 'User') {
->>"%SCRIPT%" echo         foreach ($name in 'NVM_HOME', 'NVM_SYMLINK') {
->>"%SCRIPT%" echo             $value = [Environment]::GetEnvironmentVariable($name, $scope)
->>"%SCRIPT%" echo             if (-not [string]::IsNullOrWhiteSpace($value)) { Set-Item -Path "Env:$name" -Value $value }
->>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     # npm puts global .cmd shims in its prefix directory. With nvm 1.x that is the NVM_SYMLINK
->>"%SCRIPT%" echo     # folder, which is already on PATH; with nvm 2.x (shim mode) it is the version folder
->>"%SCRIPT%" echo     # (scoop\persist\nvm\nodejs\v24.21.0), which is NOT on PATH - only the .nodejs shim
->>"%SCRIPT%" echo     # folder is, and that holds node/npm/npx alone. So codex and copilot installed fine and
->>"%SCRIPT%" echo     # were unreachable from every new terminal. The prefix goes on the User PATH once,
->>"%SCRIPT%" echo     # persistently (no-op when already there), and on this process PATH for the verification.
->>"%SCRIPT%" echo     $npmPrefix = ^& cmd.exe /c "npm prefix -g" 2^>$null
->>"%SCRIPT%" echo     if ($npmPrefix -and (Test-Path $npmPrefix)) {
->>"%SCRIPT%" echo         $env:Path = "$npmPrefix;$env:Path"
->>"%SCRIPT%" echo         $userPathParts = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
->>"%SCRIPT%" echo         if ($userPathParts -notcontains $npmPrefix) {
->>"%SCRIPT%" echo             [Environment]::SetEnvironmentVariable('Path', (@($npmPrefix) + $userPathParts -join ';'), 'User')
->>"%SCRIPT%" echo             Write-Host "Added npm global prefix to the user PATH: $npmPrefix" -ForegroundColor Cyan
->>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     $prefix = [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine')
+>>"%SCRIPT%" echo     if ($prefix) { $env:NPM_CONFIG_PREFIX = $prefix }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # The folder of the active Node version (it holds the real node.exe and npm), found through the
->>"%SCRIPT%" echo # node on PATH: either that folder itself (npm prefix already on PATH) or nvm 2.x's .nodejs
->>"%SCRIPT%" echo # shim folder, whose sibling nodejs\v^<version^> is the real one.
->>"%SCRIPT%" echo function Get-NvmVersionDir {
->>"%SCRIPT%" echo     $node = Get-Command node -ErrorAction SilentlyContinue
->>"%SCRIPT%" echo     if (-not $node) { return $null }
->>"%SCRIPT%" echo     $dir = Split-Path -Parent $node.Source
->>"%SCRIPT%" echo     if (Test-Path (Join-Path $dir 'node_modules\npm\bin\npm-cli.js')) { return $dir }
->>"%SCRIPT%" echo     $versions = Join-Path (Split-Path -Parent $dir) 'nodejs'
->>"%SCRIPT%" echo     $ver = ''
->>"%SCRIPT%" echo     try { $ver = ([string](^& $node.Source --version 2^>$null)).Trim() } catch { }
->>"%SCRIPT%" echo     if ($ver -and (Test-Path (Join-Path $versions "$ver\node_modules\npm\bin\npm-cli.js"))) { return (Join-Path $versions $ver) }
->>"%SCRIPT%" echo     $newest = Get-ChildItem -LiteralPath $versions -Directory -ErrorAction SilentlyContinue ^| Where-Object { Test-Path (Join-Path $_.FullName 'node_modules\npm\bin\npm-cli.js') } ^| Sort-Object { [version]($_.Name.TrimStart('v')) } -Descending ^| Select-Object -First 1
->>"%SCRIPT%" echo     if ($newest) { return $newest.FullName }
->>"%SCRIPT%" echo     return $null
+>>"%SCRIPT%" echo # Runs a CLI by its full path and returns the first line of its --version output, or ''.
+>>"%SCRIPT%" echo # A shim that exists is not a CLI that works, so every check below runs the program.
+>>"%SCRIPT%" echo function Get-CliVersion([string]$path) {
+>>"%SCRIPT%" echo     if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
+>>"%SCRIPT%" echo     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+>>"%SCRIPT%" echo     $out = ''
+>>"%SCRIPT%" echo     try { $out = (^& $path --version 2^>^&1 ^| Out-String).Trim() } catch { $out = '' } finally { $ErrorActionPreference = $prev }
+>>"%SCRIPT%" echo     if ($out -match '\d+\.\d+') { return $out.Split([char]10)[0].Trim() }
+>>"%SCRIPT%" echo     return ''
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo $script:npmDirectDir = $null
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Same shape as Install-ScoopPackage in sources\init-prereqs.ps1: the installed-check
 >>"%SCRIPT%" echo # lives inside the function, so every entry in the package table below is guaranteed to
 >>"%SCRIPT%" echo # be either already present, freshly installed, or reported as a failure. No call site
->>"%SCRIPT%" echo # can quietly opt a package out.
+>>"%SCRIPT%" echo # can quietly opt a package out. Verified by running the CLI from the machine prefix.
 >>"%SCRIPT%" echo function Install-NpmGlobalPackage([string]$package, [string]$displayName, [string]$command) {
 >>"%SCRIPT%" echo     Refresh-SetupEnvironment
->>"%SCRIPT%" echo     if (Get-Command $command -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo         Write-Host "$displayName already installed, skipping..." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     $shim = Join-Path $expectedPrefix ($command + '.cmd')
+>>"%SCRIPT%" echo     $version = Get-CliVersion $shim
+>>"%SCRIPT%" echo     if ($version) {
+>>"%SCRIPT%" echo         Write-Host "$displayName already installed ($version), skipping..." -ForegroundColor Yellow
 >>"%SCRIPT%" echo         return $true
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo     $maxAttempts = 4
 >>"%SCRIPT%" echo     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
 >>"%SCRIPT%" echo         Write-Host "Installing $displayName (attempt $attempt/$maxAttempts)..." -ForegroundColor Cyan
->>"%SCRIPT%" echo         if ($script:npmDirectDir) {
->>"%SCRIPT%" echo             $npmCli = Join-Path $script:npmDirectDir 'node_modules\npm\bin\npm-cli.js'
->>"%SCRIPT%" echo             $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm, direct)" -FilePath (Join-Path $script:npmDirectDir 'node.exe') -ArgumentList @("`"$npmCli`"", 'install', '-g', $package, '--no-fund', '--no-audit')
->>"%SCRIPT%" echo         }
->>"%SCRIPT%" echo         else {
->>"%SCRIPT%" echo             $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm)" -FilePath "cmd.exe" -ArgumentList "/c npm install -g $package --no-fund --no-audit"
->>"%SCRIPT%" echo         }
+>>"%SCRIPT%" echo         $proc = Invoke-CommandWithStatus -Label "Installing $displayName (npm)" -FilePath "cmd.exe" -ArgumentList "/c npm install -g $package --no-fund --no-audit"
 >>"%SCRIPT%" echo         Refresh-SetupEnvironment
->>"%SCRIPT%" echo         # Verify the shim exists rather than trusting the exit code: npm can report 0
+>>"%SCRIPT%" echo         # Verify by running it rather than trusting the exit code: npm can report 0
 >>"%SCRIPT%" echo         # after a partial install, and a nonzero code sometimes still leaves a usable CLI.
->>"%SCRIPT%" echo         if (Get-Command $command -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo             Write-Host "$displayName installed." -ForegroundColor Green
+>>"%SCRIPT%" echo         $version = Get-CliVersion $shim
+>>"%SCRIPT%" echo         if ($version) {
+>>"%SCRIPT%" echo             Write-Host "$displayName installed: $shim ($version)." -ForegroundColor Green
 >>"%SCRIPT%" echo             return $true
 >>"%SCRIPT%" echo         }
 >>"%SCRIPT%" echo         Write-Host "$displayName attempt $attempt failed with exit code $($proc.ExitCode)." -ForegroundColor Yellow
->>"%SCRIPT%" echo         # npm output is captured by the status line now, so show its tail on failure.
+>>"%SCRIPT%" echo         # npm output is captured by the status line, so show its tail on failure.
 >>"%SCRIPT%" echo         $tail = @(($proc.Output + $proc.Error) -split "`n") ^| Where-Object { $_ -match '\S' } ^| Select-Object -Last 5
 >>"%SCRIPT%" echo         if ($tail) { Write-Host ($tail -join "`n") -ForegroundColor DarkGray }
->>"%SCRIPT%" echo         # nvm 2.x signs the scripts it installs and refuses to run npm-cli.js when it cannot verify
->>"%SCRIPT%" echo         # them. On Windows Server Core (the CI container) the API it uses does not exist: the
->>"%SCRIPT%" echo         # install logs "unable to read script security state: The request is not supported" and
->>"%SCRIPT%" echo         # every npm call then fails with "unable to read delegated script identity" - this broke
->>"%SCRIPT%" echo         # every container run since nvm 2.0. Only for those two messages (the API is missing, not
->>"%SCRIPT%" echo         # a changed file), npm runs with the version's real node.exe instead of the nvm shim, and
->>"%SCRIPT%" echo         # that folder (npm's global prefix) goes on the User PATH so the CLIs resolve.
->>"%SCRIPT%" echo         $allOut = [string]$proc.Output + [string]$proc.Error
->>"%SCRIPT%" echo         if (-not $script:npmDirectDir -and ($allOut -like '*unable to read delegated script identity*' -or $allOut -like '*unable to read script security state*')) {
->>"%SCRIPT%" echo             $script:npmDirectDir = Get-NvmVersionDir
->>"%SCRIPT%" echo             if ($script:npmDirectDir) {
->>"%SCRIPT%" echo                 Write-Host "nvm cannot verify its own scripts on this system (no script security API, e.g. Windows Server Core); running npm with the real node.exe in $($script:npmDirectDir) instead." -ForegroundColor Yellow
->>"%SCRIPT%" echo                 $userPathParts = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
->>"%SCRIPT%" echo                 if ($userPathParts -notcontains $script:npmDirectDir) { [Environment]::SetEnvironmentVariable('Path', (@($script:npmDirectDir) + $userPathParts -join ';'), 'User') }
->>"%SCRIPT%" echo                 continue
->>"%SCRIPT%" echo             }
->>"%SCRIPT%" echo         }
 >>"%SCRIPT%" echo         if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds (4 * $attempt) }
 >>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo     Write-Host "$displayName FAILED after $maxAttempts attempts." -ForegroundColor Red
+>>"%SCRIPT%" echo     Write-Host "$displayName FAILED after $maxAttempts attempts (no working $shim)." -ForegroundColor Red
 >>"%SCRIPT%" echo     $null = $failures.Add($displayName)
 >>"%SCRIPT%" echo     return $false
 >>"%SCRIPT%" echo }
@@ -134,18 +100,32 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Starting Node CLI setup..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo Refresh-SetupEnvironment
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # npm, not npm.cmd: nvm 2.x ships npm as an .exe shim and has no npm.cmd on PATH.
->>"%SCRIPT%" echo foreach ($tool in 'nvm', 'node', 'npm') {
+>>"%SCRIPT%" echo # Step 0 owns Node, npm and the prefix. Check them, never install them here.
+>>"%SCRIPT%" echo foreach ($tool in 'node', 'npm') {
 >>"%SCRIPT%" echo     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
->>"%SCRIPT%" echo         Write-Host "$tool is not available. Run 0-init-prereqs.bat first." -ForegroundColor Red
+>>"%SCRIPT%" echo         Write-Host "$tool is not available. Run 0-init-prereqs.bat first (it installs Node.js LTS)." -ForegroundColor Red
 >>"%SCRIPT%" echo         exit 1
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $prefix = [string](^& cmd.exe /c "npm config get prefix" 2^>$null ^| Select-Object -Last 1)
+>>"%SCRIPT%" echo if ($prefix.Trim().TrimEnd('\') -ine $expectedPrefix) {
+>>"%SCRIPT%" echo     Write-Host "npm's global prefix is '$($prefix.Trim())', expected '$expectedPrefix' (NPM_CONFIG_PREFIX). Run 0-init-prereqs.bat first." -ForegroundColor Red
+>>"%SCRIPT%" echo     exit 1
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo $onMachinePath = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' ^| Where-Object { $_.TrimEnd('\') -ieq $expectedPrefix })
+>>"%SCRIPT%" echo if ($onMachinePath.Count -eq 0) {
+>>"%SCRIPT%" echo     Write-Host "$expectedPrefix is not on the machine PATH, so the CLIs would not resolve. Run 0-init-prereqs.bat first." -ForegroundColor Red
+>>"%SCRIPT%" echo     exit 1
+>>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo Write-Host "npm global prefix: $expectedPrefix (machine-wide)." -ForegroundColor Green
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Add a CLI by adding one row. Command is what must resolve on PATH afterwards.
+>>"%SCRIPT%" echo # Add a CLI by adding one row. Command is the shim that must run from the prefix afterwards.
+>>"%SCRIPT%" echo # pnpm is here because Node 25+ no longer ships corepack; verify-public-routes.ps1 and
+>>"%SCRIPT%" echo # 1-delete-node-modules.bat use it.
 >>"%SCRIPT%" echo $npmPackages = @(
 >>"%SCRIPT%" echo     @{ Package = '@openai/codex';   Name = 'OpenAI Codex CLI';   Command = 'codex' },
->>"%SCRIPT%" echo     @{ Package = '@github/copilot'; Name = 'GitHub Copilot CLI'; Command = 'copilot.cmd' }
+>>"%SCRIPT%" echo     @{ Package = '@github/copilot'; Name = 'GitHub Copilot CLI'; Command = 'copilot' },
+>>"%SCRIPT%" echo     @{ Package = 'pnpm';            Name = 'pnpm';               Command = 'pnpm' }
 >>"%SCRIPT%" echo )
 >>"%SCRIPT%" echo foreach ($entry in $npmPackages) {
 >>"%SCRIPT%" echo     Install-NpmGlobalPackage $entry.Package $entry.Name $entry.Command ^| Out-Null
@@ -166,6 +146,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Node CLI setup complete." -ForegroundColor Green
+
+:: Test hook: write the PowerShell file and stop, so the generated script can be parsed under
+:: Windows PowerShell 5.1 without installing anything.
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated %SCRIPT%
+    endlocal & exit /b 0
+)
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "NODE_EXIT=%errorlevel%"

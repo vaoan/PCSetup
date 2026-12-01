@@ -189,23 +189,24 @@ if ($missing.Count -gt 0) {
 Write-Ok ".secrets has $($required -join ', ')"
 
 # ---------------------------------------------------------------------------------------------
-# 2. cloudflared - the official MSI. Smart App Control blocks unsigned builds, and every script
-#    here uses the MSI path, so a Scoop/Chocolatey copy on PATH does not count.
+# 2. cloudflared - CHECKED, not installed: 2-setup-windows.bat owns it (winget Cloudflare.cloudflared,
+#    which is the official signed MSI - Smart App Control blocks unsigned builds). Every script here,
+#    tunnel-supervisor.ps1 included, runs the MSI path, so a copy elsewhere on PATH does not count.
 # ---------------------------------------------------------------------------------------------
-Write-Step '2/8' 'cloudflared (official MSI)'
-if (-not (Test-Path -LiteralPath $cfExe)) {
-    $msi = Join-Path $env:TEMP 'cloudflared-windows-amd64.msi'
-    & curl.exe -sSL --fail --retry 3 --retry-all-errors -o $msi 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.msi'
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $msi)) {
-        $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/quiet', '/norestart' -Wait -PassThru
-        Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
-    }
-}
+Write-Step '2/8' 'cloudflared (installed by 2-setup-windows.bat)'
 if (Test-Path -LiteralPath $cfExe) {
-    Write-Ok ((& $cfExe --version 2>&1 | Select-Object -First 1) -as [string])
+    $cfVersion = (& $cfExe --version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $cfVersion -match 'version') { Write-Ok (($cfVersion -split "`r?`n")[0]) }
+    else {
+        $failures.Add("cloudflared at $cfExe does not run (exit $LASTEXITCODE) - reinstall it with 2-setup-windows.bat")
+        Write-Bad "cloudflared does not run: $cfVersion"
+        Complete 1
+    }
 } else {
-    $failures.Add('cloudflared MSI did not install')
-    Write-Bad 'cloudflared is not installed; nothing else can work'
+    $other = Get-Command cloudflared -ErrorAction SilentlyContinue
+    if ($other) { Write-Warn "a cloudflared is on PATH ($($other.Source)), but the tunnels run $cfExe (the MSI that winget installs)" }
+    $failures.Add("cloudflared is not installed at $cfExe - it is installed by 2-setup-windows.bat; run that first")
+    Write-Bad 'cloudflared is missing; nothing else can work'
     Complete 1
 }
 
@@ -249,28 +250,32 @@ if ($rc -eq 0 -and (Wait-For $sshOk 30)) { Write-Ok 'ssh-tunnel task running, ss
 else { $failures.Add("SSH tunnel: installer exit $rc, task running=$(Test-TaskRunning 'ssh-tunnel'), sshd=$((Get-Service sshd -ErrorAction SilentlyContinue).Status)"); Write-Bad 'SSH tunnel incomplete' }
 
 # ---------------------------------------------------------------------------------------------
-# 5. WSL - the console lives in Ubuntu-24.04. If it is not usable yet, the usual cause is a
-#    pending reboot after 0-init-prereqs enabled the features: resume after it, automatically.
+# 5. WSL - the console lives in Ubuntu-24.04, which 0-init-prereqs.bat installs (WSL + the distro):
+#    CHECKED here, never installed. When step 0 left its reboot flag
+#    (%ProgramData%\PCSetup\reboot-required.flag), the distro only appears after that reboot:
+#    resume after it, automatically. Without the flag a missing distro is step 0's to fix.
 # ---------------------------------------------------------------------------------------------
-Write-Step '5/8' "WSL ($distro)"
+Write-Step '5/8' "WSL ($distro, installed by 0-init-prereqs.bat)"
+$rebootFlag = Join-Path $env:ProgramData 'PCSetup\reboot-required.flag'
 function Test-DistroUsable {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
     $out = & wsl.exe -d $distro --user root -- echo ok 2>$null
     return ((($out | Out-String) -replace "`0", '').Trim() -eq 'ok')
 }
-if (-not (Test-DistroUsable)) {
-    Write-Warn "$distro does not start; trying to install it"
-    & wsl.exe --install -d $distro --no-launch 2>&1 | Out-Host
-}
 if (Test-DistroUsable) {
     Write-Ok "$distro starts"
-} else {
+} elseif (Test-Path -LiteralPath $rebootFlag) {
     if (Register-Resume) {
-        Write-Warn "$distro still does not start - usually a reboot is pending after WSL was enabled."
+        Write-Warn "$distro does not start yet: 0-init-prereqs.bat is waiting for a reboot ($rebootFlag)."
         Write-Warn 'REBOOT NOW. This setup runs again by itself at the next sign-in and finishes the console.'
         Write-Host "  (The two tunnels above are already up.)" -ForegroundColor Gray
         Complete 2
     }
-    $failures.Add("$distro does not start and the resume entry could not be written")
+    $failures.Add("$distro does not start (reboot pending) and the resume entry could not be written")
+    Complete 1
+} else {
+    $failures.Add("$distro does not start and no reboot is pending - it is installed by 0-init-prereqs.bat; run that (it reports why WSL could not start)")
+    Write-Bad "$distro is not usable"
     Complete 1
 }
 

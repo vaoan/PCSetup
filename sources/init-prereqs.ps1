@@ -22,7 +22,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # Remove-ScoopCopy / Repair-ScoopShortcuts: retire Scoop copies once the real installer verified.
 . (Join-Path $PSScriptRoot 'remove-scoop-copy.ps1')
 
-# Portable git/gh live here. Nothing else on the machine is assumed to exist yet.
+# The portable git fallback (only where winget cannot run - CI) lives here; gh no longer does.
 $script:BootstrapRoot = Join-Path $env:ProgramData 'PCSetup\bootstrap'
 $script:BootstrapPaths = New-Object System.Collections.Generic.List[string]
 
@@ -85,23 +85,25 @@ function Ensure-GetFileHashCommand {
 function Refresh-SetupEnvironment {
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # Only makes sure these are present in this process; the registry order wins (machine first,
+    # then user). Scoop's shims stay behind Windows' own folders and the installed tools.
     $extra = @(
-        "$env:USERPROFILE\scoop\shims",
+        "$env:ProgramFiles\nodejs",
+        "$env:ProgramData\npm",
         "$env:ProgramData\scoop\shims",
-        "$env:ProgramData\chocolatey\bin",
-        "$env:APPDATA\nvm",
-        "$env:ProgramFiles\nodejs"
+        "$env:USERPROFILE\scoop\shims"
     )
 
-    # Bootstrap paths go LAST on purpose: once Scoop installs the managed git/gh, its shims must
-    # win over the portable copies. This function rebuilds $env:Path from scratch, so the
-    # bootstrap entries have to be re-appended here or they vanish on the next refresh.
-    $env:Path = ($extra + @($machinePath, $userPath) + @($script:BootstrapPaths) |
+    # Bootstrap paths go LAST on purpose: an installed git/gh must win over the portable copies.
+    # This function rebuilds $env:Path from scratch, so the bootstrap entries have to be
+    # re-appended here or they vanish on the next refresh.
+    $env:Path = (@($machinePath, $userPath) + $extra + @($script:BootstrapPaths) |
+        ForEach-Object { "$_" -split ';' } |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
         Select-Object -Unique) -join ';'
 
     foreach ($scope in 'Machine', 'User') {
-        foreach ($name in 'SCOOP', 'SCOOP_GLOBAL', 'NVM_HOME', 'NVM_SYMLINK') {
+        foreach ($name in 'SCOOP', 'SCOOP_GLOBAL', 'NPM_CONFIG_PREFIX') {
             $value = [Environment]::GetEnvironmentVariable($name, $scope)
             if (-not [string]::IsNullOrWhiteSpace($value)) {
                 Set-Item -Path "Env:$name" -Value $value
@@ -110,22 +112,204 @@ function Refresh-SetupEnvironment {
     }
 }
 
-function Set-PathEntryFirst {
-    param(
-        [string]$Entry,
-        [ValidateSet('Machine', 'User')]
-        [string]$Scope = 'Machine'
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Entry)) {
-        return
+# Runs a native program with stdout+stderr merged, never throwing (under 'Stop' a stderr line of a
+# native command is a terminating error in 5.1). Returns ExitCode and Output (one string).
+function Invoke-Native {
+    param([Parameter(Mandatory)][string]$FilePath, [string[]]$ArgumentList = @())
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $code = -1
+    $lines = @()
+    try {
+        $lines = @(& $FilePath @ArgumentList 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
     }
+    catch { $lines = @($_.Exception.Message) }
+    finally { $ErrorActionPreference = $prev }
+    return [pscustomobject]@{ ExitCode = $code; Output = ($lines -join "`n") }
+}
 
-    $current = [Environment]::GetEnvironmentVariable('Path', $Scope)
-    $parts = @($current -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $normalizedEntry = $Entry.TrimEnd('\')
-    $parts = @($parts | Where-Object { $_.TrimEnd('\') -ine $normalizedEntry })
-    [Environment]::SetEnvironmentVariable('Path', ((@($Entry) + $parts) -join ';'), $Scope)
+# "Installed" is not "works": every tool step 0 owns is verified by running it. Returns the first
+# output line matching $Pattern (the version), or '' when the program is missing or does not run.
+function Get-ToolVersion {
+    param([string]$Exe, [string[]]$ArgumentList = @('--version'), [string]$Pattern = '\d+\.\d+')
+    if (-not $Exe) { return '' }
+    if (-not (Test-Path -LiteralPath $Exe) -and -not (Get-Command $Exe -ErrorAction SilentlyContinue)) { return '' }
+    $r = Invoke-Native -FilePath $Exe -ArgumentList $ArgumentList
+    $hit = @($r.Output -split "`r?`n" | Where-Object { $_ -match $Pattern } | Select-Object -First 1)
+    if ($hit.Count -gt 0) { return $hit[0].Trim() }
+    return ''
+}
+
+# PATH is edited in the registry with the .NET API so the value kind is kept (REG_EXPAND_SZ stays
+# expandable) and %VAR% entries are not baked into literal paths. Comparison is on the expanded,
+# trailing-backslash-trimmed form.
+function Get-PathParts {
+    param([ValidateSet('Machine', 'User')][string]$Scope)
+    $root = if ($Scope -eq 'Machine') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+    $sub = if ($Scope -eq 'Machine') { 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' } else { 'Environment' }
+    $k = $root.OpenSubKey($sub)
+    if (-not $k) { return }
+    try { $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Close() }
+    return @($raw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Set-PathParts {
+    param([ValidateSet('Machine', 'User')][string]$Scope, [string[]]$Parts)
+    $root = if ($Scope -eq 'Machine') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+    $sub = if ($Scope -eq 'Machine') { 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' } else { 'Environment' }
+    $k = $root.CreateSubKey($sub)
+    if (-not $k) { throw "CreateSubKey returned null for $Scope environment" }
+    try {
+        $kind = [Microsoft.Win32.RegistryValueKind]::String
+        try { if ($k.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString } } catch { }
+        $value = (@($Parts) -join ';')
+        if ($value -match '%') { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $k.SetValue('Path', $value, $kind)
+    }
+    finally { $k.Close() }
+    Send-EnvironmentChange
+}
+
+function ConvertTo-PathKey([string]$Entry) {
+    return ([Environment]::ExpandEnvironmentVariables("$Entry")).Trim().TrimEnd('\').ToLowerInvariant()
+}
+
+function Test-PathHasEntry([string]$Scope, [string]$Entry) {
+    $key = ConvertTo-PathKey $Entry
+    return [bool](@(Get-PathParts $Scope) | Where-Object { (ConvertTo-PathKey $_) -eq $key })
+}
+
+# Tells Explorer and new processes that the environment changed (what the System dialog does).
+function Send-EnvironmentChange {
+    try {
+        if (-not ('PCSetup.EnvBroadcast' -as [type])) {
+            Add-Type -Namespace PCSetup -Name EnvBroadcast -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][PCSetup.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    }
+    catch { }
+}
+
+# Puts $Entry on the $Scope PATH right after the last of the $After entries that is present (or at
+# the end when none is), moving it if it sits elsewhere. Check -> act -> verify; returns $true when
+# the read-back has it in place.
+function Set-PathEntryAfter {
+    param([ValidateSet('Machine', 'User')][string]$Scope, [string]$Entry, [string[]]$After = @())
+    $key = ConvertTo-PathKey $Entry
+    $afterKeys = @($After | ForEach-Object { ConvertTo-PathKey $_ })
+    $test = {
+        $parts = @(Get-PathParts $Scope)
+        $keys = @($parts | ForEach-Object { ConvertTo-PathKey $_ })
+        $at = [array]::IndexOf($keys, $key)
+        if ($at -lt 0 -or @($keys | Where-Object { $_ -eq $key }).Count -ne 1) { return $false }
+        for ($i = $at + 1; $i -lt $keys.Count; $i++) { if ($afterKeys -contains $keys[$i]) { return $false } }
+        return $true
+    }
+    if (& $test) { return $true }
+    $parts = @(@(Get-PathParts $Scope) | Where-Object { (ConvertTo-PathKey $_) -ne $key })
+    $insertAt = $parts.Count
+    for ($i = $parts.Count - 1; $i -ge 0; $i--) {
+        if ($afterKeys -contains (ConvertTo-PathKey $parts[$i])) { $insertAt = $i + 1; break }
+    }
+    $new = @()
+    if ($insertAt -gt 0) { $new += $parts[0..($insertAt - 1)] }
+    $new += $Entry
+    if ($insertAt -lt $parts.Count) { $new += $parts[$insertAt..($parts.Count - 1)] }
+    Set-PathParts $Scope $new
+    $ok = & $test
+    if ($ok) { Write-Host "  $Scope PATH: $Entry placed after $(if ($After) { ($After | Select-Object -Last 1) } else { 'the existing entries' })." -ForegroundColor Green }
+    else { Write-Host "  $Scope PATH: $Entry did not read back in place." -ForegroundColor Red }
+    return $ok
+}
+
+# Removes every $Scope PATH entry for which $Match (given the expanded, lower-case entry) is true.
+# Returns $true when none is left.
+function Remove-PathEntries {
+    param([ValidateSet('Machine', 'User')][string]$Scope, [scriptblock]$Match, [string]$Why = '')
+    $parts = @(Get-PathParts $Scope)
+    $drop = @($parts | Where-Object { & $Match (ConvertTo-PathKey $_) })
+    if ($drop.Count -eq 0) { return $true }
+    Set-PathParts $Scope @($parts | Where-Object { -not (& $Match (ConvertTo-PathKey $_)) })
+    $left = @(@(Get-PathParts $Scope) | Where-Object { & $Match (ConvertTo-PathKey $_) })
+    foreach ($d in $drop) { if ($left -notcontains $d) { Write-Host "  $Scope PATH: removed $d $Why" -ForegroundColor Green } }
+    if ($left.Count -gt 0) { Write-Host "  $Scope PATH: could not remove $($left -join '; ')" -ForegroundColor Red; return $false }
+    return $true
+}
+
+# Machine PATH hygiene for Scoop (2026-12-01). The user's own %USERPROFILE%\scoop\shims was put
+# on the MACHINE PATH (and first, ahead of system32), so every account on this PC resolved tools
+# from one user's profile - and could shadow Windows' own executables. It belongs on that user's
+# PATH only (Scoop puts it there itself). Scoop's GLOBAL shims (C:\ProgramData\scoop\shims, for
+# `scoop install -g`) do belong on the machine PATH, but after Windows' folders.
+function Repair-ScoopMachinePath {
+    $ok = $true
+    $userShims = ConvertTo-PathKey (Join-Path $env:USERPROFILE 'scoop\shims')
+    if (-not (Remove-PathEntries -Scope Machine -Match { param($p) $p -eq $userShims -or $p -like '*\users\*\scoop\shims' } -Why '(a per-user folder on the machine PATH)')) { $ok = $false }
+    $system = @(
+        "$env:SystemRoot\system32", "$env:SystemRoot", "$env:SystemRoot\System32\Wbem",
+        "$env:SystemRoot\System32\WindowsPowerShell\v1.0", "$env:SystemRoot\System32\OpenSSH"
+    )
+    if (-not (Set-PathEntryAfter -Scope Machine -Entry (Join-Path $env:ProgramData 'scoop\shims') -After $system)) { $ok = $false }
+    Refresh-SetupEnvironment
+    return $ok
+}
+
+# Folder ACLs (privacy). Administrators + SYSTEM full control, inheritance from the parent cut,
+# optionally read+execute for $ReadSids (Users, S-1-5-32-545, for a folder everyone runs programs
+# from). C:\ProgramData and C:\ hand Users/Authenticated Users write or modify on new folders, so
+# a folder holding logs, downloaded installers or machine-wide programs is closed down here.
+# Check -> act -> verify with Get-Acl; returns $true when the read-back matches.
+function Set-DirectoryAcl {
+    param([Parameter(Mandatory)][string]$Path, [string[]]$ReadSids = @())
+    $admins = 'S-1-5-32-544'; $system = 'S-1-5-18'
+    $fullRights = [Security.AccessControl.FileSystemRights]::FullControl
+    $readRights = [Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize'
+    $test = {
+        $acl = Get-Acl -LiteralPath $Path
+        if (-not $acl.AreAccessRulesProtected) { return $false }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        foreach ($r in $rules) {
+            $sid = $r.IdentityReference.Value
+            if ("$($r.AccessControlType)" -ne 'Allow') { return $false }
+            if (@($admins, $system) -contains $sid) { continue }
+            if ($ReadSids -notcontains $sid) { return $false }
+            # Readers may hold nothing beyond read + execute.
+            if (([int]$r.FileSystemRights -band (-bnot [int]$readRights)) -ne 0) { return $false }
+        }
+        foreach ($sid in @($admins, $system)) {
+            $has = @($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and ($_.FileSystemRights -band $fullRights) -eq $fullRights })
+            if ($has.Count -eq 0) { return $false }
+        }
+        return $true
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+        if (& $test) { return $true }
+        $new = New-Object Security.AccessControl.DirectorySecurity
+        $new.SetAccessRuleProtection($true, $false)
+        foreach ($sid in @($admins, $system)) {
+            $new.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), $fullRights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        }
+        foreach ($sid in $ReadSids) {
+            $new.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), $readRights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        }
+        (Get-Item -LiteralPath $Path).SetAccessControl($new)
+        if (& $test) {
+            Write-Host "  $Path restricted to Administrators + SYSTEM$(if ($ReadSids) { ' (Users: read/execute)' })." -ForegroundColor Green
+            return $true
+        }
+        Write-Host "  $Path did not read back with the expected ACL." -ForegroundColor Red
+        return $false
+    }
+    catch {
+        Write-Host "  Could not set the ACL on ${Path}: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
 }
 
 function Get-BootstrapArchitecture {
@@ -146,6 +330,23 @@ function Add-BootstrapPath {
     Refresh-SetupEnvironment
 }
 
+# A portable copy is only trusted while it carries a valid Authenticode signature from the expected
+# signer. Git for Windows signs every git.exe as "CN=Johannes Schindelin, O=Johannes Schindelin"
+# (read from this PC's Program Files\Git\cmd\git.exe on 2026-12-01, MinGit the same). A copy that
+# fails - truncated, tampered, or planted in C:\ProgramData by another account before the ACL was
+# tightened - is deleted and downloaded again rather than put on PATH.
+function Test-TrustedSignature {
+    param([string]$Path, [string]$SignerPattern)
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $Path -ErrorAction Stop
+        return ("$($sig.Status)" -eq 'Valid' -and "$($sig.SignerCertificate.Subject)" -match $SignerPattern)
+    }
+    catch { return $false }
+}
+
+# Portable fallback only: used when the real installer could not run (no winget - the CI container)
+# so that Scoop, which is all git operations, can still work. Returns $true when $Command.exe is
+# on this process's PATH afterwards. Never throws: a failure is recorded by the caller.
 function Install-BootstrapTool {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -153,57 +354,90 @@ function Install-BootstrapTool {
         [Parameter(Mandatory = $true)][string]$Repo,
         [Parameter(Mandatory = $true)][string]$AssetPattern,
         [string]$ExcludePattern,
-        [Parameter(Mandatory = $true)][string]$BinSubPath
+        [Parameter(Mandatory = $true)][string]$BinSubPath,
+        [string]$SignerPattern = 'Johannes Schindelin'
     )
 
     $target = Join-Path $script:BootstrapRoot $Name
     $exe = Join-Path (Join-Path $target $BinSubPath) "$Command.exe"
 
-    if (Test-Path $exe) {
-        Write-Host "$Name bootstrap already present, reusing..." -ForegroundColor Yellow
-        Add-BootstrapPath (Split-Path $exe -Parent)
-        return
+    if (Test-Path -LiteralPath $exe) {
+        if (Test-TrustedSignature -Path $exe -SignerPattern $SignerPattern) {
+            Write-Host "$Name bootstrap already present (signature valid), reusing..." -ForegroundColor Yellow
+            Add-BootstrapPath (Split-Path $exe -Parent)
+            return $true
+        }
+        Write-Host "$Name bootstrap at $exe has no valid '$SignerPattern' signature; replacing it." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     if (Get-Command $Command -ErrorAction SilentlyContinue) {
         Write-Host "$Name already on PATH, no bootstrap needed..." -ForegroundColor Yellow
-        return
+        return $true
     }
 
-    Write-Host "Bootstrapping portable $Name from $Repo..." -ForegroundColor Cyan
-    $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'PCSetup' }
-    $asset = $release.assets |
-        Where-Object { $_.name -like $AssetPattern } |
-        Where-Object { -not $ExcludePattern -or $_.name -notlike $ExcludePattern } |
-        Select-Object -First 1
-    if (-not $asset) {
-        throw "No asset matching '$AssetPattern' in the latest $Repo release; cannot bootstrap $Name."
+    try {
+        Write-Host "Bootstrapping portable $Name from $Repo..." -ForegroundColor Cyan
+        $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'PCSetup' }
+        $asset = $release.assets |
+            Where-Object { $_.name -like $AssetPattern } |
+            Where-Object { -not $ExcludePattern -or $_.name -notlike $ExcludePattern } |
+            Select-Object -First 1
+        if (-not $asset) {
+            Write-Host "No asset matching '$AssetPattern' in the latest $Repo release; cannot bootstrap $Name." -ForegroundColor Red
+            return $false
+        }
+
+        $zipPath = Join-Path $env:TEMP ("pcsetup-bootstrap-{0}.zip" -f $Name)
+        Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+
+        # WebClient + ZipFile rather than Invoke-WebRequest + Expand-Archive: this runs before
+        # anything is installed, and both of those cmdlets live in Microsoft.PowerShell.Utility /
+        # .Archive, which a PS7-poisoned PSModulePath can make unloadable (the same failure this
+        # script already works around with Ensure-GetFileHashCommand).
+        [System.Net.WebClient]::new().DownloadFile($asset.browser_download_url, $zipPath)
+
+        if (Test-Path $target) { Remove-Item $target -Recurse -Force }
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $target)
+        Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     }
-
-    $zipPath = Join-Path $env:TEMP ("pcsetup-bootstrap-{0}.zip" -f $Name)
-    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-
-    # WebClient + ZipFile rather than Invoke-WebRequest + Expand-Archive: this runs before
-    # anything is installed, and both of those cmdlets live in Microsoft.PowerShell.Utility /
-    # .Archive, which a PS7-poisoned PSModulePath can make unloadable (the same failure this
-    # script already works around with Ensure-GetFileHashCommand).
-    [System.Net.WebClient]::new().DownloadFile($asset.browser_download_url, $zipPath)
-
-    if (Test-Path $target) { Remove-Item $target -Recurse -Force }
-    New-Item -ItemType Directory -Path $target -Force | Out-Null
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $target)
-    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+    catch {
+        Write-Host "$Name bootstrap failed: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
 
     if (-not (Test-Path $exe)) {
         $found = Get-ChildItem $target -Filter "$Command.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $found) {
-            throw "$Name bootstrap archive ($($asset.name)) did not contain $Command.exe."
+            Write-Host "$Name bootstrap archive ($($asset.name)) did not contain $Command.exe." -ForegroundColor Red
+            return $false
         }
         $exe = $found.FullName
     }
+    if (-not (Test-TrustedSignature -Path $exe -SignerPattern $SignerPattern)) {
+        Write-Host "$Name bootstrap $exe is not validly signed by '$SignerPattern'; deleted, not used." -ForegroundColor Red
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
 
     Add-BootstrapPath (Split-Path $exe -Parent)
-    Write-Host "$Name bootstrapped to $exe" -ForegroundColor Green
+    Write-Host "$Name bootstrapped to $exe (signature valid)" -ForegroundColor Green
+    return $true
+}
+
+# The portable copies are leftovers once the installed tool verified: removed so nothing can pick
+# them up (gh's bootstrap is gone for good - GitHub CLI comes from its MSI now).
+function Remove-BootstrapCopy([string]$Name) {
+    $target = Join-Path $script:BootstrapRoot $Name
+    if (-not (Test-Path -LiteralPath $target)) { return $true }
+    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $target) {
+        Write-Host "Could not remove the old portable $Name in $target (in use?)." -ForegroundColor Yellow
+        return $false
+    }
+    Write-Host "Removed the old portable $Name from $target." -ForegroundColor Green
+    return $true
 }
 
 function Invoke-Logged {
@@ -263,34 +497,14 @@ function Install-ScoopPackage {
     return $false
 }
 
-function Install-FirstAvailableScoopPackage {
-    param(
-        [string]$Name,
-        [string[]]$Packages,
-        [string[]]$Commands = @()
-    )
-
-    foreach ($command in $Commands) {
-        if (Get-Command $command -ErrorAction SilentlyContinue) {
-            Write-Host "$Name already available via $command, skipping..." -ForegroundColor Yellow
-            return $true
-        }
-    }
-
-    foreach ($package in $Packages) {
-        if (Invoke-Logged $package { Install-ScoopPackage $package $Commands }) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Install-WingetPackage {
     param(
         [string]$Id,
         [string]$Name,
-        [string[]]$ExtraArgs = @()
+        [string[]]$ExtraArgs = @(),
+        # -Force: reinstall over an existing copy (used to change Git's components). Skips the
+        # "already installed" shortcut and passes --force to winget.
+        [switch]$Force
     )
 
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
@@ -298,10 +512,11 @@ function Install-WingetPackage {
         return $false
     }
 
-    if (Test-WingetPackageInstalled $Id) {
+    if (-not $Force -and (Test-WingetPackageInstalled $Id)) {
         Write-Host "$Name already installed (winget), skipping..." -ForegroundColor Yellow
         return $true
     }
+    if ($Force) { $ExtraArgs = @('--force') + $ExtraArgs }
     Write-Host "Installing/checking $Name via winget..." -ForegroundColor Cyan
     # winget draws its bar only on a console it owns; captured, it prints nothing at all during
     # a download (a 600 MB WSL package looked hung for minutes). Behind the status line the net
@@ -329,17 +544,52 @@ function Install-WingetPackage {
 function Test-WingetPackageInstalled {
     param([string]$Id)
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
-    $out = & winget list --id $Id -e --accept-source-agreements --disable-interactivity 2>$null | Out-String
+    $out = (Invoke-Native -FilePath 'winget.exe' -ArgumentList @('list', '--id', $Id, '-e', '--accept-source-agreements', '--disable-interactivity')).Output
     # The table repeats the id; the "no installed package" message does not.
     return ($out -match [regex]::Escape($Id))
 }
 
-# Git, Python and Java come from their real installers, for every account (2026-12-01). The Scoop
-# copies were portable: one account only, no Apps entry, no py launcher, and the WezTerm "Git Bash"
-# profile (which points at Program Files\Git) never worked. The Scoop copy is
-# retired only after the installed one verified. Without winget (the CI container) or when the
-# installer does not verify, the Scoop package is used as before, so step 0 never ends up with less
-# than it had - but a failed installer is still listed as a failure.
+# winget must RUN, not merely resolve: the App Installer alias can exist with a broken package
+# behind it. `winget --version` exits 0 and prints v1.x when it works (not localized).
+function Test-WingetRuns {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+    $r = Invoke-Native -FilePath 'winget.exe' -ArgumentList @('--version')
+    return ($r.ExitCode -eq 0 -and $r.Output -match 'v\d+\.\d+')
+}
+
+# Git, gh, 7-Zip, Node, Python, Java, the VC++ and .NET runtimes all come from winget, so it is
+# checked first. App Installer ships with Windows 11 but on a fresh account it can be missing
+# until the Store registers it; -RegisterByFamilyName registers the copy already on disk (no
+# download, no Store UI). Check -> act -> verify. The caller decides what a missing winget means:
+# outside CI it is a failure (every installer below then falls back or fails), in the CI container
+# (Server Core, no App Installer possible) it is expected.
+function Ensure-Winget {
+    if (Test-WingetRuns) {
+        Write-Host "winget available: $((Invoke-Native -FilePath 'winget.exe' -ArgumentList @('--version')).Output.Trim())" -ForegroundColor Green
+        return $true
+    }
+    Write-Host "winget is not available; registering App Installer (Microsoft.DesktopAppInstaller)..." -ForegroundColor Cyan
+    try { Add-AppxPackage -RegisterByFamilyName -MainPackage 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -ErrorAction Stop }
+    catch { Write-Host "  Add-AppxPackage: $($_.Exception.Message)" -ForegroundColor Yellow }
+    Refresh-SetupEnvironment
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        if (Test-WingetRuns) {
+            Write-Host "winget available after registering App Installer." -ForegroundColor Green
+            return $true
+        }
+        Start-Sleep -Seconds 3
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Write-Host "winget still does not run. Install 'App Installer' from the Microsoft Store, then rerun 0-init-prereqs.bat." -ForegroundColor Red
+    return $false
+}
+
+# gh, 7-Zip, Python and Java come from their real installers, for every account (2026-12-01; Git
+# too, installed earlier with its own fallback). The Scoop copies were portable: one account only,
+# no Apps entry, no py launcher, no Explorer menu. The Scoop copy is retired only after the
+# installed one verified. Without winget (the CI container) or when the installer does not verify,
+# the Scoop package is used as before, so step 0 never ends up with less than it had - but outside
+# CI that is always listed as a failure (a missing winget included).
 # $Found returns the installed executable, or nothing.
 function Install-InstalledOrScoop {
     param(
@@ -348,10 +598,13 @@ function Install-InstalledOrScoop {
         [string[]]$WingetArgs = @(),
         [scriptblock]$Found,
         [string]$ScoopPackage,
-        [string[]]$Commands = @()
+        [string[]]$Commands = @(),
+        # Leave a verified install's Scoop copy in place; the caller retires it later (7-Zip: Scoop
+        # must be switched to the installed 7z first, or it loses its extractor).
+        [switch]$KeepScoopCopy
     )
 
-    $useWinget = ($env:PCSETUP_CI -ne '1') -and [bool](Get-Command winget -ErrorAction SilentlyContinue)
+    $useWinget = ($env:PCSETUP_CI -ne '1') -and [bool](Get-Command winget -ErrorAction SilentlyContinue) -and $script:WingetReady
     $haveScoop = [bool](Get-Command scoop -ErrorAction SilentlyContinue)
     if ($useWinget) {
         if (-not (& $Found)) {
@@ -361,7 +614,7 @@ function Install-InstalledOrScoop {
         $exe = & $Found
         if ($exe) {
             Write-Host "$Name installed for all accounts: $exe" -ForegroundColor Green
-            if ($haveScoop -and (Test-ScoopPackageInstalled $ScoopPackage)) {
+            if (-not $KeepScoopCopy -and $haveScoop -and (Test-ScoopPackageInstalled $ScoopPackage)) {
                 if (-not (Remove-ScoopCopy -Package $ScoopPackage -Name $Name)) { $script:Failures.Add("$Name (old Scoop copy)") }
                 Refresh-SetupEnvironment
             }
@@ -370,6 +623,14 @@ function Install-InstalledOrScoop {
         Write-Host "$Name installer did not verify; using the Scoop copy so the setup can go on." -ForegroundColor Yellow
         $script:Failures.Add("$Name installer ($WingetId) - the portable Scoop copy is used instead")
     }
+    elseif ($env:PCSETUP_CI -ne '1') {
+        # Outside the container a missing winget is not a fine reason to end up with a portable
+        # copy: it used to fall through to Scoop here without a word.
+        if (& $Found) { return $true }
+        Write-Host "$Name cannot be installed with its installer: winget is not available. Falling back to the portable Scoop copy." -ForegroundColor Red
+        $script:Failures.Add("$Name installer ($WingetId) - winget is not available; the portable Scoop copy is used instead")
+    }
+    elseif (& $Found) { return $true }
     if (-not $haveScoop) { return $false }
     return (Invoke-Logged $Name { Install-ScoopPackage $ScoopPackage $Commands })
 }
@@ -394,10 +655,328 @@ function Get-InstalledJdk([string]$Major) {
 
 # Keeps the PATH ahead of Program Files entries that a Python installer may not add.
 function Ensure-MachinePathEntry([string]$Entry) {
-    $parts = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_ })
-    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $Entry.TrimEnd('\') })) {
-        [Environment]::SetEnvironmentVariable('Path', ((@($Entry) + $parts) -join ';'), 'Machine')
+    if (-not (Test-PathHasEntry 'Machine' $Entry)) {
+        Set-PathParts 'Machine' (@($Entry) + @(Get-PathParts 'Machine'))
     }
+}
+
+function Get-InstalledGh {
+    $p = Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+}
+
+function Get-Installed7Zip {
+    $p = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+}
+
+function Get-InstalledNode {
+    $p = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+}
+
+# Git for Windows' Inno components. The defaults (read from this PC's uninstall entry, 2.56.1) are
+# ext,ext\shellhere,ext\guihere,gitlfs,assoc,assoc_sh,scalar. ext\shellhere / ext\guihere are the
+# Explorer "Open Git Bash here" / "Open Git GUI here" entries (keys git_shell / git_gui), which
+# 7-context-menu-terminal-install.bat removes in favour of its own "as Administrator" entry - so
+# every Git upgrade put them back and the two scripts fought. /COMPONENTS replaces the selection
+# (no spaces in the value, so no quotes have to survive winget's argument passing), and Inno
+# remembers it for every later upgrade, winget's included.
+$script:GitComponents = 'gitlfs,assoc,assoc_sh,scalar'
+$script:GitInstallerArgs = "/o:UseCredentialManager=Disabled /COMPONENTS=$($script:GitComponents)"
+
+function Get-GitSelectedComponents {
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1') {
+        $v = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).'Inno Setup: Selected Components'
+        if ($null -ne $v) { return [string]$v }
+    }
+    return $null
+}
+
+# An existing Git installed with the default components is reinstalled once (same version,
+# winget --force) with the list above. Check -> act -> verify against the uninstall entry.
+function Repair-GitComponents {
+    $selected = Get-GitSelectedComponents
+    if ($null -eq $selected) { return $true }   # not an Inno install we can read; nothing to do
+    $unwanted = @($selected -split ',' | Where-Object { $_ -in @('ext', 'ext\shellhere', 'ext\guihere') })
+    if ($unwanted.Count -eq 0) { return $true }
+    if (-not $script:WingetReady) {
+        Write-Host "Git still has the Explorer 'Git Bash/GUI here' components ($($unwanted -join ', ')); winget is needed to reinstall it without them." -ForegroundColor Yellow
+        return $false
+    }
+    Write-Host "Reinstalling Git without the Explorer 'Git Bash/GUI here' entries (script 7 owns that menu)..." -ForegroundColor Cyan
+    Install-WingetPackage 'Git.Git' 'Git (components)' -Force -ExtraArgs @('--scope', 'machine', '--custom', $script:GitInstallerArgs) | Out-Null
+    $selected = Get-GitSelectedComponents
+    $left = @("$selected" -split ',' | Where-Object { $_ -in @('ext\shellhere', 'ext\guihere') })
+    if ($left.Count -gt 0) {
+        Write-Host "Git components still include $($left -join ', ') after the reinstall." -ForegroundColor Red
+        return $false
+    }
+    Write-Host "Git components now: $selected" -ForegroundColor Green
+    return $true
+}
+
+# Visual C++ 2015-2022 runtimes, read where Microsoft's own installers record them:
+# HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\<arch>, Installed = 1 - in the 64-bit
+# registry view for x64 and the 32-bit view (WOW6432Node) for x86.
+function Test-VcRuntime([string]$Arch) {
+    $view = if ($Arch -eq 'x86') { [Microsoft.Win32.RegistryView]::Registry32 } else { [Microsoft.Win32.RegistryView]::Registry64 }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+    try {
+        $k = $base.OpenSubKey("SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\$Arch")
+        if (-not $k) { return $false }
+        try { return ([int]$k.GetValue('Installed', 0) -eq 1) } finally { $k.Close() }
+    }
+    finally { $base.Close() }
+}
+
+# Microsoft's own permalink, for when winget cannot run (the CI container): same signed bundle.
+function Install-VcRedistDirect([string]$Arch) {
+    $url = "https://aka.ms/vs/17/release/vc_redist.$Arch.exe"
+    $file = Join-Path $script:CacheDir "vc_redist.$Arch.exe"
+    try {
+        New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
+        [System.Net.WebClient]::new().DownloadFile($url, $file)
+        if (-not (Test-TrustedSignature -Path $file -SignerPattern 'Microsoft Corporation')) {
+            Write-Host "  $file is not validly signed by Microsoft; not run." -ForegroundColor Red
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            return
+        }
+        $r = Invoke-CommandWithStatus -Label "Installing Visual C++ Redistributable $Arch" -FilePath $file -ArgumentList @('/install', '/quiet', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
+        Write-Host "  vc_redist.$Arch.exe exit $($r.ExitCode)" -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Visual C++ $Arch download/install failed: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
+# Visual C++ x64 + x86 from Microsoft's installers (winget Microsoft.VCRedist.2015+.*), replacing
+# Scoop's vcredist-aio (a third-party repack). Verified in the registry above, never by exit code.
+# The Scoop copy is retired once both verify: its manifest has no uninstaller, so
+# `scoop uninstall vcredist-aio` only deletes the repack's own folder and shim - the runtimes it
+# once installed stay registered with Windows and are now owned by the Microsoft packages.
+function Install-VcRedist {
+    $ok = $true
+    foreach ($vc in @(
+        @{ Arch = 'x64'; Id = 'Microsoft.VCRedist.2015+.x64'; Name = 'Visual C++ Redistributable x64' },
+        @{ Arch = 'x86'; Id = 'Microsoft.VCRedist.2015+.x86'; Name = 'Visual C++ Redistributable x86' }
+    )) {
+        if ($script:WingetReady) { Install-WingetPackage $vc.Id $vc.Name | Out-Null }
+        elseif (-not (Test-VcRuntime $vc.Arch)) { Install-VcRedistDirect $vc.Arch }
+        if (Test-VcRuntime $vc.Arch) { Write-Host "$($vc.Name): installed (VC\Runtimes\$($vc.Arch) Installed=1)." -ForegroundColor Green }
+        else {
+            Write-Host "$($vc.Name) is NOT installed (VC\Runtimes\$($vc.Arch) Installed is not 1)." -ForegroundColor Red
+            $script:Failures.Add($vc.Name)
+            $ok = $false
+        }
+    }
+    if ($ok -and (Get-Command scoop -ErrorAction SilentlyContinue) -and (Test-ScoopPackageInstalled 'vcredist-aio')) {
+        if (-not (Remove-ScoopCopy -Package 'vcredist-aio' -Name 'vcredist-aio (Visual C++ repack)')) { $script:Failures.Add('vcredist-aio (old Scoop copy)') }
+    }
+    return $ok
+}
+
+# Node.js LTS from nodejs.org's MSI, when winget cannot run (the CI container) or its install did not
+# verify: the same installer winget would run, SHA256-checked against nodejs.org's SHASUMS256.txt.
+function Install-NodeMsiDirect {
+    try {
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+        # Assigned first: 5.1's Invoke-RestMethod emits a JSON array as ONE object, so piping it
+        # straight into Where-Object would test the whole array at once.
+        $index = Invoke-RestMethod 'https://nodejs.org/dist/index.json' -TimeoutSec 60
+        $lts = $index | Where-Object { $_.lts } | Select-Object -First 1
+        if (-not $lts) { Write-Host "  nodejs.org lists no LTS release." -ForegroundColor Red; return }
+        $name = "node-$($lts.version)-$arch.msi"
+        $sums = [string](Invoke-RestMethod "https://nodejs.org/dist/$($lts.version)/SHASUMS256.txt" -TimeoutSec 60)
+        $m = [regex]::Match($sums, "(?m)^([0-9a-fA-F]{64})\s+$([regex]::Escape($name))\s*$")
+        if (-not $m.Success) { Write-Host "  SHASUMS256.txt has no entry for $name." -ForegroundColor Red; return }
+        New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
+        $file = Join-Path $script:CacheDir $name
+        [System.Net.WebClient]::new().DownloadFile("https://nodejs.org/dist/$($lts.version)/$name", $file)
+        if ((Get-FileSha256 $file) -ne $m.Groups[1].Value.ToLowerInvariant()) {
+            Write-Host "  $name does not match nodejs.org's SHA256; deleted, not run." -ForegroundColor Red
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            return
+        }
+        $r = Invoke-CommandWithStatus -Label "Installing Node.js $($lts.version) (msi)" -FilePath 'msiexec.exe' -ArgumentList @('/i', $file, '/qn', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
+        Write-Host "  Node.js MSI exit $($r.ExitCode)" -ForegroundColor DarkGray
+    }
+    catch { Write-Host "  Node.js MSI download/install failed: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
+# Node.js LTS for every account (2026-12-01; it replaced Scoop's nvm, whose v2 shims needed
+# workarounds in every script that called npm and broke npm entirely on Server Core). winget's
+# OpenJS.NodeJS.LTS is the nodejs.org MSI in machine scope: Program Files\nodejs on the machine
+# PATH. Upgrades within LTS come through winget (update-all). Verified by running node and npm.
+function Install-NodeLts {
+    $node = Get-InstalledNode
+    if (-not $node) {
+        if ($script:WingetReady) {
+            Install-WingetPackage 'OpenJS.NodeJS.LTS' 'Node.js LTS' -ExtraArgs @('--scope', 'machine') | Out-Null
+            $node = Get-InstalledNode
+            if (-not $node) {
+                Write-Host "Node.js LTS installer (winget) did not verify; trying the nodejs.org MSI directly." -ForegroundColor Yellow
+                $script:Failures.Add('Node.js LTS installer (winget OpenJS.NodeJS.LTS) did not verify')
+            }
+        }
+        elseif ($env:PCSETUP_CI -ne '1') {
+            $script:Failures.Add('Node.js LTS - winget is not available; the nodejs.org MSI is used instead')
+        }
+        if (-not $node) { Install-NodeMsiDirect; $node = Get-InstalledNode }
+    }
+    if (-not $node) {
+        Write-Host "Node.js is not installed ($env:ProgramFiles\nodejs\node.exe missing)." -ForegroundColor Red
+        return $false
+    }
+    # The MSI adds Program Files\nodejs to the machine PATH; make sure, without moving it.
+    $nodeDir = Split-Path -Parent $node
+    if (-not (Test-PathHasEntry 'Machine' $nodeDir)) { $null = Set-PathEntryAfter -Scope Machine -Entry $nodeDir }
+    Refresh-SetupEnvironment
+    $nodeVersion = Get-ToolVersion -Exe $node -Pattern '^v\d+\.'
+    $npmVersion = Get-ToolVersion -Exe (Join-Path $nodeDir 'npm.cmd') -Pattern '^\d+\.\d+'
+    if (-not $nodeVersion) { Write-Host "node.exe does not run: $node" -ForegroundColor Red; return $false }
+    if (-not $npmVersion) { Write-Host "npm does not run: $(Join-Path $nodeDir 'npm.cmd')" -ForegroundColor Red; return $false }
+    Write-Host "Node.js $nodeVersion, npm $npmVersion ($nodeDir)" -ForegroundColor Green
+    return $true
+}
+
+# npm's global prefix for every account: C:\ProgramData\npm (2026-12-01). By default npm -g goes
+# to %APPDATA%\npm of whoever runs it, so the CLIs script 3 installs elevated existed for one
+# account only. Set machine-wide through NPM_CONFIG_PREFIX (env beats every npmrc except the
+# command line), the folder is admins-write / Users read+execute (a CLI on every account's PATH
+# must not be writable by any of them), and it sits on the machine PATH right after
+# Program Files\nodejs. Verified by asking npm itself: `npm config get prefix`.
+function Set-NpmGlobalPrefix {
+    $prefix = Join-Path $env:ProgramData 'npm'
+    $ok = $true
+    if (-not (Set-DirectoryAcl -Path $prefix -ReadSids @('S-1-5-32-545'))) { $ok = $false }
+    if ([Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') -ne $prefix) {
+        [Environment]::SetEnvironmentVariable('NPM_CONFIG_PREFIX', $prefix, 'Machine')
+    }
+    # A per-user value would override the machine one for that account.
+    $userPrefix = [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'User')
+    if ($userPrefix -and $userPrefix -ne $prefix) { [Environment]::SetEnvironmentVariable('NPM_CONFIG_PREFIX', $null, 'User') }
+    $env:NPM_CONFIG_PREFIX = $prefix
+    if (-not (Set-PathEntryAfter -Scope Machine -Entry $prefix -After @("$env:ProgramFiles\nodejs"))) { $ok = $false }
+    Refresh-SetupEnvironment
+    $npm = Join-Path $env:ProgramFiles 'nodejs\npm.cmd'
+    $got = (Invoke-Native -FilePath $npm -ArgumentList @('config', 'get', 'prefix')).Output
+    $got = @("$got" -split "`r?`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 1)
+    $got = if ($got.Count) { $got[0].Trim().TrimEnd('\') } else { '' }
+    if ([Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') -ne $prefix) {
+        Write-Host "NPM_CONFIG_PREFIX (machine) did not read back as $prefix." -ForegroundColor Red; $ok = $false
+    }
+    if ($got -ine $prefix) {
+        Write-Host "npm config get prefix says '$got', expected '$prefix'." -ForegroundColor Red; $ok = $false
+    }
+    if ($ok) { Write-Host "npm global prefix: $prefix (machine-wide, on the machine PATH)." -ForegroundColor Green }
+    return $ok
+}
+
+# nvm (Scoop) is retired once Node from the installer verified. `scoop uninstall nvm` runs nvm's
+# own pre_uninstall (drops scoop\persist\nvm\.nodejs from PATH) and removes NVM_HOME. Its persist
+# folder (old Node versions plus the npm globals installed into them: codex, copilot, pnpm) is then
+# deleted too: nothing of the user's lives there (npm's cache is %LOCALAPPDATA%\npm-cache) and
+# script 3 reinstalls the CLIs into C:\ProgramData\npm. If a node.exe from it is still running
+# (the console relays started by console-health.ps1), the folder is left for the next run with a
+# note - killing live services is not step 0's call. Stale PATH entries into nvm (the User PATH
+# line old script 3 added for nvm 2.x's version folder) and %APPDATA%\npm (the per-user prefix
+# the Node MSI puts on the installing account's PATH) are removed. Returns $true when nothing of
+# nvm is left that should be gone by now.
+function Remove-NvmLeftovers {
+    $ok = $true
+    if ((Get-Command scoop -ErrorAction SilentlyContinue) -and (Test-ScoopPackageInstalled 'nvm')) {
+        if (-not (Remove-ScoopCopy -Package 'nvm' -Name 'nvm (Node.js now comes from its installer)')) { $ok = $false }
+    }
+    $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }
+    $persist = Join-Path $scoopRoot 'persist\nvm'
+    if (Test-Path -LiteralPath $persist) {
+        $prefix = $persist.TrimEnd('\') + '\'
+        $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            $p = $null; try { $p = $_.Path } catch { }
+            $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($running.Count -gt 0) {
+            Write-Host ("Old nvm folder {0} kept for now: {1} process(es) still run from it ({2}). Restart them (cloudflared\start-console.bat for the console relays) and rerun step 0 to remove it." -f $persist, $running.Count, (($running | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', ')) -ForegroundColor Yellow
+        }
+        else {
+            Remove-Item -LiteralPath $persist -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $persist) {
+                Write-Host "Could not delete the old nvm folder $persist." -ForegroundColor Red
+                $ok = $false
+            }
+            else { Write-Host "Removed the old nvm folder $persist (old Node versions and their npm globals)." -ForegroundColor Green }
+        }
+    }
+    $appDataNpm = ConvertTo-PathKey (Join-Path $env:APPDATA 'npm')
+    foreach ($scope in 'User', 'Machine') {
+        if (-not (Remove-PathEntries -Scope $scope -Match { param($p) $p -match '\\scoop\\(apps|persist)\\nvm(\\|$)' -or $p -eq $appDataNpm } -Why '(nvm / per-user npm prefix)')) { $ok = $false }
+    }
+    foreach ($name in 'NVM_HOME', 'NVM_SYMLINK') {
+        foreach ($scope in 'User', 'Machine') {
+            $v = [Environment]::GetEnvironmentVariable($name, $scope)
+            if ($v -and $v -match '\\scoop\\(apps|persist)\\nvm(\\|$)') { [Environment]::SetEnvironmentVariable($name, $null, $scope) }
+            if ([Environment]::GetEnvironmentVariable($name, $scope) -match '\\scoop\\(apps|persist)\\nvm(\\|$)') {
+                Write-Host "$scope $name still points into Scoop's nvm." -ForegroundColor Red; $ok = $false
+            }
+        }
+        Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+    }
+    Refresh-SetupEnvironment
+    return $ok
+}
+
+# WSL presence without reading wsl.exe's (localized) text: the WSL package installs
+# Program Files\WSL\wsl.exe, and its wsl.exe answers `--version` with exit 0. The inbox
+# System32\wsl.exe stub that exists with the optional feature alone does neither.
+function Test-WslInstalled {
+    if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'WSL\wsl.exe')) { return $true }
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
+    return ((Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--version')).ExitCode -eq 0)
+}
+
+# WSL2 (Docker Desktop included) takes up to half the RAM without a .wslconfig: 8 GB on the 16 GB
+# laptop, where its vmmem held 4.3 GB while FFXIV ran the machine out of memory (2026-11-20).
+# Capped at 4 GB when there is no .wslconfig; an existing one is the user's and is left alone.
+# Applies at the next WSL start. Moved here from 2-setup-windows.bat (step 0 owns WSL). Returns
+# $true when the file exists afterwards (a user file without a memory= line is a note).
+function Set-WslMemoryCap {
+    $wslCfg = Join-Path $env:USERPROFILE '.wslconfig'
+    if (-not (Test-Path -LiteralPath $wslCfg)) {
+        try { [IO.File]::WriteAllText($wslCfg, "[wsl2]`r`nmemory=4GB`r`n", (New-Object Text.ASCIIEncoding)) }
+        catch { Write-Host "Could not write ${wslCfg}: $($_.Exception.Message)" -ForegroundColor Red; return $false }
+        $text = [IO.File]::ReadAllText($wslCfg)
+        if ($text -notmatch '(?m)^\[wsl2\]' -or $text -notmatch '(?m)^memory=4GB') {
+            Write-Host "$wslCfg did not read back as [wsl2] memory=4GB." -ForegroundColor Red
+            return $false
+        }
+        Write-Host "WSL memory cap: 4 GB ($wslCfg)." -ForegroundColor Green
+        return $true
+    }
+    if ([IO.File]::ReadAllText($wslCfg) -match '(?m)^\s*memory\s*=') { Write-Host "WSL memory cap: set in $wslCfg (left as is)." -ForegroundColor Yellow }
+    else { Write-Host "WSL memory cap: $wslCfg exists without a memory= line, left as is." -ForegroundColor Yellow }
+    return $true
+}
+
+# CPU maximum processor state 90 % on AC and DC in EVERY power plan (after the 2026-11-20 FFXIV
+# crashes: at 100 % the i9-14900HX overheated). Moved here from 2-setup-windows.bat: step 0 owns
+# the power settings. Verified per plan by the last two hex values of /query (current AC, DC);
+# the labels around them are localized. Returns $true when every plan reads back 90/90.
+function Set-CpuMaxProcessorState {
+    $cpuBad = @()
+    $plans = @(powercfg /list | Select-String -Pattern '[0-9a-f-]{36}' | ForEach-Object { $_.Matches[0].Value })
+    foreach ($s in $plans) {
+        powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
+        powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
+        $hex = @([regex]::Matches(((powercfg /query $s SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '), '0x[0-9a-fA-F]+') | ForEach-Object { [Convert]::ToInt32($_.Value, 16) })
+        if ($hex.Count -lt 2 -or $hex[-2] -ne 90 -or $hex[-1] -ne 90) { $cpuBad += $s }
+    }
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+    if ($plans.Count -eq 0) { Write-Host "powercfg /list returned no power plans." -ForegroundColor Red; return $false }
+    if ($cpuBad.Count -gt 0) {
+        Write-Host "CPU maximum 90 percent did not stick in: $($cpuBad -join ', ')" -ForegroundColor Red
+        return $false
+    }
+    Write-Host "CPU maximum processor state: 90 percent in every power plan ($($plans.Count))." -ForegroundColor Green
+    return $true
 }
 
 # Java 8 stays the default "java" and JAVA_HOME, as it was with Scoop. Its MSI (FeatureJavaHome,
@@ -444,19 +1023,26 @@ function Ensure-HypervisorBoot {
     # Check -> act -> verify against `bcdedit /enum {current}` (the setting names and the value
     # "Auto" are not localized). hypervisorlaunchtype is what WSL2 needs; a failure is recorded.
     # vsmlaunchtype stays a warning: it is not present on every edition.
+    # Returns $true when hypervisorlaunchtype had to be changed: that only takes effect after a
+    # reboot, so WSL2 cannot start its VM in this boot.
     Write-Host "Ensuring Windows hypervisor launch settings..." -ForegroundColor Cyan
+    $changed = $false
     foreach ($setting in 'hypervisorlaunchtype', 'vsmlaunchtype') {
-        $current = (& bcdedit /enum '{current}' 2>$null | Out-String)
+        $current = (Invoke-Native -FilePath 'bcdedit.exe' -ArgumentList @('/enum', '{current}')).Output
         if ($current -match "(?im)^\s*$setting\s+Auto\s*$") { continue }
         & bcdedit /set $setting auto | Out-Null
-        $current = (& bcdedit /enum '{current}' 2>$null | Out-String)
-        if ($current -match "(?im)^\s*$setting\s+Auto\s*$") { Write-Host "  $setting = Auto" -ForegroundColor Green }
+        $current = (Invoke-Native -FilePath 'bcdedit.exe' -ArgumentList @('/enum', '{current}')).Output
+        if ($current -match "(?im)^\s*$setting\s+Auto\s*$") {
+            Write-Host "  $setting = Auto" -ForegroundColor Green
+            if ($setting -eq 'hypervisorlaunchtype') { $changed = $true }
+        }
         elseif ($setting -eq 'hypervisorlaunchtype') {
             Write-Host "Could not set hypervisorlaunchtype=auto; WSL2 cannot start its VM until it is." -ForegroundColor Red
             $script:Failures.Add('bcdedit hypervisorlaunchtype=auto')
         }
         else { Write-Host "Could not set $setting=auto. Continuing." -ForegroundColor Yellow }
     }
+    return $changed
 }
 
 $script:CacheDir = Join-Path $env:ProgramData 'PCSetup\cache'
@@ -1006,7 +1592,7 @@ function Set-PerformancePowerNoSleep {
     #   2026-11-29. So the other source is read and reported; a run on that source sets it.
     # - Anything else (desktops with S3): the High performance plan (SCHEME_MIN) is activated,
     #   duplicated from 8c5e7fda-... first if the image does not carry it.
-    # 2-setup-windows.bat runs later and still caps CPU at 90 % in every plan (overheating).
+    # Set-CpuMaxProcessorState then caps the CPU at 90 % in every plan (overheating).
     # Check -> act -> verify; returns $true when everything read back as set.
     $ok = $true
     if (-not ('PCSetup.Power' -as [type])) {
@@ -1358,15 +1944,20 @@ function Enable-WslPrerequisites {
     Write-Host "Checking WSL prerequisites for Cloudflare console routes..." -ForegroundColor Cyan
     $requiresReboot = $false
 
-    foreach ($featureName in @('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform', 'HypervisorPlatform', 'Microsoft-Hyper-V-All')) {
+    # The WSL memory cap does not depend on WSL being installed yet: it applies at its next start.
+    if (-not (Set-WslMemoryCap)) { $script:Failures.Add('WSL memory cap (.wslconfig)') }
+
+    # WSL2 needs the WSL feature and VirtualMachinePlatform; HypervisorPlatform (the Windows
+    # Hypervisor Platform API) stays because it was enabled before and costs nothing. Full Hyper-V
+    # (Microsoft-Hyper-V-All) is NOT enabled any more (2026-12-01): WSL2 never needed it, it is
+    # missing on Home, and Docker Desktop enables what it needs itself. A machine that already has
+    # it keeps it - nothing here disables a feature.
+    foreach ($featureName in @('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform', 'HypervisorPlatform')) {
         $result = Enable-WindowsFeature -FeatureName $featureName
         if ($result -eq 'AlreadyEnabled') { continue }
         if ($result -eq 'NotAvailable') {
-            # Windows 11 Home has no Hyper-V at all; WSL2 there runs on VirtualMachinePlatform,
-            # so this is informational, not something to enable by hand after a reboot.
-            if ($featureName -eq 'Microsoft-Hyper-V-All') {
-                Write-Host "  (WSL2 does not need Hyper-V on this edition; VirtualMachinePlatform covers it.)" -ForegroundColor Yellow
-            }
+            # A feature this edition does not have cannot be enabled by hand after a reboot
+            # either; Enable-WindowsFeature already said so.
             continue
         }
         if ($result -eq 'Failed') {
@@ -1384,8 +1975,9 @@ function Enable-WslPrerequisites {
         return
     }
 
-    $wslStatus = Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--status')
-    if ($wslStatus.Output -match 'not installed') {
+    # Installed or not is decided by the WSL package itself (Program Files\WSL\wsl.exe, or a wsl.exe
+    # that answers --version), never by matching "not installed" in wsl.exe's localized text.
+    if (-not (Test-WslInstalled)) {
         # Cached Microsoft installer first (prefetched at the top of the run, signature checked);
         # winget + wsl --install only when there is none or it does not take. The MSI itself
         # needs no reboot - only the features do, and the loop above already tracked those.
@@ -1395,8 +1987,7 @@ function Enable-WslPrerequisites {
             if (Test-CachedMsiSignature $msiPath) {
                 Write-Host "Installing WSL from the cached installer $msiPath..." -ForegroundColor Cyan
                 $msiRun = Invoke-CommandWithStatus -Label 'Installing WSL (msi)' -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiPath, '/quiet', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
-                $wslStatus = Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--status')
-                if ($wslStatus.Output -notmatch 'not installed') {
+                if (Test-WslInstalled) {
                     Write-Host ("WSL installed from the cached installer (verified, msiexec exit {0}, {1:0}s)." -f $msiRun.ExitCode, $msiRun.Elapsed.TotalSeconds) -ForegroundColor Green
                     $installedFromCache = $true
                 }
@@ -1409,9 +2000,8 @@ function Enable-WslPrerequisites {
                 Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
             }
         }
-        Ensure-HypervisorBoot
         if (-not $installedFromCache) {
-            Install-WingetPackage 'Microsoft.WSL' 'Windows Subsystem for Linux' | Out-Null
+            if ($script:WingetReady) { Install-WingetPackage 'Microsoft.WSL' 'Windows Subsystem for Linux' | Out-Null }
 
             Write-Host "Installing WSL platform files..." -ForegroundColor Cyan
             $wslInstall = Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--install', '--no-distribution') -Label 'Installing WSL (wsl --install --no-distribution)'
@@ -1426,13 +2016,18 @@ function Enable-WslPrerequisites {
                 }
             }
             $requiresReboot = $true
-            $wslStatus = Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--status')
+        }
+        if (-not (Test-WslInstalled)) {
+            Write-Host "The WSL package is still not installed after this run." -ForegroundColor Yellow
+            if (-not $requiresReboot) { $script:Failures.Add('WSL package (Microsoft.WSL)') }
         }
     }
 
-    if ($wslStatus.Output -match 'virtualization is not enabled|Virtual Machine Platform') {
-        Ensure-HypervisorBoot
-        Write-Host "WSL2 is installed but cannot start in this boot. Reboot Windows, then rerun 0-init-prereqs.bat." -ForegroundColor Yellow
+    # The hypervisor must launch at boot for WSL2's VM. Checked on every run (bcdedit, not
+    # localized), not only after reading "virtualization is not enabled" in wsl.exe's text: a
+    # value that had to be changed only applies after a reboot.
+    if (Ensure-HypervisorBoot) {
+        Write-Host "The hypervisor was off at boot; WSL2 cannot start in this boot. Reboot Windows, then rerun 0-init-prereqs.bat." -ForegroundColor Yellow
         $requiresReboot = $true
     }
 
@@ -1470,10 +2065,18 @@ function Set-RebootRequiredFlag {
 }
 
 $script:Failures = New-Object System.Collections.Generic.List[string]
+# Set by Ensure-Winget below; every winget-backed install checks it.
+$script:WingetReady = $false
 
 # Set again by Enable-WslPrerequisites only when this run still needs a reboot.
 $script:RebootFlagPath = Join-Path $env:ProgramData 'PCSetup\reboot-required.flag'
-$null = New-Item -ItemType Directory -Path (Split-Path -Parent $script:RebootFlagPath) -Force -ErrorAction SilentlyContinue
+# %ProgramData%\PCSetup holds the reboot flag, the resume counter, downloaded installers (cache)
+# and the portable bootstrap git that may be put on PATH - so no other account may write there.
+# ProgramData hands Users create/write on new folders; this one is Administrators + SYSTEM only,
+# and an existing folder is repaired. Checked with Get-Acl.
+if (-not (Set-DirectoryAcl -Path (Split-Path -Parent $script:RebootFlagPath))) {
+    $script:Failures.Add("ACL of $(Split-Path -Parent $script:RebootFlagPath) (Administrators + SYSTEM only)")
+}
 Remove-Item -LiteralPath $script:RebootFlagPath -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $script:RebootFlagPath) {
     # A stale flag would make remote-call.ps1 reboot for nothing at the end of this run.
@@ -1504,6 +2107,10 @@ if ($env:PCSETUP_CI -eq '1') {
 }
 elseif (-not (Invoke-Logged 'Power settings' { Set-PerformancePowerNoSleep })) {
     $script:Failures.Add('Power settings (best performance / never sleep) did not stick (see above)')
+}
+# The 90 % CPU cap in every plan, after the plan above is chosen (it covers that plan too).
+if ($env:PCSETUP_CI -ne '1' -and -not (Invoke-Logged 'CPU maximum 90 percent' { Set-CpuMaxProcessorState })) {
+    $script:Failures.Add('CPU maximum processor state 90')
 }
 
 if ($env:PCSETUP_CI -eq '1') {
@@ -1564,7 +2171,7 @@ else {
         $needWsl = $true
         $needDistro = $true
         if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-            $needWsl = ((Invoke-ProcessCapture -FilePath 'wsl.exe' -ArgumentList @('--status')).Output -match 'not installed')
+            $needWsl = -not (Test-WslInstalled)
             $needDistro = -not (Test-WslDistroRegistered)
         }
         if ($needWsl -or $needDistro) {
@@ -1587,33 +2194,64 @@ else {
         Write-Host "WSL prefetch could not be started ($($_.Exception.Message)); the WSL section will download on its own." -ForegroundColor Yellow
     }
 }
-Set-PathEntryFirst "$env:USERPROFILE\scoop\shims" 'Machine'
-Set-PathEntryFirst "$env:ProgramData\scoop\shims" 'Machine'
-Refresh-SetupEnvironment
+# Machine PATH hygiene: the user's Scoop shims off the machine PATH, Scoop's global shims after
+# Windows' own folders (see Repair-ScoopMachinePath). Check -> act -> verify, every run.
+if (-not (Repair-ScoopMachinePath)) { $script:Failures.Add('Machine PATH (Scoop shims) could not be repaired') }
 
-# ─────────────────────────────────────────────
-# Git and GitHub CLI first, from portable zips, before any package manager exists.
+# ---------------------------------------------
+# winget first: Git, gh, 7-Zip, Node, Python, Java and the runtimes all come from it. Outside the
+# container a winget that does not run is a failure (each installer below then falls back to a
+# portable copy, or fails, and says so). Server Core cannot have App Installer, so CI never uses it.
+# ---------------------------------------------
+if ($env:PCSETUP_CI -eq '1') {
+    Write-Host "SKIP: CI mode - no winget on Server Core; the fallbacks below are used." -ForegroundColor Yellow
+    $script:WingetReady = $false
+}
+else {
+    $script:WingetReady = Ensure-Winget
+    if (-not $script:WingetReady) { $script:Failures.Add('winget (App Installer) does not run - the installers below fall back or fail') }
+}
+
+# ---------------------------------------------
+# Git first, from its real installer (Git.Git, machine scope), before anything needs it.
 #
 # Scoop cannot function without git: "scoop update" and every "scoop bucket add" are git
-# operations. The previous order ran "scoop update" and only then installed git *through Scoop*,
+# operations. The original order ran "scoop update" and only then installed git *through Scoop*,
 # so on a machine without git the run died at "Scoop update failed" before ever reaching the line
-# that would have fixed it. Bootstrapping from the official release zips needs nothing but a
-# network connection - no Chocolatey, no Scoop, no MSI, no admin-only installer.
-#
-# Scoop still installs its own managed git/gh further down; those shims take precedence because
-# bootstrap paths are appended last in Refresh-SetupEnvironment.
-# ─────────────────────────────────────────────
-$bootstrapArch = Get-BootstrapArchitecture
-Install-BootstrapTool -Name 'git' -Command 'git' -Repo 'git-for-windows/git' `
-    -AssetPattern "MinGit-*-$($bootstrapArch.MinGit).zip" -ExcludePattern '*busybox*' -BinSubPath 'cmd'
-Install-BootstrapTool -Name 'gh' -Command 'gh' -Repo 'cli/cli' `
-    -AssetPattern "gh_*_windows_$($bootstrapArch.Gh).zip" -BinSubPath 'bin'
-
-foreach ($required in 'git', 'gh') {
-    if (-not (Get-Command $required -ErrorAction SilentlyContinue)) {
-        throw "$required is not available after bootstrap; Scoop bucket operations would fail."
+# that would have fixed it. Now Git for Windows is installed for every account before Scoop
+# exists. The portable MinGit zip (signature-checked) is only the fallback where winget cannot run
+# - the CI container - and is removed again once an installed Git is there. gh is no longer
+# bootstrapped at all: it comes from its MSI further down.
+# ---------------------------------------------
+$installedGit = Get-InstalledGit
+if (-not $installedGit -and $script:WingetReady) {
+    Install-WingetPackage 'Git.Git' 'Git' -ExtraArgs @('--scope', 'machine', '--custom', $script:GitInstallerArgs) | Out-Null
+    Refresh-SetupEnvironment
+    $installedGit = Get-InstalledGit
+    if (-not $installedGit) { $script:Failures.Add('Git installer (Git.Git) did not verify') }
+}
+elseif (-not $installedGit -and $env:PCSETUP_CI -ne '1') {
+    $script:Failures.Add('Git installer (Git.Git) - winget is not available')
+}
+if ($installedGit) {
+    # /o:UseCredentialManager=Disabled is in $script:GitInstallerArgs: no credential store, keys
+    # come from .secrets. Components: see Repair-GitComponents.
+    if (-not (Repair-GitComponents)) { $script:Failures.Add("Git components (Explorer 'Git Bash/GUI here' still selected)") }
+    $gitVersion = Get-ToolVersion -Exe $installedGit -Pattern '^git version'
+    if ($gitVersion) { Write-Host "Git: $gitVersion ($installedGit)" -ForegroundColor Green }
+    else { Write-Host "Git is installed but does not run: $installedGit" -ForegroundColor Red; $script:Failures.Add('Git does not run') }
+    if (-not (Clear-GitSystemCredentialHelper $installedGit)) { $script:Failures.Add('Git system credential helper could not be removed') }
+    $null = Remove-BootstrapCopy 'git'
+}
+else {
+    $bootstrapArch = Get-BootstrapArchitecture
+    if (-not (Install-BootstrapTool -Name 'git' -Command 'git' -Repo 'git-for-windows/git' `
+            -AssetPattern "MinGit-*-$($bootstrapArch.MinGit).zip" -ExcludePattern '*busybox*' -BinSubPath 'cmd')) {
+        $script:Failures.Add('git (portable MinGit fallback) - Scoop bucket operations will fail')
     }
 }
+# The gh bootstrap of older runs (a portable copy in ProgramData, put on PATH) is not used any more.
+$null = Remove-BootstrapCopy 'gh'
 
 # The repo's pre-commit hook (it stamps .v) lives in .githooks\, and git only runs it once
 # core.hooksPath points there - a setting no clone carries, so on every freshly cloned machine
@@ -1622,40 +2260,29 @@ foreach ($required in 'git', 'gh') {
 # online run's temp workspace is not one) and Documents\PCSetup. A warning, never a failure.
 Invoke-Logged 'git hooks' { Enable-PCSetupGitHooks } | Out-Null
 
-if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing Chocolatey bootstrap..." -ForegroundColor Cyan
-    try {
-        $chocoInstallScript = (Invoke-WebRequest -Uri 'https://community.chocolatey.org/install.ps1' -UseBasicParsing -TimeoutSec 120).Content
-        Invoke-Expression $chocoInstallScript
-    }
-    catch {
-        throw "Chocolatey bootstrap failed: $($_.Exception.Message)"
-    }
+# Chocolatey is no longer installed or used (2026-12-01): everything it used to provide comes from
+# winget in machine scope or from Scoop. An existing Chocolatey is left alone, not uninstalled.
 
-    Refresh-SetupEnvironment
-}
-else {
-    Write-Host "Chocolatey already installed, skipping bootstrap..." -ForegroundColor Yellow
-}
-
-if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-    throw 'Chocolatey is not available after installation.'
-}
-
+# Scoop stays for what has no installer: `scoop install -g` portables (OnTopReplica,
+# TwitchDownloaderCLI), the nerd font, and Scoop's own helpers (innounp, dark). Its extractor is
+# the installed 7-Zip (use_external_7zip, below).
 if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Scoop..." -ForegroundColor Cyan
-    $installer = Join-Path $env:TEMP 'scoop-install.ps1'
-    Invoke-WebRequest -Uri 'https://get.scoop.sh' -OutFile $installer -UseBasicParsing
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -RunAsAdmin
+    try {
+        $installer = Join-Path $env:TEMP 'scoop-install.ps1'
+        Invoke-WebRequest -Uri 'https://get.scoop.sh' -OutFile $installer -UseBasicParsing -ErrorAction Stop
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -RunAsAdmin
+    }
+    catch { Write-Host "Scoop install failed: $($_.Exception.Message)" -ForegroundColor Red }
     Refresh-SetupEnvironment
 }
 
 # From here on one failed item never aborts the rest (convention 4): each is verified against the
 # real state and recorded in $script:Failures, and the script exits 1 listing them at the end.
-# The throws used to stop everything at the first hiccup - a Temurin download error left nvm,
-# Node, the .NET 3.5 collection and all of WSL undone, and script 3 then said "run step 0 first"
+# The throws used to stop everything at the first hiccup - a Temurin download error left Node,
+# the .NET 3.5 collection and all of WSL undone, and script 3 then said "run step 0 first"
 # about a step 0 that had run. Only true dependencies are gated: nothing installs through Scoop
-# without Scoop, and Node needs nvm.
+# without Scoop.
 $scoopReady = [bool](Get-Command scoop -ErrorAction SilentlyContinue)
 if (-not $scoopReady) {
     Write-Host 'Scoop is not available after installation; every Scoop package below is skipped.' -ForegroundColor Red
@@ -1673,15 +2300,6 @@ if ($scoopReady) {
     }
 }
 
-# Git, Python and Java come from their real installers for every account; the Scoop package is only
-# the fallback where winget is missing (CI) or the installer did not verify (recorded as a failure).
-if (-not (Install-InstalledOrScoop -Name 'Git' -WingetId 'Git.Git' -WingetArgs @('--custom', '/o:UseCredentialManager=Disabled') `
-        -Found { Get-InstalledGit } -ScoopPackage 'git' -Commands @('git'))) { $script:Failures.Add('Git') }
-$installedGit = Get-InstalledGit
-if ($installedGit -and -not (Clear-GitSystemCredentialHelper $installedGit)) {
-    $script:Failures.Add('Git system credential helper could not be removed')
-}
-
 if ($scoopReady) {
     foreach ($bucket in 'extras', 'versions', 'java', 'nerd-fonts') {
         $buckets = & scoop bucket list 2>$null | Out-String
@@ -1695,12 +2313,66 @@ if ($scoopReady) {
         }
     }
 
-    foreach ($pkg in @(
-        @{ Name = '7-Zip'; Package = '7zip'; Commands = @('7z') },
-        @{ Name = 'GitHub CLI'; Package = 'gh'; Commands = @('gh') }
-    )) {
-        $p = $pkg
-        if (-not (Invoke-Logged $p.Name { Install-ScoopPackage $p.Package $p.Commands })) { $script:Failures.Add($p.Name) }
+}
+
+# Git without its installer (CI, or the installer failed - already recorded): Scoop's full Git, not
+# just MinGit, because script 7 needs git-bash.exe. With the installed Git verified, an old Scoop
+# copy is retired.
+if (-not (Get-InstalledGit)) {
+    if ($scoopReady) {
+        if (-not (Invoke-Logged 'Git (Scoop fallback)' { Install-ScoopPackage 'git' @('git') })) { $script:Failures.Add('Git') }
+    }
+    elseif (-not (Get-Command git -ErrorAction SilentlyContinue)) { $script:Failures.Add('Git') }
+}
+elseif ($scoopReady -and (Test-ScoopPackageInstalled 'git')) {
+    if (-not (Remove-ScoopCopy -Package 'git' -Name 'Git')) { $script:Failures.Add('Git (old Scoop copy)') }
+    Refresh-SetupEnvironment
+}
+
+# GitHub CLI from its MSI (GitHub.cli, machine scope: Program Files\GitHub CLI on the machine PATH),
+# replacing the portable bootstrap and the Scoop copy, which is retired once the MSI verified.
+if (-not (Install-InstalledOrScoop -Name 'GitHub CLI' -WingetId 'GitHub.cli' `
+        -Found { Get-InstalledGh } -ScoopPackage 'gh' -Commands @('gh'))) { $script:Failures.Add('GitHub CLI') }
+$ghExe = Get-InstalledGh
+if (-not $ghExe) { $ghCmd = Get-Command gh -ErrorAction SilentlyContinue | Select-Object -First 1; if ($ghCmd) { $ghExe = $ghCmd.Source } }
+$ghVersion = Get-ToolVersion -Exe $ghExe -Pattern '^gh version'
+if ($ghVersion) { Write-Host "GitHub CLI: $ghVersion ($ghExe)" -ForegroundColor Green }
+else { Write-Host "GitHub CLI does not run." -ForegroundColor Red; $script:Failures.Add('GitHub CLI does not run') }
+
+# 7-Zip from its MSI (7zip.7zip, machine scope) - the one with the Explorer menu, for every account.
+# Step 0 owns it (2026-12-01; it was a script 2 row plus Scoop's copy). Scoop then uses it as its
+# extractor (use_external_7zip, which finds 7z on PATH - the MSI does not add itself, so its folder
+# is appended to the machine PATH), and only then is Scoop's own 7zip retired, so Scoop is never
+# without an extractor. The Scoop 7zip uninstaller only drops its own HKCU menu entries.
+if (-not (Install-InstalledOrScoop -Name '7-Zip' -WingetId '7zip.7zip' -Found { Get-Installed7Zip } `
+        -ScoopPackage '7zip' -Commands @('7z') -KeepScoopCopy)) { $script:Failures.Add('7-Zip') }
+$sevenZip = Get-Installed7Zip
+if ($sevenZip) {
+    if (-not (Set-PathEntryAfter -Scope Machine -Entry (Split-Path -Parent $sevenZip))) { $script:Failures.Add('7-Zip on the machine PATH') }
+    Refresh-SetupEnvironment
+    $sevenZipVersion = Get-ToolVersion -Exe $sevenZip -ArgumentList @('i') -Pattern '7-Zip'
+    $resolved = @(Get-Command 7z -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $sevenZipVersion) { Write-Host "7-Zip does not run: $sevenZip" -ForegroundColor Red; $script:Failures.Add('7-Zip does not run') }
+    elseif ($resolved.Count -eq 0 -or $resolved[0].Source -ine $sevenZip) {
+        Write-Host "7z resolves to $(if ($resolved.Count) { $resolved[0].Source } else { 'nothing' }), not $sevenZip." -ForegroundColor Red
+        $script:Failures.Add('7z on PATH is not the installed 7-Zip')
+    }
+    else {
+        Write-Host "7-Zip: $sevenZipVersion ($sevenZip)" -ForegroundColor Green
+        if ($scoopReady) {
+            $null = & scoop config use_external_7zip true
+            if ((& scoop config use_external_7zip | Out-String) -match 'true') {
+                Write-Host "Scoop extracts with the installed 7-Zip (use_external_7zip = true)." -ForegroundColor Green
+                if (Test-ScoopPackageInstalled '7zip') {
+                    if (-not (Remove-ScoopCopy -Package '7zip' -Name '7-Zip')) { $script:Failures.Add('7-Zip (old Scoop copy)') }
+                    Refresh-SetupEnvironment
+                }
+            }
+            else {
+                Write-Host "scoop config use_external_7zip did not read back as true; Scoop's own 7zip is kept." -ForegroundColor Red
+                $script:Failures.Add('Scoop use_external_7zip')
+            }
+        }
     }
 }
 
@@ -1714,31 +2386,76 @@ if ($installedPython) {
     Ensure-MachinePathEntry (Join-Path $pyDir 'Scripts')
     Ensure-MachinePathEntry $pyDir
     Refresh-SetupEnvironment
+    $pyVersion = Get-ToolVersion -Exe $installedPython -Pattern '^Python 3\.'
+    if ($pyVersion) { Write-Host "$pyVersion ($installedPython)" -ForegroundColor Green }
+    else { Write-Host "Python is installed but does not run: $installedPython" -ForegroundColor Red; $script:Failures.Add('Python does not run') }
 }
 
-# Visual C++: Scoop first, winget as the fallback; a failure means neither verified.
-$vcredistOk = $scoopReady -and (Install-FirstAvailableScoopPackage 'Visual C++ redistributables' @('vcredist-aio', 'vcredist2022', 'vcredist') @())
-if (-not $vcredistOk) {
-    foreach ($vc in @(
-        @{ Id = 'Microsoft.VCRedist.2015+.x64'; Name = 'Visual C++ Redistributable x64' },
-        @{ Id = 'Microsoft.VCRedist.2015+.x86'; Name = 'Visual C++ Redistributable x86' }
-    )) {
-        if (-not (Install-WingetPackage $vc.Id $vc.Name)) { $script:Failures.Add($vc.Name) }
+# Visual C++ 2015-2022 x64 + x86 from Microsoft's installers; Scoop's vcredist-aio repack is retired.
+try { $null = Install-VcRedist }
+catch { Write-Host "Visual C++ redistributables: $($_.Exception.Message)" -ForegroundColor Red; $script:Failures.Add('Visual C++ redistributables') }
+
+# .NET Desktop Runtimes 8 and 9 (6 is out of support and no longer installed; an existing one is
+# left alone). Verified with `dotnet --list-runtimes`, not winget's word.
+$dotnetRuntimes = @(
+    @{ Id = 'Microsoft.DotNet.DesktopRuntime.8'; Name = '.NET 8 Desktop Runtime'; Major = '8' },
+    @{ Id = 'Microsoft.DotNet.DesktopRuntime.9'; Name = '.NET 9 Desktop Runtime'; Major = '9' }
+)
+if (-not $script:WingetReady) {
+    # Server Core has no App Installer and it cannot be added: nothing can install these there.
+    # Outside CI the missing winget is already recorded as a failure above.
+    foreach ($runtime in $dotnetRuntimes) { Write-Host "SKIP: CI mode - $($runtime.Name) needs winget, which Server Core cannot have." -ForegroundColor Yellow }
+}
+else {
+    foreach ($runtime in $dotnetRuntimes) { Install-WingetPackage $runtime.Id $runtime.Name | Out-Null }
+    $dotnetExe = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
+    $runtimeList = if (Test-Path -LiteralPath $dotnetExe) { (Invoke-Native -FilePath $dotnetExe -ArgumentList @('--list-runtimes')).Output } else { '' }
+    foreach ($runtime in $dotnetRuntimes) {
+        if ($runtimeList -match "(?m)^Microsoft\.WindowsDesktop\.App $($runtime.Major)\.") { Write-Host "$($runtime.Name): present (dotnet --list-runtimes)." -ForegroundColor Green }
+        else { Write-Host "$($runtime.Name) is not listed by dotnet --list-runtimes." -ForegroundColor Red; $script:Failures.Add($runtime.Name) }
+    }
+    # Retire .NET 6 left by older runs (out of support since 2024-11; the owner chose to drop it,
+    # 2026-12-01). Machine scope, so winget uninstalls it from this elevated process, no prompt.
+    if (Test-WingetPackageInstalled 'Microsoft.DotNet.DesktopRuntime.6') {
+        Write-Host 'Removing the .NET 6 Desktop Runtime (out of support; 8 and 9 are installed)...' -ForegroundColor Cyan
+        $null = Invoke-Native -FilePath 'winget.exe' -ArgumentList @('uninstall', '--id', 'Microsoft.DotNet.DesktopRuntime.6', '-e', '--all-versions', '--silent', '--accept-source-agreements', '--disable-interactivity')
+        $after = if (Test-Path -LiteralPath $dotnetExe) { (Invoke-Native -FilePath $dotnetExe -ArgumentList @('--list-runtimes')).Output } else { '' }
+        if ($after -match '(?m)^Microsoft\.WindowsDesktop\.App 6\.') { Write-Host '.NET 6 Desktop Runtime is still listed by dotnet --list-runtimes.' -ForegroundColor Red; $script:Failures.Add('.NET 6 removal') }
+        else { Write-Host '.NET 6 Desktop Runtime removed.' -ForegroundColor Green }
     }
 }
 
-foreach ($runtime in @(
-    @{ Id = 'Microsoft.DotNet.DesktopRuntime.6'; Name = '.NET 6 Desktop Runtime' },
-    @{ Id = 'Microsoft.DotNet.DesktopRuntime.8'; Name = '.NET 8 Desktop Runtime' },
-    @{ Id = 'Microsoft.DotNet.DesktopRuntime.9'; Name = '.NET 9 Desktop Runtime' }
-)) {
-    if ($env:PCSETUP_CI -eq '1' -and -not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        # Server Core has no App Installer and it cannot be added: nothing can install these there.
-        Write-Host "SKIP: CI mode - $($runtime.Name) needs winget, which Server Core cannot have." -ForegroundColor Yellow
-        continue
+# Chocolatey is no longer used by anything here (2026-12-01). A copy left by an older run that holds
+# no package but itself is removed: its folder, its PATH entry and its environment variables. One
+# that still holds packages is left alone and named, since removing it would orphan them.
+function Remove-UnusedChocolatey {
+    $root = [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine')
+    if (-not $root) { $root = Join-Path $env:ProgramData 'chocolatey' }
+    $choco = Join-Path $root 'bin\choco.exe'
+    if (-not (Test-Path -LiteralPath $choco)) { return }
+    $pkgs = @((Invoke-Native -FilePath $choco -ArgumentList @('list', '--limit-output')).Output -split "`n" |
+        Where-Object { $_ -match '^([^|\s]+)\|' } | ForEach-Object { ($_ -split '\|')[0] } |
+        Where-Object { $_ -notmatch '^chocolatey(-.*-extension|-core\.extension)?$' })
+    if ($pkgs.Count -gt 0) {
+        Write-Host "Chocolatey still holds $($pkgs -join ', '); left in place (move them to winget, then it is removed here)." -ForegroundColor Yellow
+        return
     }
-    if (-not (Install-WingetPackage $runtime.Id $runtime.Name)) { $script:Failures.Add($runtime.Name) }
+    Write-Host "Removing Chocolatey (nothing uses it any more; it holds no package): $root" -ForegroundColor Cyan
+    try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop } catch { Write-Host "  $($_.Exception.Message)" -ForegroundColor Yellow }
+    $rootKey = $root.TrimEnd('\')
+    $null = Remove-PathEntries -Scope Machine -Match { param($k) $k -like "$rootKey*" } -Why '(Chocolatey)'
+    foreach ($scope in 'Machine', 'User') {
+        foreach ($v in 'ChocolateyInstall', 'ChocolateyLastPathUpdate', 'ChocolateyToolsLocation') {
+            if ([Environment]::GetEnvironmentVariable($v, $scope)) { [Environment]::SetEnvironmentVariable($v, $null, $scope) }
+        }
+    }
+    Send-EnvironmentChange
+    if ((Test-Path -LiteralPath $choco) -or [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine')) {
+        Write-Host '  Chocolatey is still there.' -ForegroundColor Red; $script:Failures.Add('Chocolatey removal')
+    }
+    else { Write-Host '  Chocolatey removed.' -ForegroundColor Green }
 }
+try { Remove-UnusedChocolatey } catch { Write-Host "Chocolatey removal: $($_.Exception.Message)" -ForegroundColor Red; $script:Failures.Add('Chocolatey removal') }
 
 # Temurin's MSI installs into a versioned folder (jdk-8.0.514.1-hotspot) that changes on every
 # update, so nothing may point at it directly. Java 8 is the default "java" and JAVA_HOME, as it
@@ -1753,6 +2470,14 @@ if (-not (Install-InstalledOrScoop -Name 'Temurin Java 8' -WingetId 'EclipseAdop
         -WingetArgs @('--custom', 'ADDLOCAL=FeatureMain,FeatureEnvironment,FeatureJarFileRunWith,FeatureJavaHome') `
         -Found { Get-InstalledJdk '8' } -ScoopPackage 'temurin8-jdk')) { $script:Failures.Add('Temurin Java 8') }
 if (-not (Set-JavaDefault)) { $script:Failures.Add('JAVA_HOME (Java 8) could not be set') }
+foreach ($major in '17', '8') {
+    $javaExe = Get-InstalledJdk $major
+    if (-not $javaExe) { continue }   # Scoop fallback (already recorded) or not installed (recorded)
+    # java -version writes to stderr; Invoke-Native merges it.
+    $javaVersion = Get-ToolVersion -Exe $javaExe -ArgumentList @('-version') -Pattern 'version "'
+    if ($javaVersion) { Write-Host "Java ${major}: $javaVersion" -ForegroundColor Green }
+    else { Write-Host "Temurin Java $major is installed but does not run: $javaExe" -ForegroundColor Red; $script:Failures.Add("Temurin Java $major does not run") }
+}
 
 # Shortcuts left pointing at the removed Scoop copies (Unlock PDF's javaw, Git Bash pins) are
 # repointed in place. javaw/java go through %JAVA_HOME%, which the Java 8 MSI keeps current.
@@ -1760,36 +2485,20 @@ if ($env:PCSETUP_CI -ne '1') {
     $null = Repair-ScoopShortcuts -TargetMap @{ 'javaw.exe' = '%JAVA_HOME%\bin\javaw.exe'; 'java.exe' = '%JAVA_HOME%\bin\java.exe' }
 }
 
+# Node.js LTS for every account from its installer (replaces Scoop's nvm), then the machine-wide
+# npm prefix, then nvm is retired - in that order, so a failed install never leaves the machine
+# with no Node at all. Script 3 installs the npm CLIs into the prefix.
 $nodeReady = $false
-if ($scoopReady -and (Invoke-Logged 'nvm' { Install-ScoopPackage 'nvm' @('nvm') })) {
-    Refresh-SetupEnvironment
-    Write-Host "Installing/checking Node.js LTS via nvm..." -ForegroundColor Cyan
-    & nvm install lts
-    Refresh-SetupEnvironment
-    Write-Host "Activating Node.js LTS via nvm..." -ForegroundColor Cyan
-    & nvm use lts
-    Refresh-SetupEnvironment
-    # Verify what scripts 3 and later rely on rather than nvm's exit codes. nvm 2.0 (scoop main
-    # bucket since September 2026) is shim-based and has no npm.cmd on PATH; asking for "npm"
-    # lets PATHEXT pick the .exe shim or 1.x's .cmd - asking for npm.cmd failed every fresh
-    # install the day the bucket moved to 2.0.
-    $nodeVersion = ''
-    if (Get-Command node -ErrorAction SilentlyContinue) { $nodeVersion = [string](& node --version 2>$null) }
-    if ($nodeVersion -notmatch '^v\d+') {
-        Write-Host 'node does not run after nvm install/use lts.' -ForegroundColor Red
-        $script:Failures.Add('Node.js LTS (nvm)')
-    }
-    elseif (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-        Write-Host 'npm is not on PATH after nvm use lts.' -ForegroundColor Red
-        $script:Failures.Add('npm (nvm)')
-    }
-    else {
-        $nodeReady = $true
-        Write-Host ("Node.js {0}; npm resolved to {1}" -f $nodeVersion.Trim(), (Get-Command npm).Source) -ForegroundColor Green
-    }
+try { $nodeReady = [bool](Install-NodeLts) }
+catch { Write-Host "Node.js LTS: $($_.Exception.Message)" -ForegroundColor Red }
+if (-not $nodeReady) {
+    $script:Failures.Add('Node.js LTS / npm do not run (Program Files\nodejs)')
 }
-elseif ($scoopReady) {
-    $script:Failures.Add('nvm')
+elseif (-not (Set-NpmGlobalPrefix)) {
+    $script:Failures.Add('npm global prefix C:\ProgramData\npm (NPM_CONFIG_PREFIX, ACL, machine PATH)')
+}
+elseif (-not (Remove-NvmLeftovers)) {
+    $script:Failures.Add('nvm leftovers could not be removed (see above)')
 }
 
 # Collect the .NET Framework 3.5 enable started at the top. If DISM is still busy, the status

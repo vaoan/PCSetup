@@ -17,8 +17,7 @@ if "%PCSETUP_CI%"=="1" (
     exit /b 0
 )
 
-:: Add-MpPreference/Get-MpPreference (Defender), Get-PackageProvider and Install-Module all live
-:: in modules. Inheriting PowerShell 7's PSModulePath makes Windows PowerShell refuse to load
+:: Add-MpPreference/Get-MpPreference (Defender) live in a module. Inheriting PowerShell 7's PSModulePath makes Windows PowerShell refuse to load
 :: them, so every exclusion here would silently do nothing.
 set "PSModulePath="
 
@@ -60,8 +59,18 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     try { $gp = [string](Get-Content -LiteralPath $cfg.FullName -Raw ^| ConvertFrom-Json).GamePath } catch { $gp = '' }
 >>"%SCRIPT%" echo     if ($gp -and (Test-Path -LiteralPath $gp)) { $exclusions += (Get-Item -LiteralPath $gp).FullName }
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo # ...and the Steam edition in any Steam library (libraryfolders.vdf lists them).
->>"%SCRIPT%" echo $steamRoot = [string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath -replace '/', '\'
+>>"%SCRIPT%" echo # ...and the Steam edition in any Steam library (libraryfolders.vdf lists them). Steam is resolved the way
+>>"%SCRIPT%" echo # Valve records it: this account's SteamPath (HKCU, only once Steam has run for it), the installer's
+>>"%SCRIPT%" echo # InstallPath (HKLM, every account - on this PC HKCU SteamPath was EMPTY and HKLM held
+>>"%SCRIPT%" echo # C:\Program Files (x86)\Steam, so neither the exclusion nor the library scan happened), then the default.
+>>"%SCRIPT%" echo # Valve stores SteamPath as "c:/program files (x86)/steam"; 5.1's -LiteralPath rejects the forward slashes.
+>>"%SCRIPT%" echo $steamCandidates = @(
+>>"%SCRIPT%" echo     ([string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath -replace '/', '\'),
+>>"%SCRIPT%" echo     ([string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' -ErrorAction SilentlyContinue).InstallPath -replace '/', '\'),
+>>"%SCRIPT%" echo     "${env:ProgramFiles(x86)}\Steam"
+>>"%SCRIPT%" echo )
+>>"%SCRIPT%" echo $steamRoot = $steamCandidates ^| Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'steam.exe')) } ^| Select-Object -First 1
+>>"%SCRIPT%" echo if ($steamRoot) { $steamRoot = (Get-Item -LiteralPath $steamRoot).FullName }
 >>"%SCRIPT%" echo $vdf = if ($steamRoot) { Join-Path $steamRoot 'steamapps\libraryfolders.vdf' } else { $null }
 >>"%SCRIPT%" echo if ($vdf -and (Test-Path -LiteralPath $vdf)) {
 >>"%SCRIPT%" echo     foreach ($m in [regex]::Matches((Get-Content -LiteralPath $vdf -Raw), '"path"\s+"([^"]+)"')) {
@@ -69,21 +78,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         if (Test-Path -LiteralPath $game) { $exclusions += (Get-Item -LiteralPath $game).FullName }
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }
->>"%SCRIPT%" echo # Whatever Scoop actually installed lands under one root; exclude the real one.
->>"%SCRIPT%" echo if (Get-Command scoop -ErrorAction SilentlyContinue) {
->>"%SCRIPT%" echo     foreach ($app in 'steam', 'wezterm') {
->>"%SCRIPT%" echo         $prefix = ^& scoop prefix $app 2^>$null 6^>$null
->>"%SCRIPT%" echo         if ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix)) { $exclusions += $prefix }
->>"%SCRIPT%" echo     }
->>"%SCRIPT%" echo }
->>"%SCRIPT%" echo # The Steam the client actually runs from is the one Valve registers. A hand-installed Steam in
->>"%SCRIPT%" echo # Program Files (x86) got no exclusion at all while an empty Scoop copy did (2026-11-19).
->>"%SCRIPT%" echo # Valve stores it as "c:/program files (x86)/steam"; 5.1's -LiteralPath rejects the forward slashes.
->>"%SCRIPT%" echo $steamReg = [string](Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath -replace '/', '\'
->>"%SCRIPT%" echo if ($steamReg -and (Test-Path -LiteralPath $steamReg)) { $exclusions += (Get-Item -LiteralPath $steamReg).FullName }
->>"%SCRIPT%" echo # Drop exclusions this script added earlier for a Steam that no longer exists (the old Scoop copy).
+>>"%SCRIPT%" echo # The Steam the client actually runs from (resolved above). Steam and WezTerm come from their real
+>>"%SCRIPT%" echo # installers now (scripts 6 and 2), so there is no Scoop copy to exclude any more. A hand-installed Steam
+>>"%SCRIPT%" echo # in Program Files (x86) got no exclusion at all while an empty Scoop copy did (2026-11-19).
+>>"%SCRIPT%" echo if ($steamRoot) { $exclusions += $steamRoot }
+>>"%SCRIPT%" echo # Drop exclusions this script added earlier for Scoop copies that no longer exist (Steam, WezTerm).
 >>"%SCRIPT%" echo foreach ($old in @((Get-MpPreference).ExclusionPath)) {
->>"%SCRIPT%" echo     if ($old -and $old -match '\\scoop\\apps\\steam\\' -and -not (Test-Path -LiteralPath $old)) {
+>>"%SCRIPT%" echo     if ($old -and $old -match '\\scoop\\apps\\(steam^|wezterm)\\' -and -not (Test-Path -LiteralPath $old)) {
 >>"%SCRIPT%" echo         Write-Host "Removing stale exclusion: $old" -ForegroundColor Yellow
 >>"%SCRIPT%" echo         try { Remove-MpPreference -ExclusionPath $old -ErrorAction Stop } catch { Write-Host "  error: $($_.Exception.Message)" -ForegroundColor Yellow }
 >>"%SCRIPT%" echo         if (@((Get-MpPreference).ExclusionPath) -contains $old) { Write-Host "  still excluded: $old" -ForegroundColor Red; Add-Failure "remove stale exclusion: $old" }
@@ -119,7 +120,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     else { Write-Host "Smart App Control is still state $sacAfter. Windows only allows On -> Off via a clean install." -ForegroundColor Red; Add-Failure 'Smart App Control disable' }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo Write-Host "Setting Google Chrome as default browser/PDF/email handler..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo Write-Host "Checking Google Chrome is the default browser..." -ForegroundColor Cyan
 >>"%SCRIPT%" echo function Get-HttpDefaultProgId {
 >>"%SCRIPT%" echo     return (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice' -Name ProgId -ErrorAction SilentlyContinue).ProgId
 >>"%SCRIPT%" echo }
@@ -129,31 +130,12 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     Write-Host "Chrome is not installed - run 2-setup-windows.bat; default-app associations NOT set." -ForegroundColor Red
 >>"%SCRIPT%" echo     Add-Failure 'Chrome default apps (Chrome missing - run 2-setup-windows.bat)'
 >>"%SCRIPT%" echo } else {
->>"%SCRIPT%" echo     # PS-SFTA is a GitHub repo containing SFTA.ps1, NOT a PowerShell Gallery module.
->>"%SCRIPT%" echo     # "Install-Module PS-SFTA" always failed with "No match was found ... module name
->>"%SCRIPT%" echo     # 'PS-SFTA'", so this step had never once worked. Dot-source the real script instead.
->>"%SCRIPT%" echo     try {
->>"%SCRIPT%" echo         $sftaUrl = 'https://raw.githubusercontent.com/DanysysTeam/PS-SFTA/master/SFTA.ps1'
->>"%SCRIPT%" echo         $sftaPath = Join-Path $env:TEMP 'SFTA.ps1'
->>"%SCRIPT%" echo         Invoke-WebRequest -Uri $sftaUrl -OutFile $sftaPath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
->>"%SCRIPT%" echo         . $sftaPath
->>"%SCRIPT%" echo         if (-not (Get-Command Set-PTA -ErrorAction SilentlyContinue)) { throw "SFTA.ps1 did not define Set-PTA." }
->>"%SCRIPT%" echo         Set-PTA ChromeHTML http
->>"%SCRIPT%" echo         Set-PTA ChromeHTML https
->>"%SCRIPT%" echo         Set-PTA ChromeHTML mailto
->>"%SCRIPT%" echo         Set-FTA ChromeHTML .htm
->>"%SCRIPT%" echo         Set-FTA ChromeHTML .html
->>"%SCRIPT%" echo         Set-FTA ChromePDF .pdf
->>"%SCRIPT%" echo     } catch { Write-Host "  SFTA: $($_.Exception.Message)" -ForegroundColor Yellow }
->>"%SCRIPT%" echo     # Deliberately a warning, not a failure. Windows 11 hash-protects the UserChoice
->>"%SCRIPT%" echo     # keys and blocks third-party writes ("Write Reg Protocol UserChoice FAILED") both
->>"%SCRIPT%" echo     # elevated and de-elevated, so no script can set this. Counting it as a failure
->>"%SCRIPT%" echo     # would make this script permanently exit 1 and mask real failures.
->>"%SCRIPT%" echo     if ((Get-HttpDefaultProgId) -eq 'ChromeHTML') { Write-Host "Chrome set as default for http/https/mailto/.htm/.html/.pdf." -ForegroundColor Green }
->>"%SCRIPT%" echo     else {
->>"%SCRIPT%" echo         Write-Host "NOTE: Windows blocked the default-app change (currently '$(Get-HttpDefaultProgId)')." -ForegroundColor Yellow
->>"%SCRIPT%" echo         Write-Host "      Set it by hand: Settings > Apps > Default apps > Google Chrome > Set default." -ForegroundColor Yellow
->>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     # Nothing is downloaded to try it any more (the third-party SFTA.ps1 was fetched and run here). Windows 11
+>>"%SCRIPT%" echo     # hash-protects the UserChoice keys and blocked every write ("Write Reg Protocol UserChoice FAILED"),
+>>"%SCRIPT%" echo     # elevated and de-elevated, so no script can set the default browser - only Settings can. Deliberately a
+>>"%SCRIPT%" echo     # warning, not a failure: it would make this script exit 1 forever and mask real failures.
+>>"%SCRIPT%" echo     Write-Host "NOTE: Chrome is not the default browser (currently '$(Get-HttpDefaultProgId)'); Windows lets only Settings change it." -ForegroundColor Yellow
+>>"%SCRIPT%" echo     Write-Host "      Set it by hand: Settings > Apps > Default apps > Google Chrome > Set default." -ForegroundColor Yellow
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host ""
