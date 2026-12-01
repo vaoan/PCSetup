@@ -139,6 +139,8 @@ function Get-SecretKeys {
 function Register-Resume {
     $bat = Join-Path $scriptDir 'setup-cloudflare.bat'
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+    # A fresh profile has no RunOnce key at all; Set-ItemProperty will not create it.
+    if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
     Set-ItemProperty -Path $key -Name $resumeName -Value "cmd.exe /c `"$bat`""
     return ((Get-ItemProperty -Path $key -Name $resumeName -ErrorAction SilentlyContinue).$resumeName -like "*setup-cloudflare.bat*")
 }

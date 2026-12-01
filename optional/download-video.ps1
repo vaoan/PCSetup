@@ -6,8 +6,8 @@
 # the finished file, and reports failures in a message box. Launched by download-video.bat.
 # Twitch/YouTube names end in a quality tag ([1080p60]); an earlier download of the same video at a
 # different quality is kept and the new quality lands next to it - only an identical version is skipped.
-# Every video download is then re-encoded to AV1 (about half the size, no visible loss - see
-# "AV1 compression"); -NoCompress keeps the file as the site served it.
+# Downloads are kept exactly as the site serves them; AV1 compression is only ever run on purpose,
+# with -CompressFile / -CompressFolder / -CompressDownloads.
 #
 #   Twitch     TwitchDownloaderCLI + ffmpeg   highest quality available, 24 threads, disk-space check first
 #   YouTube    yt-dlp + deno + ffmpeg         highest quality available (h264/aac preferred at equal resolution), 16 fragment connections
@@ -26,10 +26,6 @@
 # Optional parameters (for manual runs):
 #   -Url           use this link instead of the clipboard
 #   -MaxHeight     Twitch/YouTube/X/TikTok resolution cap in pixels, e.g. 720 (default 0 = no cap, best available)
-#   -NoCompress    keep the download as the site serves it (skip the AV1 step)
-#   -TwitchCompressMaxHours  Twitch VODs longer than this are kept as downloaded, never AV1-compressed
-#                  (default 2: a 6-hour VOD takes ~5 hours to encode); 0 = compress every length.
-#                  -CompressFile on the finished file still compresses it on purpose.
 #   -Gpu          encode AV1 with NVENC on the GPU instead of SVT-AV1 on the CPU: ~2.5x faster, ~30% bigger files at the same quality
 #   -MinVmaf       the VMAF score (against the source) an encode must keep to replace the original; default 95 = no visible difference
 #   -Recheck       ignore the verdict stamped in a file's comment tag (see "stamps" below) and test it again
@@ -47,8 +43,6 @@
 param(
     [string]$Url,
     [int]$MaxHeight = 0,
-    [switch]$NoCompress,
-    [double]$TwitchCompressMaxHours = 2,
     [switch]$Gpu,
     [double]$MinVmaf = 95,
     [switch]$Recheck,
@@ -65,8 +59,6 @@ param(
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -MaxHeight $MaxHeight"
     if ($Url)          { $fwd += " -Url `"$Url`"" }
-    if ($NoCompress)   { $fwd += " -NoCompress" }
-    if ($PSBoundParameters.ContainsKey('TwitchCompressMaxHours')) { $fwd += " -TwitchCompressMaxHours $TwitchCompressMaxHours" }
     if ($Gpu)          { $fwd += " -Gpu" }
     if ($Recheck)      { $fwd += " -Recheck" }
     if ($PSBoundParameters.ContainsKey('MinVmaf')) { $fwd += " -MinVmaf $MinVmaf" }
@@ -528,10 +520,8 @@ function Get-VideoSpec([string]$Path, [string]$Ffprobe) {
 # Looks at every .mp4 in $Dir that carries [$Id] in its name. Exits through Show-Existing when the
 # requested version is already there (renaming a legacy untagged file to the tagged name first);
 # otherwise renames legacy files to their real quality and returns so the download proceeds.
-# $ExpectedSeconds = 0 disables the length check (used for -Ending test runs). $BeforeShowExisting,
-# when given, runs with the path of the already-downloaded file before the folder is opened - Twitch
-# uses it to AV1-compress a file that was downloaded before the compression step existed.
-function Resolve-ExistingVersions([string]$Dir, [string]$Id, [string]$BaseName, [string]$Tag, [int]$ExpectedSeconds, [string]$Ffprobe, [scriptblock]$BeforeShowExisting) {
+# $ExpectedSeconds = 0 disables the length check (used for -Ending test runs).
+function Resolve-ExistingVersions([string]$Dir, [string]$Id, [string]$BaseName, [string]$Tag, [int]$ExpectedSeconds, [string]$Ffprobe) {
     $specPath = Join-Path $Dir "$BaseName [$Tag].mp4"
     $files = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue |
                Where-Object { $_.Extension -eq '.mp4' -and $_.Name.Contains("[$Id]") })
@@ -557,7 +547,6 @@ function Resolve-ExistingVersions([string]$Dir, [string]$Id, [string]$BaseName, 
                 try { Move-Item -LiteralPath $f.FullName -Destination $target -ErrorAction Stop; Write-Ok "Renamed : $(Split-Path $target -Leaf)" }
                 catch { Write-Warn "Could not rename to the tagged name: $($_.Exception.Message)"; $target = $f.FullName }
             }
-            if ($BeforeShowExisting) { & $BeforeShowExisting $target }
             Show-Existing $target $Tag
         }
 
@@ -1100,7 +1089,6 @@ function Get-MatchedStart([double[]]$ReferenceTimes, [double[]]$DistortedTimes, 
 # as failed.
 function Compress-Video([string]$Path, [string]$Ffmpeg) {
     Write-Step 'Compressing to AV1'
-    if ($NoCompress) { Write-Info 'Skipped (-NoCompress): keeping the file as it was downloaded.'; return $null }
     $ffprobe = Get-FfprobePath $Ffmpeg
     if (-not $ffprobe) { Write-Warn 'ffprobe not found - cannot verify an encode, keeping the file as it is.'; return $null }
     $before = Get-VideoSpec $Path $ffprobe
@@ -1309,13 +1297,6 @@ function Compress-Video([string]$Path, [string]$Ffmpeg) {
 }
 
 # ============================================================================ site: Twitch
-# A Twitch VOD longer than -TwitchCompressMaxHours is kept as downloaded: the AV1 step costs about
-# the VOD's own length in encode time (5h45 at 1080p60: ~5 h on the CPU) and needs ~80 % of the
-# file free again next to it. 0 or less = no limit.
-function Test-TooLongToCompress([double]$Seconds, [double]$MaxHours) {
-    return ($MaxHours -gt 0 -and $Seconds -gt $MaxHours * 3600)
-}
-
 function Invoke-Twitch([string]$VodId) {
     Write-Step 'Checking tools'
     Ensure-Shortcuts
@@ -1341,14 +1322,6 @@ function Invoke-Twitch([string]$VodId) {
     Write-Ok "Streamed: $date"
     Write-Ok "Length  : $(Format-Duration $length)"
     if ($video.game.displayName) { Write-Ok "Game    : $($video.game.displayName)" }
-    $tooLong = (-not $NoCompress) -and (Test-TooLongToCompress $length $TwitchCompressMaxHours)
-    $compressTwitch = {
-        param([string]$File)
-        if (-not $tooLong) { return (Compress-Video $File $ffmpeg) }
-        Write-Step 'Compressing to AV1'
-        Write-Info "Skipped: the VOD is longer than $TwitchCompressMaxHours h, so it is kept as downloaded (the encode would take about as long as the VOD). To compress it anyway: -CompressFile on the file, or -TwitchCompressMaxHours 0."
-        return $null
-    }
 
     # Available qualities come from the m3u8 part of the info output:
     #   #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",...
@@ -1387,10 +1360,7 @@ function Invoke-Twitch([string]$VodId) {
     Write-Ok "Folder  : $videosDir"
     Write-Ok "File    : $fileName"
     $expected = if ($Ending) { 0 } else { $length }
-    # An earlier download of this exact quality that predates the AV1 step is compressed before
-    # its folder is opened, so re-running the link on an old h264 file is the way to shrink it.
-    Resolve-ExistingVersions -Dir $videosDir -Id $VodId -BaseName $baseName -Tag $tag -ExpectedSeconds $expected -Ffprobe (Get-FfprobePath $ffmpeg) `
-        -BeforeShowExisting { param($existing) $null = & $compressTwitch $existing }
+    Resolve-ExistingVersions -Dir $videosDir -Id $VodId -BaseName $baseName -Tag $tag -ExpectedSeconds $expected -Ffprobe (Get-FfprobePath $ffmpeg)
 
     $tempDir = Join-Path $env:TEMP 'TwitchDownloader'
     New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
@@ -1433,13 +1403,6 @@ function Invoke-Twitch([string]$VodId) {
             }
             Write-Ok "Free on ${root}: $freeGb GB ($($check.What))"
         }
-        # The AV1 step afterwards holds the h264 file and its encode side by side until the encode
-        # is verified. Not a reason to refuse the download - the step skips itself if space is short.
-        if (-not $NoCompress -and -not $tooLong) {
-            $videosRoot = [IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $videosDir).ProviderPath)
-            $videosFree = (New-Object IO.DriveInfo $videosRoot).AvailableFreeSpace
-            if ($videosFree -lt $needBytes * 1.8) { Write-Warn "AV1 compression afterwards needs ~$([Math]::Round($needBytes * 0.8 / 1GB, 1)) GB more on $videosRoot and will be skipped if that is not free by then." }
-        }
     }
 
     Write-Step "Downloading $($pick.Name) with 24 parallel threads"
@@ -1461,10 +1424,7 @@ function Invoke-Twitch([string]$VodId) {
     }
     if ($exit -ne 0) { Write-Warn "TwitchDownloaderCLI exited with code $exit but the file exists - check it plays." }
     $downloaded = "{0} MB downloaded in {1} at {2}" -f [Math]::Round((Get-Item -LiteralPath $outPath).Length / 1MB), (Format-Duration ([int]$sw.Elapsed.TotalSeconds)), $pick.Name
-
-    $compressed = & $compressTwitch $outPath
-    $summary = if ($compressed) { "$downloaded; $compressed" } else { $downloaded }
-    Finish $outPath $summary
+    Finish $outPath $downloaded
 }
 
 # ============================================================================ site: YouTube
@@ -1478,8 +1438,7 @@ function Invoke-YouTube([string]$VideoId) {
     $deno   = Resolve-ScoopTool 'deno'   'deno'     # JS runtime yt-dlp needs to unlock all YouTube formats
 
     # Highest resolution available (or <= MaxHeight when given), then highest fps; at equal resolution
-    # prefer h264 + aac in mp4: it plays in anything and is the cleanest source for the AV1 step that
-    # follows (a download that is already AV1 is left as it is). Resolution outranks codec, so a
+    # prefer h264 + aac in mp4: it plays in anything. Resolution outranks codec, so a
     # 1440p/4K VP9-only upload is still taken at full size. yt-dlp merges separate video/audio
     # streams with ffmpeg.
     $resKey = if ($MaxHeight -gt 0) { "res:$MaxHeight" } else { 'res' }
@@ -1525,10 +1484,7 @@ function Invoke-YouTube([string]$VideoId) {
     Write-Ok "Folder  : $videosDir"
     Write-Ok "File    : $baseName.mp4"
     $expected = if ($Ending) { 0 } else { $length }
-    # An earlier download of this exact quality that predates the AV1 step is compressed before
-    # its folder is opened, so re-running the link on an old h264 file is the way to shrink it.
-    Resolve-ExistingVersions -Dir $videosDir -Id $VideoId -BaseName $idBase -Tag $tag -ExpectedSeconds $expected -Ffprobe (Get-FfprobePath $ffmpeg) `
-        -BeforeShowExisting { param($existing) $null = Compress-Video $existing $ffmpeg }
+    Resolve-ExistingVersions -Dir $videosDir -Id $VideoId -BaseName $idBase -Tag $tag -ExpectedSeconds $expected -Ffprobe (Get-FfprobePath $ffmpeg)
 
     Write-Step 'Downloading with 16 parallel fragment connections'
     Write-Info "Progress below. $(Get-CancelHint)."
@@ -1548,10 +1504,7 @@ function Invoke-YouTube([string]$VideoId) {
     }
     if ($exit -ne 0) { Write-Warn "yt-dlp exited with code $exit but the file exists - check it plays." }
     $downloaded = "{0} MB downloaded in {1} at {2}p" -f [Math]::Round((Get-Item -LiteralPath $outPath).Length / 1MB), (Format-Duration ([int]$sw.Elapsed.TotalSeconds)), $info.height
-
-    $compressed = Compress-Video $outPath $ffmpeg
-    $summary = if ($compressed) { "$downloaded; $compressed" } else { $downloaded }
-    Finish $outPath $summary
+    Finish $outPath $downloaded
 }
 
 # ============================================================================ site: Instagram
@@ -1606,7 +1559,7 @@ function Invoke-Instagram([string]$Shortcode, [string]$Kind) {
         $outPath  = Join-Path $videosDir "$baseName.mp4"
         Write-Ok "Folder  : $videosDir"
         Write-Ok "File    : $baseName.mp4"
-        if (Test-Path -LiteralPath $outPath) { $null = Compress-Video $outPath $ffmpeg; Show-Existing $outPath }   # an earlier h264 download is shrunk first
+        if (Test-Path -LiteralPath $outPath) { Show-Existing $outPath }
 
         Write-Step 'Downloading'
         Write-Host ''
@@ -1619,9 +1572,7 @@ function Invoke-Instagram([string]$Shortcode, [string]$Kind) {
         }
         if ($exit -ne 0) { Write-Warn "yt-dlp exited with code $exit but the file exists - check it plays." }
         $downloaded = "{0} MB downloaded in {1}s" -f [Math]::Round((Get-Item -LiteralPath $outPath).Length / 1MB, 1), [int]$sw.Elapsed.TotalSeconds
-        $compressed = Compress-Video $outPath $ffmpeg
-        $summary = if ($compressed) { "$downloaded; $compressed" } else { $downloaded }
-        Finish $outPath $summary
+        Finish $outPath $downloaded
     }
 
     # ----- photo post / carousel via gallery-dl -----
@@ -1871,11 +1822,7 @@ function Invoke-X([string]$TweetId) {
     Write-Ok "Folder  : $videosDir"
     foreach ($p in $paths) { Write-Ok "File    : $(Split-Path $p -Leaf)" }
     $missing = @($paths | Where-Object { -not (Test-Path -LiteralPath $_) })
-    if (-not $missing.Count) {
-        # Already there: an earlier h264 download is shrunk before its folder is opened.
-        foreach ($p in $paths) { $null = Compress-Video $p $ffmpeg }
-        Show-Existing $paths[0]
-    }
+    if (-not $missing.Count) { Show-Existing $paths[0] }
 
     Write-Step 'Downloading'
     Write-Info "Progress below. $(Get-CancelHint)."
@@ -1898,11 +1845,7 @@ function Invoke-X([string]$TweetId) {
     }
     $sw.Stop()
     $downloaded = "{0} downloaded in {1}s" -f ($sizes -join ' + '), [int]$sw.Elapsed.TotalSeconds
-
-    $compressed = @()
-    foreach ($p in $paths) { $c = Compress-Video $p $ffmpeg; if ($c) { $compressed += $c } }
-    $summary = if ($compressed.Count) { "$downloaded; " + ($compressed -join '; ') } else { $downloaded }
-    Finish $paths[0] $summary
+    Finish $paths[0] $downloaded
 }
 
 # ============================================================================ site: TikTok
@@ -1971,7 +1914,7 @@ function Invoke-TikTok([string]$Id, [string]$Kind) {
     $outPath   = Join-Path $videosDir "$baseName.mp4"
     Write-Ok "Folder  : $videosDir"
     Write-Ok "File    : $baseName.mp4"
-    if (Test-Path -LiteralPath $outPath) { $null = Compress-Video $outPath $ffmpeg; Show-Existing $outPath }   # an earlier h264 download is shrunk first
+    if (Test-Path -LiteralPath $outPath) { Show-Existing $outPath }
 
     Write-Step 'Downloading'
     Write-Info "Progress below. $(Get-CancelHint)."
@@ -1993,9 +1936,7 @@ function Invoke-TikTok([string]$Id, [string]$Kind) {
     }
     if ($exit -ne 0) { Write-Warn "yt-dlp exited with code $exit but the file exists - check it plays." }
     $downloaded = "{0} MB downloaded in {1}s at {2}p" -f [Math]::Round((Get-Item -LiteralPath $outPath).Length / 1MB, 1), [int]$sw.Elapsed.TotalSeconds, $info.height
-    $compressed = Compress-Video $outPath $ffmpeg
-    $summary = if ($compressed) { "$downloaded; $compressed" } else { $downloaded }
-    Finish $outPath $summary
+    Finish $outPath $downloaded
 }
 
 # ============================================================================ folder mode
@@ -2121,12 +2062,11 @@ function Start-BackgroundJob([string]$Description) {
     if ($CompressFile) { $wargs += @('-CompressFile', "`"$CompressFile`"") }
     if ($CompressFolder) { $wargs += @('-CompressFolder', "`"$CompressFolder`"") }
     if ($Ending)       { $wargs += @('-Ending', "`"$Ending`"") }
-    if ($NoCompress)   { $wargs += '-NoCompress' }
     if ($Gpu)          { $wargs += '-Gpu' }
     if ($Recheck)      { $wargs += '-Recheck' }
     # Always forwarded: $PSBoundParameters in here is this function's, not the script's, so a
     # ContainsKey test never saw -MinVmaf and the worker ran at the default.
-    $wargs += @('-MinVmaf', "$MinVmaf", '-TwitchCompressMaxHours', "$TwitchCompressMaxHours")
+    $wargs += @('-MinVmaf', "$MinVmaf")
     if ($NoMessageBox) { $wargs += '-NoMessageBox' }
     $p = Start-Process powershell -ArgumentList $wargs -WindowStyle Hidden -RedirectStandardOutput $script:JobLog -RedirectStandardError $script:JobErr -PassThru
     try { $p.PriorityClass = 'BelowNormal' } catch {}

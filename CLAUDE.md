@@ -1482,13 +1482,11 @@ tool's live progress, opens Explorer on the finished file and closes after 8 s; 
 message box. Output names are `<date> <channel> - <title> [<id>] [<quality>].mp4` for Twitch/YouTube (`[1080p60]`,
 built from height and rounded fps, not from Twitch's `1080p60 (source)` label) and
 `<date> <handle> - <text> [<id>].mp4` for Instagram and X (a multi-video X post gets ` (n of N)`).
-Every video download is then AV1-compressed (see "AV1 compression"). Manual runs accept `-Url`,
-`-MaxHeight` (Twitch/YouTube/X/TikTok resolution cap; default 0 = no cap, highest quality available), `-NoCompress`
-(keep the file as the site served it), `-TwitchCompressMaxHours <h>` (Twitch VODs longer than this
-are kept as downloaded and never AV1-compressed; default 2, `0` = compress every length — added
-2026-10-14 on the user's ask, after a 5h45 VOD spent ~5 h encoding and then, on a bad quality
-check, a second full encode; `-CompressFile` on the finished file still compresses it on purpose,
-and a re-run of such a link no longer compresses the existing file either), `-Gpu` (AV1 with NVENC instead of SVT-AV1 on the CPU: ~2.5× faster,
+Downloads are kept exactly as the site served them — no AV1 step (removed 2026-10-18 on the
+user's ask; `-NoCompress` and `-TwitchCompressMaxHours` went with it). Compression only runs on
+purpose, through `-CompressFile` / `-CompressFolder` / `-CompressDownloads` (see "AV1 compression").
+Manual runs accept `-Url`,
+`-MaxHeight` (Twitch/YouTube/X/TikTok resolution cap; default 0 = no cap, highest quality available), `-Gpu` (AV1 with NVENC instead of SVT-AV1 on the CPU: ~2.5× faster,
 ~30 % bigger at the same score), `-MinVmaf <n>` (the score an encode must keep, default 95), `-CompressFile <path>`
 (AV1-compress an existing file in place and stop), `-Ending` (test aid: Twitch `20s`, YouTube seconds —
 YouTube re-encodes the section) and `-NoMessageBox` (console-only failures so tests cannot block).
@@ -1662,14 +1660,13 @@ up front when `bandwidth / 8 × length × 1.15` exceeds free space on the Videos
 drive, naming both numbers, and deletes every `<id>_<ticks>` folder before and after each run. `Z:`
 holds the profile folders and is often near full (`$RECYCLE.BIN` alone was 25 GB).
 
-**AV1 compression (every site).** Every video download — Twitch, YouTube, Instagram, X and TikTok — is
-re-encoded to 10-bit AV1 afterwards — except a Twitch VOD longer than `-TwitchCompressMaxHours`
-(default 2 h, see above) — (`Compress-Video`; Twitch-only until 2026-09-20, extended on the
-user's call), same name, same `[1080p60]` tag, audio copied, **at the smallest size that still
-measures VMAF ≥ 95 against the source** (`-MinVmaf`, 95 = "no visible difference"). A download
-that is already AV1 is left alone (a third generation is never "without losing quality"). The step
-also runs on an existing file when a link is re-run (YouTube through `-BeforeShowExisting`,
-Instagram and X just before `Show-Existing`), so old h264 downloads shrink on demand.
+**AV1 compression (on purpose only).** Until 2026-10-18 every download was re-encoded
+automatically; now `Compress-Video` runs only from `-CompressFile`, `compress-video.bat`,
+`compress-folder.bat` and the "Compress all videos here" launchers, and `setup.tests.ps1` fails if
+a site handler calls it again. It re-encodes to 10-bit AV1, same name, same `[1080p60]` tag, audio
+copied, **at the smallest size that still measures VMAF ≥ 95 against the source** (`-MinVmaf`,
+95 = "no visible difference"). A file that is already AV1 is left alone (a third generation is
+never "without losing quality").
 
 > **The crf is searched per file, not fixed — because a fixed one was both too big and, unnoticed,
 > below the quality it promised.** Until 2026-09-22 the step encoded everything at NVENC cq 36 (or
@@ -2193,8 +2190,12 @@ Repairs a Discord install that **opens and closes itself** or dies at first laun
 **"A fatal Javascript error occured"**. Double-click it; arguments pass through to
 `sources\repair-discord.ps1` (`-Channel canary|ptb`, `-Reinstall`, `-NoLaunch`,
 `-SkipLaunchWhenHealthy`). It moved to `sources\` on 2026-11-30, because `2-setup-windows.bat` now
-installs both channels through it. Output goes to `C:\PCSetup-logs` like every script (it was
-`%LOCALAPPDATA%\PCSetup\repair-discord.log`). Both failures were seen on this PC on 2026-09-18 and
+installs both channels through it. **`optional/repair-discord-canary.bat`** is the same repair
+pinned to Canary (`-Channel canary`), so a double-click is enough. A Canary folder holding only
+`Update.exe` and a `.dead` marker (Squirrel's "uninstalled" flag, seen 2026-10-18) is caught by the
+missing `app-*` folder / `installer.db` checks and reinstalled. Output goes to `C:\PCSetup-logs`
+like every script (it was `%LOCALAPPDATA%\PCSetup\repair-discord.log`). Both failures were seen on
+this PC on 2026-09-18 and
 **a plain reinstall fixes neither**:
 
 | Symptom | Cause | Repair (only when the symptom is present) |

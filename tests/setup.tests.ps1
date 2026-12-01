@@ -1596,7 +1596,7 @@ Describe "download-video" {
         $script:dvParseErrors = $errors
         foreach ($name in 'Resolve-VideoLink', 'ConvertFrom-TweetApi', 'Select-TweetFormat', 'Get-SafeName', 'Get-CompressCandidates', 'Get-Av1TargetPath',
                           'Get-SampleWindows', 'Find-QualityCrf', 'Get-PredictedBytes', 'Get-MatchedStart',
-                          'New-PcSetupStamp', 'ConvertFrom-PcSetupStamp', 'Join-PcSetupComment', 'Test-TooLongToCompress') {
+                          'New-PcSetupStamp', 'ConvertFrom-PcSetupStamp', 'Join-PcSetupComment') {
             $fn = $script:dvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) | Select-Object -First 1
             if ($fn) { Invoke-Expression $fn.Extent.Text }
         }
@@ -1622,21 +1622,20 @@ Describe "download-video" {
         $out = & powershell.exe -NoProfile -NonInteractive -Command $probe 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0 -Because $out
     }
-    It "keeps Twitch VODs over the length limit as downloaded" {
-        Get-Command Test-TooLongToCompress -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
-        Test-TooLongToCompress -Seconds 20700 -MaxHours 2 | Should -BeTrue     # the 5h45 VOD
-        Test-TooLongToCompress -Seconds 7200  -MaxHours 2 | Should -BeFalse    # exactly the limit is still compressed
-        Test-TooLongToCompress -Seconds 3600  -MaxHours 2 | Should -BeFalse
-        Test-TooLongToCompress -Seconds 20700 -MaxHours 0 | Should -BeFalse    # 0 = no limit
-        # Invoke-Twitch must go through the limit for both the new download and an existing file.
+    It "never compresses a download, only on purpose" {
+        # Compression is opt-in (-CompressFile / -CompressFolder), so no site function may call it.
+        foreach ($site in 'Invoke-Twitch', 'Invoke-YouTube', 'Invoke-Instagram', 'Invoke-X', 'Invoke-TikTok') {
+            $fn = $script:dvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $site }, $true) | Select-Object -First 1
+            $fn | Should -Not -BeNullOrEmpty -Because "$site must exist"
+            $calls = @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Compress-Video' }, $true))
+            $calls.Count | Should -Be 0 -Because "$site must keep the file as downloaded"
+        }
+    }
+    It "Twitch temp cleanup never deletes another run's live parts" {
+        # It did once, 2026-10-14.
         $fn = $script:dvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Twitch' }, $true) | Select-Object -First 1
-        $calls = @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Compress-Video' }, $true))
-        $calls.Count | Should -Be 1 -Because 'the only direct call is inside $compressTwitch, behind the length check'
-        $fn.Extent.Text | Should -Match 'Test-TooLongToCompress \$length \$TwitchCompressMaxHours'
-        # Temp cleanup must not delete another run's live parts (it did once, 2026-10-14).
         $fn.Extent.Text | Should -Match '& \$clearTemp -Only \$tempOurs'
         $fn.Extent.Text | Should -Match "Where-Object \{ -not \(& \`$isLive \`$_\) \}"
-        (Get-Content -LiteralPath $script:dvScript -Raw) | Should -Match "'-TwitchCompressMaxHours', `"\`$TwitchCompressMaxHours`""
     }
     It "routes every supported link shape to its site" {
         Get-Command Resolve-VideoLink -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
@@ -1726,14 +1725,6 @@ Describe "download-video" {
             $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
             $n.Right.Extent.Text -match '^\s*if\b' -and $n.Right.Extent.Text -match '@\(' }, $true)
         @($hits | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }) | Should -BeNullOrEmpty
-    }
-    It "runs the AV1 step in every site handler, not only Twitch" {
-        foreach ($handler in 'Invoke-Twitch', 'Invoke-YouTube', 'Invoke-Instagram', 'Invoke-X') {
-            $fn = $script:dvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $handler }, $true) | Select-Object -First 1
-            $fn | Should -Not -BeNullOrEmpty -Because "$handler must exist"
-            $calls = $fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Compress-Video' }, $true)
-            @($calls).Count | Should -BeGreaterThan 0 -Because "$handler must compress what it downloads"
-        }
     }
     It "folder mode offers the videos directly inside a folder, largest first, and nothing else" {
         Get-Command Get-CompressCandidates -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty
