@@ -78,10 +78,6 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     else { Write-Host "  HKCR\$key OK" -ForegroundColor Green }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Files
->>"%SCRIPT%" echo $fileCmd = "powershell -windowstyle hidden -command ${q}Start-Process cmd -ArgumentList '/c takeown /f \${q}%%1\${q} $amp icacls \${q}%%1\${q} /grant *S-1-3-4:F /t /c /l' -Verb runAs${q}"
->>"%SCRIPT%" echo Install-TakeOwnership '*\shell\TakeOwnership' @{ '' = 'Take Ownership'; 'HasLUAShield' = ''; 'NoWorkingDirectory' = ''; 'NeverDefault' = '' } $fileCmd
->>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Folders and drives: NOT "takeown /r" + "icacls /t" any more (2026-12-01). Both walk INTO
 >>"%SCRIPT%" echo # junctions and symbolic links (/l included), so Take Ownership on a folder holding a junction
 >>"%SCRIPT%" echo # to C:\Windows took Windows. The entries run sources\take-ownership.ps1 (shared with step 0.1),
@@ -112,14 +108,28 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo         try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop } catch { Write-Host "  copy $n : $($_.Exception.Message)" -ForegroundColor Red }
 >>"%SCRIPT%" echo         if (-not (Test-Path -LiteralPath $dst) -or (Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath $dst).Hash) { $copyOk = $false; Add-Failure "copy $n" }
 >>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     # Admins + SYSTEM full control, Users read + execute (the file and folder entries start it
+>>"%SCRIPT%" echo     # unelevated, so it must be readable), nothing inherited - read back by Test-AdminOnlyWrite.
+>>"%SCRIPT%" echo     try {
+>>"%SCRIPT%" echo         $sec = New-Object System.Security.AccessControl.DirectorySecurity
+>>"%SCRIPT%" echo         $sec.SetAccessRuleProtection($true, $false)
+>>"%SCRIPT%" echo         foreach ($ace in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) { $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($ace[0])), $ace[1], 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }
+>>"%SCRIPT%" echo         [IO.Directory]::SetAccessControl($toDir, $sec)
+>>"%SCRIPT%" echo     } catch { Write-Host "  ACL of $toDir : $($_.Exception.Message)" -ForegroundColor Red }
 >>"%SCRIPT%" echo     if ($copyOk -and (Test-AdminOnlyWrite $toDir)) { $toScript = Join-Path $toDir 'take-ownership.ps1'; Write-Host "  link-safe Take Ownership installed in $toDir" -ForegroundColor Green }
 >>"%SCRIPT%" echo     elseif ($copyOk) { Write-Host "  $toDir is writable by non-administrators" -ForegroundColor Red; Add-Failure "$toDir not admin-only" }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo if ($toScript) {
 >>"%SCRIPT%" echo     # "%%1 " with a trailing space: a drive root's "Z:\" would otherwise escape the closing quote.
+>>"%SCRIPT%" echo     # Files and folders: the script itself, unelevated, with the path in DOUBLE quotes; it elevates
+>>"%SCRIPT%" echo     # itself (one UAC prompt - the user asked for it). The old form put "%%1" inside a single-quoted
+>>"%SCRIPT%" echo     # -ArgumentList, so any path with an apostrophe (D:\Heiner's stuff) broke the command and nothing
+>>"%SCRIPT%" echo     # happened, silently. Unelevated, it has to READ the copy: $toDir gives Users read + execute.
+>>"%SCRIPT%" echo     $fileCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ${q}$toScript${q} -Path ${q}%%1 ${q}"
+>>"%SCRIPT%" echo     Install-TakeOwnership '*\shell\TakeOwnership' @{ '' = 'Take Ownership'; 'HasLUAShield' = ''; 'NoWorkingDirectory' = ''; 'NeverDefault' = '' } $fileCmd
 >>"%SCRIPT%" echo     # Directories - excluded from the system folders you must never reown
->>"%SCRIPT%" echo     $dirCmd = "powershell -windowstyle hidden -command ${q}Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \${q}$toScript\${q} -Path \${q}%%1 \${q}' -Verb runAs${q}"
+>>"%SCRIPT%" echo     $dirCmd = $fileCmd
 >>"%SCRIPT%" echo     $dirApplies = 'NOT (System.ItemPathDisplay:="C:\Users" OR System.ItemPathDisplay:="C:\ProgramData" OR System.ItemPathDisplay:="C:\Windows" OR System.ItemPathDisplay:="C:\Windows\System32" OR System.ItemPathDisplay:="C:\Program Files" OR System.ItemPathDisplay:="C:\Program Files (x86)")'
 >>"%SCRIPT%" echo     Install-TakeOwnership 'Directory\shell\TakeOwnership' @{ '' = 'Take Ownership'; 'HasLUAShield' = ''; 'NoWorkingDirectory' = ''; 'Position' = 'middle'; 'AppliesTo' = $dirApplies } $dirCmd
 >>"%SCRIPT%" echo     # Drives - the 'runas' verb self-elevates, so no Start-Process layer

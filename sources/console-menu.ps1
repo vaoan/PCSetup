@@ -1,3 +1,9 @@
+# Auto-elevate to Administrator - only when run directly. It is meant to be dot-sourced, and then it
+# must never relaunch or exit its caller.
+if ($MyInvocation.InvocationName -ne '.' -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    exit
+}
 # Console checklist used by the timed menus of the setup steps (dot-source it).
 #
 # Show-Checklist draws a list of toggleable rows plus action rows in place and returns

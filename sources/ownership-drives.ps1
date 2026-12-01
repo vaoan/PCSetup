@@ -178,8 +178,16 @@ function Invoke-Worker {
         foreach ($item in @(Get-Item -LiteralPath $root -Force) + @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
                     Where-Object { -not (Test-Excluded $_.Name $true) -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })) {
             try {
-                $owner = (Get-Acl -LiteralPath $item.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
-                if ($owner -ne $me.User.Value) { Add-WorkerFailure "$($item.FullName) is still owned by $owner" }
+                $ownerOf = { param($p) (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+                $owner = & $ownerOf $item.FullName
+                if ($owner -ne $me.User.Value) {
+                    # Something created it after the walk passed (step 5 makes Z:\Users\<name> while
+                    # this runs): take that item, link-safe, and look again before calling it a failure.
+                    if ($item.PSIsContainer) { $null = Invoke-TakeOwnershipTree -Root $item.FullName -OnProblem { param($Text) } }
+                    else { $null = @(Invoke-TakeOwnership $item.FullName $false) }
+                    $owner = & $ownerOf $item.FullName
+                    if ($owner -ne $me.User.Value) { Add-WorkerFailure "$($item.FullName) is still owned by $owner" }
+                }
             }
             catch { Add-WorkerFailure "cannot read the owner of $($item.FullName): $($_.Exception.Message)" }
         }
@@ -274,9 +282,17 @@ function Start-Worker([string[]]$Names) {
     # Working directory outside the run folder: remote-call.ps1 deletes its temp workspace when
     # the run ends, and a process sitting in it would keep the folder from going.
     $p = Start-Process powershell.exe -ArgumentList $argList -WindowStyle Hidden -WorkingDirectory $env:SystemRoot -PassThru
+    # Touch .Handle now: without it .ExitCode is $null after the process exits, and a worker that
+    # finished within the 2 s below read as failed ("exit ").
+    $null = $p.Handle
     try { $p.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
-    # Written by the launcher too, so a Report right after this already sees the job.
-    Write-JsonFile $statusFile ([ordered]@{ State = 'running'; Pid = $p.Id; StartTicks = $p.StartTime.Ticks; Drives = $Names; Log = $log; Started = (Get-Date).ToString('s'); Folders = 0; Current = '' })
+    # Written by the launcher too, so a Report right after this already sees the job - unless the
+    # worker already wrote its own (a fast one may even be done; overwriting that with "running"
+    # would later read as a worker that died).
+    $cur = Read-JsonFile $statusFile
+    if (-not ($cur -and [string]$cur.Pid -eq [string]$p.Id)) {
+        try { Write-JsonFile $statusFile ([ordered]@{ State = 'running'; Pid = $p.Id; StartTicks = $p.StartTime.Ticks; Drives = $Names; Log = $log; Started = (Get-Date).ToString('s'); Folders = 0; Current = '' }) } catch { }
+    }
     Start-Sleep -Seconds 2
     if ($p.HasExited -and $p.ExitCode -ne 0) {
         Write-Host "The background process ended at once (exit $($p.ExitCode)). Log: $log" -ForegroundColor Red
@@ -298,7 +314,13 @@ function Invoke-Menu {
     $list = @(Get-OwnershipDrives)
     $offer = @($list | Where-Object { $_.Offer })
     Show-OwnershipPlan $list
-    if ($offer.Count -eq 0) { Write-Host 'No drive other than the Windows one - nothing to do.' -ForegroundColor DarkGray; return 0 }
+    if ($offer.Count -eq 0) {
+        Write-Host 'No drive other than the Windows one - nothing to do.' -ForegroundColor DarkGray
+        # Replace whatever an older run left: run-all reports the status file, and a stale "failed"
+        # for a drive that is gone would fail every later run.
+        Write-JsonFile $statusFile ([ordered]@{ State = 'skipped'; Drives = @(); Started = (Get-Date).ToString('s') })
+        return 0
+    }
     $checked = [bool[]]@($offer | ForEach-Object { [bool]$_.Default })
     if (Test-InteractiveConsole) {
         $rows = @($offer | ForEach-Object {

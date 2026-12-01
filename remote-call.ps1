@@ -258,7 +258,14 @@ try {
                 # a reboot would cut it off half way, so wait for it first.
                 $ownershipScript = Join-Path $workDir "sources\ownership-drives.ps1"
                 if (Test-Path -LiteralPath $ownershipScript) {
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ownershipScript -Mode Wait
+                    # Without PSModulePath, like every .bat here: started from an elevated PowerShell 7,
+                    # Windows PowerShell would inherit PS7's and lose ConvertFrom-Json, read no status,
+                    # report "never started" and let the reboot cut the worker off. Removed, not set to
+                    # "" (5.1 rebuilds its default only when the variable is absent), then put back.
+                    $savedModulePath = $env:PSModulePath
+                    Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+                    try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ownershipScript -Mode Wait }
+                    finally { $env:PSModulePath = $savedModulePath }
                 }
                 Write-Host "  Rebooting automatically in 60 seconds (cancel: shutdown /a)." -ForegroundColor Yellow
                 Write-Host "  The setup continues by itself after you sign in, no prompts." -ForegroundColor Yellow

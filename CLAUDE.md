@@ -135,7 +135,9 @@ installed or configured really ended up right, so later files can trust it. Conc
   HKCU entry (`QuietUninstallString`; Inno `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, Squirrel
   `--uninstall -s`, NSIS `/S`, MSI `msiexec /x /qn`; a winget portable is just files), started
   from the elevated process, which still runs as this account and so removes this account's copy.
-  An uninstaller with no known silent form is not started. Scripts 2, 6 and `setup-work` use it;
+  An uninstaller with no known silent form is not started, and when winget's (possibly cut) name
+  matches more than one uninstall entry by prefix, none is touched - an app nobody asked to
+  migrate must not be removed. Scripts 2, 6 and `setup-work` use it;
   `setup.tests.ps1` ("no UAC prompt once the run has started") fails on a `RunLevel Limited` task
   or a `winget uninstall --scope user` anywhere outside the tests.
 - **Folders that hold logs, installers or what is on every PATH are not writable by other
@@ -1034,7 +1036,17 @@ script 9's folder and drive entries run too.
   start ticks, counts, current folder, failures), the log to `<run log>-ownership.log`. At the end
   each drive is verified: the root and every top-level item must be owned by the running user's SID.
 - **Report / Wait.** `run-all.bat` runs `-Mode Report` at the end (running = note, done = fine,
-  failed or killed = failure). `remote-call.ps1` runs `-Mode Wait` before its automatic reboot.
+  failed or killed = failure). `remote-call.ps1` runs `-Mode Wait` before its automatic reboot,
+  with `PSModulePath` removed for that child: from an elevated PowerShell 7, Windows PowerShell
+  inherited PS7's module path, lost `ConvertFrom-Json`, read no status, said "never started" and
+  let the reboot cut the worker off. A run that offers no drive writes a "skipped" status, so a
+  stale "failed" for a drive that is gone does not fail every later run.
+- **Launcher traps (found in review, 2026-12-01).** `$p.Handle` is read right after
+  `Start-Process -PassThru`, or `.ExitCode` is `$null` once the worker exits and a worker done in
+  under 2 s read as failed. The launcher writes its "running" status only if the worker has not
+  already written its own, so a fast worker's "done" is not overwritten. `[IO.File]::Replace`
+  takes `[NullString]::Value`, not `$null` (PowerShell passes `""`, "The path is not of a legal
+  form" - the status file was never updated in the first live run).
 
 > **Links are never followed, and the recursive tools cannot be trusted with that.** Verified
 > 2026-12-01: `takeown /r` and `icacls /t` both walk **into** junctions and symbolic links, `/l`
@@ -1534,11 +1546,22 @@ Enables Windows long paths support and adds "Take Ownership" to the context menu
 >   `%ProgramData%\PCSetup\take-ownership` and checks the hashes. The entries run that copy
 >   **elevated**, so the folder must be writable by administrators only: script 9 checks that
 >   (step 0 owns the `PCSetup` ACL) and installs no folder/drive entry otherwise.
-> - **Commands.** Folder: `powershell -windowstyle hidden -command "Start-Process powershell
->   -ArgumentList '... -File \"<copy>\" -Path \"%1 \"' -Verb runAs"`. Drive: the `runas` verb
->   elevates by itself, so `powershell.exe ... -File "<copy>" -Path "%1 "`. The trailing space
->   inside the quotes stops a drive root's `Z:\` from escaping the closing quote; the script trims
->   it. The window shows the progress and closes 5 s after success, 30 s after a problem.
+> - **Commands.** File and folder: `powershell.exe ... -WindowStyle Hidden -File "<copy>" -Path
+>   "%1 "`, unelevated; the script elevates itself (one UAC prompt, which the user asked for by
+>   clicking). The older form put `%1` inside a single-quoted `-ArgumentList`, so any path with an
+>   apostrophe (`D:\Heiner's stuff`) broke the command and nothing happened, silently - fixed and
+>   tested 2026-12-01. Because the first instance is unelevated, the copy folder grants Users
+>   read + execute (never write; `Test-AdminOnlyWrite` checks it). Drive: the `runas` verb elevates
+>   by itself, so the same `-File "<copy>" -Path "%1 "` without the hop. The trailing space inside
+>   the quotes stops a drive root's `Z:\` from escaping the closing quote; the script trims it. The
+>   window shows the progress and closes 5 s after success, 30 s after a problem.
+> - **Root-only exclusions apply at a drive's root only.** `Recovery`, `XboxGames` and the page
+>   files are skipped at `D:\`, not at the top of an ordinary folder that was right-clicked (the
+>   first version skipped a `D:\Backups\Recovery` and still said "Done.").
+> - **A second pass over what failed.** A long walk can lose items under it - step 5 moves the
+>   profile folders onto the drive step 0.1 is walking. Failed paths are tried once more at the end;
+>   one that no longer exists is not a problem, and step 0.1's final owner check re-takes a
+>   top-level item created after the walk passed (step 5's `Z:\Users\<name>`) before failing it.
 > - **Gotchas met testing it.** Launched from a PowerShell 7 window, Windows PowerShell inherits
 >   PS7's `PSModulePath` and has no `Get-Acl`, so the owner check uses
 >   `[IO.Directory]::GetAccessControl`. `takeown` refuses a `subst` drive ("insecure file
@@ -1708,7 +1731,9 @@ a running app.
 > cannot reintroduce it.
 
 > **There is no Chocolatey step any more (2026-12-01).** The setup neither installs nor uses
-> Chocolatey; everything it held comes from winget (machine scope) or Scoop.
+> Chocolatey; everything it held comes from winget (machine scope) or Scoop. Step 0 removes a
+> Chocolatey that holds nothing; one still installed therefore holds packages nobody updates, and
+> update-all reports that as a failure instead of exiting 0 over stale software.
 
 > **npm is `install -g <pkg>@latest` per package, not `npm update -g`.** `update -g` stays inside the
 > semver range recorded at install time, so a new major of Codex or Copilot CLI would never arrive.

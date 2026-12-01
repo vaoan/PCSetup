@@ -3,8 +3,9 @@ param([string]$Path = '')
 # Auto-elevate to Administrator (param() has to come first in a script that takes parameters).
 # Only when run with -Path: dot-sourced as a library it must never relaunch or exit its caller.
 if ($Path -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-    if ($Path) { $fwd += " -Path `"$($Path.TrimEnd('\'))\ `"" }
+    # The path goes in double quotes with a trailing space (a "Z:\" root would otherwise escape the
+    # closing quote); paths cannot contain a double quote, and an apostrophe is harmless here.
+    $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Path `"$($Path.Trim()) `""
     Start-Process PowerShell -ArgumentList $fwd -Verb RunAs
     exit
 }
@@ -95,19 +96,30 @@ function Invoke-TakeOwnership([string]$Path, [bool]$Recurse) {
 # Returns the walk's counters plus Calls (tool runs) and Problems (count).
 function Invoke-TakeOwnershipTree {
     param([Parameter(Mandatory = $true)][string]$Root, [scriptblock]$OnProblem = { param($Text) }, [scriptblock]$Progress = { param($Path) })
-    $script:toProblems = 0
     $script:toCalls = 0
-    $script:toOnProblem = $OnProblem
+    $script:toRetry = New-Object Collections.Generic.List[object]
     $apply = {
         param($P, $Recurse)
         $script:toCalls += 2
-        foreach ($x in @(Invoke-TakeOwnership $P $Recurse)) { $script:toProblems++; & $script:toOnProblem $x }
+        if (@(Invoke-TakeOwnership $P $Recurse).Count -gt 0) { $script:toRetry.Add(@($P, $Recurse)) }
     }
+    # The root-only exclusions (Recovery, XboxGames, pagefile.sys...) only mean something at a
+    # DRIVE's root; at the top of an ordinary folder a "Recovery" subfolder is just a folder.
+    $script:toDriveRoot = ($Root.TrimEnd('\') -match '^[A-Za-z]:$')
     $walk = Invoke-LinkSafeTree -Root $Root `
         -Single { param($Path, $IsRoot) & $apply $Path $false } `
         -Subtree { param($Path) & $apply $Path $true } `
-        -Excluded { param($Name, $AtRoot) Test-Excluded $Name $AtRoot } `
+        -Excluded { param($Name, $AtRoot) Test-Excluded $Name ($AtRoot -and $script:toDriveRoot) } `
         -Progress $Progress
+    # Second pass over what failed: the tree can change under a long walk (step 5 moves the profile
+    # folders onto the same drive while step 0.1 is still running). A path that is gone is not a
+    # problem; one that is still there gets one more try, and only then counts.
+    $script:toProblems = 0
+    foreach ($r in $script:toRetry) {
+        if (-not (Test-Path -LiteralPath ($r[0] -replace '\\\*$', ''))) { continue }
+        $script:toCalls += 2
+        foreach ($x in @(Invoke-TakeOwnership $r[0] $r[1])) { $script:toProblems++; & $OnProblem $x }
+    }
     foreach ($u in $walk.Unlistable) { $script:toProblems++; & $OnProblem "cannot list $u" }
     $walk.Calls = $script:toCalls
     $walk.Problems = $script:toProblems

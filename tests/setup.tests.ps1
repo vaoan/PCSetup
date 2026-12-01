@@ -83,7 +83,9 @@ Describe "0-init-prereqs" {
         $code = (($s -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
         $code | Should -Not -Match 'community\.chocolatey\.org|Get-Command choco|& choco'
         $upd = Get-Content (Join-Path $PSScriptRoot "..\update-all.bat") -Raw
-        (($upd -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match 'choco'
+        # update-all never runs choco; it only reports a Chocolatey still left with packages.
+        (($upd -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match '& choco|choco(\.exe)?["'']?\s+(upgrade|outdated|install)'
+        $upd | Should -Match 'Add-Failure "Chocolatey is still installed'
     }
     It "step 0 makes sure winget runs, and a missing winget outside CI is a failure" {
         $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
@@ -1794,7 +1796,12 @@ Describe "0.1-ownerships" {
         $s9 | Should -Not -Match '/r /d y'
         $s9 | Should -Match "foreach \(\`$n in 'take-ownership\.ps1', 'link-safe-tree\.ps1'\)"
         $s9 | Should -Match 'Test-AdminOnlyWrite \$pcsetupDir'
-        $s9 | Should -Match '-File \\\$\{q\}\$toScript\\\$\{q\} -Path \\\$\{q\}%%1 \\\$\{q\}'
+        # Files and folders: the script itself with the path in double quotes (an apostrophe in a
+        # single-quoted -ArgumentList used to break the command); it elevates itself.
+        $s9 | Should -Match '\$fileCmd = "powershell\.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \$\{q\}\$toScript\$\{q\} -Path \$\{q\}%%1 \$\{q\}"'
+        $s9 | Should -Match '\$dirCmd = \$fileCmd'
+        $s9 | Should -Not -Match "Start-Process cmd -ArgumentList '/c takeown"
+        $s9 | Should -Match "@\('S-1-5-32-545', 'ReadAndExecute'\)"
         $s9 | Should -Match '\$driveCmd = "powershell\.exe -NoProfile -ExecutionPolicy Bypass -File \$\{q\}\$toScript\$\{q\} -Path \$\{q\}%%1 \$\{q\}"'
         $to = Get-Content (Join-Path $PSScriptRoot '..\sources\take-ownership.ps1') -Raw
         # Elevates only when run with -Path, so dot-sourcing it never relaunches or exits the caller.
@@ -1947,7 +1954,7 @@ Describe "update-all" {
         $script:updateAllText | Should -Match 'scoop update \* --global'
         $script:updateAllText | Should -Match 'winget upgrade'
         # No Chocolatey any more (2026-12-01): the setup neither installs nor uses it.
-        (($script:updateAllText -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match 'choco'
+        (($script:updateAllText -split "`r?`n") | Where-Object { $_ -notmatch 'echo #' }) -join "`n" | Should -Not -Match '& choco|choco(\.exe)?["'']?\s+(upgrade|outdated|install)'
         $script:updateAllText | Should -Match 'npm install -g \$name@latest'
         $script:updateAllText | Should -Not -Match 'npm\.cmd'
         # The npm CLIs live in the machine prefix; another prefix would update a different set.

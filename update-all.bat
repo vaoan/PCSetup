@@ -163,6 +163,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # Chocolatey is no longer installed or used by the setup (2026-12-01): everything it held now
 >>"%SCRIPT%" echo # comes through winget (machine scope) or Scoop, so there is no Chocolatey step here.
 >>"%SCRIPT%" echo.
+>>"%SCRIPT%" echo # ---------------------------------------------------------------- Chocolatey (retired)
+>>"%SCRIPT%" echo # Nothing installs or updates through Chocolatey since 2026-12-01, and step 0 removes a Chocolatey
+>>"%SCRIPT%" echo # that holds no package. One that is still here therefore holds packages nobody updates: say so.
+>>"%SCRIPT%" echo $chocoRoot = [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine')
+>>"%SCRIPT%" echo if (-not $chocoRoot) { $chocoRoot = Join-Path $env:ProgramData 'chocolatey' }
+>>"%SCRIPT%" echo if (Test-Path -LiteralPath (Join-Path $chocoRoot 'bin\choco.exe')) { Add-Failure "Chocolatey is still installed in $chocoRoot with packages nothing updates any more - move them to winget, then run 0-init-prereqs.bat to remove it." }
+>>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # ---------------------------------------------------------------- npm
 >>"%SCRIPT%" echo # `npm update -g` stays inside the semver range recorded at install time, so a new major
 >>"%SCRIPT%" echo # of a CLI would never arrive. Each outdated package is reinstalled at @latest instead.

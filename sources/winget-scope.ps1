@@ -156,8 +156,15 @@ function Get-UserUninstallEntries {
     } | Where-Object { $_.DisplayName })
     $match = @($entries | Where-Object { $_.DisplayName -eq $DisplayName })
     if ($match.Count -eq 0) {
+        # winget cuts long names, so a prefix is allowed - but only when it is unambiguous: with two
+        # candidates ("Foo" -> "Foo Desktop" and "Foo Desktop Helper") an uninstall could remove an
+        # app nobody asked to migrate. Then nothing matches and the caller reports the copy as left.
         $wild = [Management.Automation.WildcardPattern]::Escape($DisplayName) + '*'
         $match = @($entries | Where-Object { $_.DisplayName -like $wild })
+        if ($match.Count -gt 1) {
+            Write-Host "  '$DisplayName' matches several uninstall entries ($(($match | ForEach-Object { $_.DisplayName }) -join '; ')); none is touched." -ForegroundColor Yellow
+            return @()
+        }
     }
     return $match
 }
