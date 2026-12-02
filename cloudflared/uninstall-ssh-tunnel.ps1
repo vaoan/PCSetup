@@ -21,8 +21,11 @@ $credentialsPath = Join-Path $configDir "8dffdb51-77cc-43ca-8dc8-8a0c720607a5.js
 # Step 1: Stop and remove scheduled task
 Write-Host "[1/4] Removing scheduled task..." -ForegroundColor Yellow
 $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+# Supervisor first, then its cloudflared (Stop-SupervisedTunnel): stopping only the task left the
+# supervisor's cloudflared running, and a supervisor started outside the task relaunched it.
+. (Join-Path $PSScriptRoot 'shared-cloudflare-auth.ps1')
+$stoppedProcs = Stop-SupervisedTunnel -TaskName $taskName -ConfigPath $sshConfigPath
 if ($task) {
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     Write-Host "  OK Task removed" -ForegroundColor Green
 } else {
@@ -32,8 +35,8 @@ if ($task) {
 # Step 2: Kill matching cloudflared process
 Write-Host ""
 Write-Host "[2/4] Stopping cloudflared processes for ssh-tunnel..." -ForegroundColor Yellow
-$killed = 0
-Get-WmiObject Win32_Process -Filter "Name='cloudflared.exe'" | ForEach-Object {
+$killed = $stoppedProcs
+Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" | ForEach-Object {
     $cmd = $_.CommandLine
     if ($cmd -and $cmd -match "run ssh-tunnel") {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue

@@ -75,6 +75,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo function Test-WingetApp([string]$id) {
+>>"%SCRIPT%" echo     # Without winget, "winget list" throws CommandNotFound and leaves $LASTEXITCODE at the previous
+>>"%SCRIPT%" echo     # native call (usually 0), so every app read as installed - and the retire loop below then
+>>"%SCRIPT%" echo     # removed the old Scoop copy of apps whose installed version did not exist (script 6 had the guard).
+>>"%SCRIPT%" echo     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
 >>"%SCRIPT%" echo     ^& winget list --id $id -e --accept-source-agreements ^> $null 2^>^&1
 >>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0)
 >>"%SCRIPT%" echo }

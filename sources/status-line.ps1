@@ -11,9 +11,23 @@ function Get-ProgressPercent {
     # redirected ("[=====   35.0%   ]" lines separated by CR), so this is its real progress.
     param([string]$Text)
     if (-not $Text) { return $null }
-    $m = [regex]::Matches($Text, '(\d{1,3}(?:\.\d+)?)%')
+    # Not preceded by a digit, so "1234%" is not read as 234 %; clamped to 0..100, because the bar
+    # is drawn with '-' * (20 - filled), and a negative count throws ("105%" from an installer
+    # used to abort the whole wait - and with it the install step that called it).
+    $m = [regex]::Matches($Text, '(?<![\d.])(\d{1,3}(?:\.\d+)?)%')
     if ($m.Count -eq 0) { return $null }
-    return [double]$m[$m.Count - 1].Groups[1].Value
+    return [Math]::Min(100.0, [double]$m[$m.Count - 1].Groups[1].Value)
+}
+
+function ConvertTo-CommandLineArgument {
+    # One argument as CreateProcess / the MS C runtime parse it back. Start-Process joins
+    # -ArgumentList with plain spaces and quotes nothing, so "msiexec /i C:\Users\Jane Doe\x.msi"
+    # reached the tool as two arguments. Left as it is: no whitespace (nothing to protect), or a "
+    # anywhere (the caller already quoted it, e.g. '--install-dir="C:\Program Files\itch"').
+    # Trailing backslashes are doubled so they cannot escape the closing quote.
+    param([string]$Argument)
+    if ($Argument -notmatch '\s' -or $Argument.Contains('"')) { return $Argument }
+    return '"' + ($Argument -replace '(\\+)$', '$1$1') + '"'
 }
 
 function Get-DismLogMessage {
@@ -140,6 +154,10 @@ function Start-CommandCapture {
     # Start-Process rejects an empty string inside -ArgumentList, and a caller that builds its
     # arguments from a variable can easily hand one over.
     $args = @($ArgumentList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    # A list of several arguments is quoted element by element (a path with a space stays one
+    # argument). A single string is left alone: callers pass whole command lines that way
+    # ("/S /NORESTART", "/c npm install -g ...").
+    if ($args.Count -gt 1) { $args = @($args | ForEach-Object { ConvertTo-CommandLineArgument $_ }) }
     $startParams = @{
         FilePath               = $FilePath
         NoNewWindow            = $true

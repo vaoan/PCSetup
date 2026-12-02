@@ -103,9 +103,13 @@ foreach ($taskName in @("web-console", "UpdateWSLPortProxy", "WSLKeepAlive", "Cl
 Write-Log "scheduled tasks: removed"
 
 # -- 4. Remove portproxy rules -------------------------------------------------
+# Continue around netsh: under Stop, 5.1 turns the stderr of a redirected native command into a
+# terminating error, so one missing rule aborted the uninstall half way.
+$ErrorActionPreference = 'Continue'
 foreach ($port in 2222, 8080, 7683, 7686, 7687) {
     netsh interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=$port 2>$null | Out-Null
 }
+$ErrorActionPreference = 'Stop'
 Write-Log "portproxy: removed"
 
 # -- 5. Remove deployed files --------------------------------------------------

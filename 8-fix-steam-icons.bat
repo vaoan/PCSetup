@@ -1,4 +1,5 @@
 @echo off
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
@@ -47,7 +48,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo if (-not (Test-Path $gamesDir)) { New-Item -ItemType Directory -Path $gamesDir -Force ^| Out-Null }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo $desktop = [Environment]::GetFolderPath('Desktop')
->>"%SCRIPT%" echo $urlFiles = @(Get-ChildItem -Path $desktop -Filter '*.url' -ErrorAction SilentlyContinue ^| Where-Object { (Get-Content $_.FullName -Raw) -match 'steam://rungameid/' })
+>>"%SCRIPT%" echo $urlFiles = @(Get-ChildItem -Path $desktop -Filter '*.url' -ErrorAction SilentlyContinue ^| Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'steam://rungameid/' })
 >>"%SCRIPT%" echo Write-Host "Found $($urlFiles.Count) Steam shortcuts" -ForegroundColor Yellow
 >>"%SCRIPT%" echo Write-Host ""
 >>"%SCRIPT%" echo.
@@ -55,7 +56,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo $failed = New-Object System.Collections.ArrayList
 >>"%SCRIPT%" echo foreach ($file in $urlFiles) {
 >>"%SCRIPT%" echo     $current++
->>"%SCRIPT%" echo     $content = Get-Content $file.FullName -Raw
+>>"%SCRIPT%" echo     $content = Get-Content -LiteralPath $file.FullName -Raw
 >>"%SCRIPT%" echo     $appId = $null; $iconHash = $null; $iconPath = $null
 >>"%SCRIPT%" echo     if ($content -match 'URL=steam://rungameid/(\d+)') { $appId = $Matches[1] }
 >>"%SCRIPT%" echo     if ($content -match 'IconFile=.*\\([a-f0-9]{40})\.ico') {
@@ -105,6 +106,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Done!" -ForegroundColor Green
+
+:: Test hook: write the PowerShell file and stop (parsed under Windows PowerShell 5.1 by
+:: tests\root-scripts.tests.ps1 without changing anything on the machine).
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated %SCRIPT%
+    endlocal & exit /b 0
+)
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "SI_EXIT=%errorlevel%"

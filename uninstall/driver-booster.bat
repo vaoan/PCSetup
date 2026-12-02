@@ -172,7 +172,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     try { $bytes = [IO.File]::ReadAllBytes($file) } catch { return $false }
 >>"%SCRIPT%" echo     $ansi = [Text.Encoding]::Default.GetString($bytes)
 >>"%SCRIPT%" echo     $wide = [Text.Encoding]::Unicode.GetString($bytes)
->>"%SCRIPT%" echo     return (($ansi -match '\\IObit\\') -or ($wide -match '\\IObit\\'))
+>>"%SCRIPT%" echo     # UTF-16 text can start at an odd offset in a .lnk; decode from byte 1 as well.
+>>"%SCRIPT%" echo     $odd = if ($bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) } else { '' }
+>>"%SCRIPT%" echo     return (($ansi -match '\\IObit\\') -or ($wide -match '\\IObit\\') -or ($odd -match '\\IObit\\'))
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Everything that names Driver Booster. $whole = also the shared IObit parents (no other IObit

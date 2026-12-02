@@ -10,4 +10,5 @@ setlocal
 :: the Core-only Microsoft.PowerShell.Utility and ConvertFrom-Json disappears.
 set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sync-secrets.ps1"
-endlocal
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%

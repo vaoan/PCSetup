@@ -161,9 +161,20 @@ function Restore-CanonicalGate {
         [Parameter(Mandatory = $true)][object[]]$CanonicalRefs
     )
 
+    # Every app is attempted even when one fails: this used to stop at the first error, leaving
+    # every later hostname on the temporary everyone-bypass policy, i.e. PUBLIC.
+    $errors = New-Object System.Collections.Generic.List[string]
     foreach ($item in $Apps) {
         Write-Log "Restoring canonical Access gate for $($item.Hostname)"
-        Set-AppPolicyRefs -AppId $item.AppId -Refs $CanonicalRefs
+        try {
+            Set-AppPolicyRefs -AppId $item.AppId -Refs $CanonicalRefs
+        } catch {
+            $errors.Add("$($item.Hostname): $($_.Exception.Message)")
+            Write-Log "ERROR: could not restore the gate for $($item.Hostname): $($_.Exception.Message)"
+        }
+    }
+    if ($errors.Count -gt 0) {
+        throw "Access gate NOT restored for $($errors.Count) app(s) - they may be public. Re-run this script or setup-access-apps.ps1. $($errors -join '; ')"
     }
 }
 

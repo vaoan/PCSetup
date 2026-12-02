@@ -6,4 +6,10 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+:: Windows PowerShell must not inherit a PS7 PSModulePath (WezTerm's default shell is pwsh): it then
+:: refuses the Core-only Microsoft.PowerShell.* modules and cmdlets the script needs vanish.
+setlocal
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-console.ps1"
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%

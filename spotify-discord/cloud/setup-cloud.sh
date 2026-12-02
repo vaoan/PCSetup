@@ -78,21 +78,35 @@ chmod 755 "$YTDLP_BIN"
 # file is kept: the bot writes refreshed cookies back to it, so it is usually
 # newer than the secret. Replace it with cloud/set-youtube-cookies.ps1.
 mkdir -p -m 700 "$(dirname "$YT_COOKIES")"
+# A failed decode must not leave a half-written file behind (SD-021): the bot
+# would report cookies as installed, and the `! -s` above would never retry.
 if [ -n "${YOUTUBE_COOKIES_B64:-}" ] && [ ! -s "$YT_COOKIES" ]; then
-    echo "$YOUTUBE_COOKIES_B64" | base64 -d > "$YT_COOKIES" 2>/dev/null \
-        && chmod 600 "$YT_COOKIES" \
-        && echo "[setup-cloud] Installed YouTube cookies." \
-        || echo "[setup-cloud] Could not decode YOUTUBE_COOKIES_B64; YouTube will mostly be blocked."
+    if (umask 077; echo "$YOUTUBE_COOKIES_B64" | base64 -d > "$YT_COOKIES.tmp") 2>/dev/null && [ -s "$YT_COOKIES.tmp" ]; then
+        chmod 600 "$YT_COOKIES.tmp" && mv -f "$YT_COOKIES.tmp" "$YT_COOKIES"
+        echo "[setup-cloud] Installed YouTube cookies."
+    else
+        rm -f "$YT_COOKIES.tmp"
+        echo "[setup-cloud] Could not decode YOUTUBE_COOKIES_B64; YouTube will mostly be blocked."
+    fi
 fi
 
 # -- Restore saved go-librespot credentials (skip OAuth on rebuild) -----------
 # Pass SPOTIFY_GO_LIBRESPOT_STATE_B64=... (from GitHub Secrets / .secrets) to
 # drop the reusable Spotify credentials straight in — no login step needed.
 mkdir -p "$CONFIG_DIR"
+# Decoded to a temp file and moved into place only when it really holds a
+# credential blob (SD-021). Decoding straight into state.json left an empty or
+# partial file on a bad secret: the `! -f` test then skipped every later
+# restore, and the first-run check below took it for "credentials present".
 if [ -n "${SPOTIFY_GO_LIBRESPOT_STATE_B64:-}" ] && [ ! -f "$CONFIG_DIR/state.json" ]; then
-    echo "$SPOTIFY_GO_LIBRESPOT_STATE_B64" | base64 -d > "$CONFIG_DIR/state.json" 2>/dev/null \
-        && echo "[setup-cloud] Restored saved Spotify credentials (no login needed)." \
-        || echo "[setup-cloud] Could not decode SPOTIFY_GO_LIBRESPOT_STATE_B64; will need login."
+    if (umask 077; echo "$SPOTIFY_GO_LIBRESPOT_STATE_B64" | base64 -d > "$CONFIG_DIR/state.json.tmp") 2>/dev/null &&
+       grep -q '"data":"' "$CONFIG_DIR/state.json.tmp"; then
+        mv -f "$CONFIG_DIR/state.json.tmp" "$CONFIG_DIR/state.json"
+        echo "[setup-cloud] Restored saved Spotify credentials (no login needed)."
+    else
+        rm -f "$CONFIG_DIR/state.json.tmp"
+        echo "[setup-cloud] Could not decode SPOTIFY_GO_LIBRESPOT_STATE_B64; will need login."
+    fi
 fi
 
 # -- App files (from the repo, so the VPS needs no local checkout) ------------

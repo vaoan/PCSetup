@@ -308,13 +308,16 @@ else { $failures.Add("ConsoleHealth task not installed (exit $rc)"); Write-Bad '
 # 8. Verify everything end to end: ports, services, deployed copies, public routes.
 # ---------------------------------------------------------------------------------------------
 Write-Step '8/8' 'Verification'
+$verifyStart = Get-Date
 $rc = Invoke-Part 'verify-console.ps1'
 # www.ffxiv.be is served by the separate web app on 7542, which this repo does not install (see
 # CLAUDE.md, "A 530 and a 502 on www/chat mean different things"). When it is the ONLY thing
 # failing, everything this setup owns is up: say so plainly instead of calling the setup failed.
 $reportJson = Join-Path $env:USERPROFILE '.cloudflared\reports\latest.json'
 $failed = @()
-if (Test-Path -LiteralPath $reportJson) {
+# Only a report written by THIS run counts: a verifier that died before writing one left the
+# previous run's latest.json in place, and its stale failures were read as this run's.
+if ((Test-Path -LiteralPath $reportJson) -and (Get-Item -LiteralPath $reportJson).LastWriteTime -ge $verifyStart.AddSeconds(-2)) {
     try { $failed = @((Get-Content -LiteralPath $reportJson -Raw | ConvertFrom-Json).Results | Where-Object { -not $_.Passed }) } catch { }
 }
 $notOwned = @($failed | Where-Object { ($_.Group -eq 'LocalHTTP' -and $_.Name -eq 'web origin') -or ($_.Group -eq 'Public' -and $_.Name -eq 'www.ffxiv.be') })

@@ -11,44 +11,9 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $accountId = 'd34896e6a0f8b2fba5e03dec659eac50'
 
-function Read-Secret {
-    param([string]$Key)
-    $secretsPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.secrets'
-    if (-not (Test-Path $secretsPath)) { throw ".secrets not found at $secretsPath" }
-    $line = Get-Content $secretsPath | Where-Object { $_ -match "^$Key=" } | Select-Object -First 1
-    if (-not $line) { throw "Secret '$Key' not found in .secrets" }
-    return ($line -replace "^$Key=", '').Trim()
-}
-
-function Invoke-CloudflareApi {
-    param(
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('GET','POST','PUT','PATCH','DELETE')]
-        [string]$Method,
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [object]$Body = $null
-    )
-
-    $token = Read-Secret 'CLOUDFLARE_ACCOUNT_API_TOKEN'
-    $headers = @{ Authorization = "Bearer $token" }
-    $params = @{
-        Uri     = "https://api.cloudflare.com/client/v4$Path"
-        Headers = $headers
-        Method  = $Method
-    }
-    if ($null -ne $Body) {
-        $params.Body = ($Body | ConvertTo-Json -Depth 12 -Compress)
-        $params.ContentType = 'application/json'
-    }
-    $response = Invoke-RestMethod @params
-    if ($null -eq $response.success -or -not $response.success) {
-        $errors = if ($response.errors) { ($response.errors | ConvertTo-Json -Depth 8 -Compress) } else { 'unknown error' }
-        throw "Cloudflare API $Method $Path failed: $errors"
-    }
-    return $response.result
-}
-
+# Invoke-CloudflareApi and the .secrets reader come from shared-cloudflare-auth.ps1 (with retries
+# for the flaky API). This file used to define its own copies first, which the dot-source below
+# silently replaced - two definitions, one of them dead.
 . (Join-Path $PSScriptRoot 'shared-cloudflare-auth.ps1')
 
 # Check if running as Administrator, if not, restart with elevation
@@ -60,14 +25,16 @@ if (-not $isAdmin) {
     Write-Host ""
 
     $scriptPath = $MyInvocation.MyCommand.Path
-    $arguments = "-ExecutionPolicy Bypass -File `"$scriptPath`""
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
 
     if ($MacPublicKey) {
         $arguments += " -MacPublicKey `"$MacPublicKey`""
     }
 
-    Start-Process powershell -Verb RunAs -ArgumentList $arguments -Wait
-    exit $LASTEXITCODE
+    # -PassThru + the process's own ExitCode: Start-Process never sets $LASTEXITCODE, so the old
+    # `exit $LASTEXITCODE` reported whatever an earlier native command had left (usually 0).
+    $elevated = Start-Process powershell -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+    exit $elevated.ExitCode
 }
 
 Write-Host ""
@@ -344,16 +311,36 @@ if ($MacPublicKey) {
         New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
     }
 
-    # Write the public key
-    Set-Content -Path $adminKeysPath -Value $MacPublicKey
+    # ADD the key, never replace the file. Set-Content used to overwrite it, so every other key in
+    # administrators_authorized_keys was deleted - and setup-cloudflare.ps1 re-runs this with the
+    # FIRST key of that same file when .secrets has no MAC_SSH_PUBLIC_KEY, so each setup run cut
+    # the file down to one key.
+    $existing = @()
+    if (Test-Path -LiteralPath $adminKeysPath) { $existing = @(Get-Content -LiteralPath $adminKeysPath) }
+    $merged = @(Merge-AuthorizedKey -Existing $existing -Key $MacPublicKey)
+    $changed = (($merged -join "`n") -ne ($existing -join "`n"))
+    if ($changed) {
+        # ASCII, no BOM: sshd does not skip a BOM on the first key.
+        [IO.File]::WriteAllText($adminKeysPath, (($merged -join "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
+    }
 
-    # Set correct permissions
-    icacls $adminKeysPath /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+    # sshd ignores administrators_authorized_keys unless only Administrators and SYSTEM can touch it.
+    # By SID, not by name: 'Administrators' is localized on a non-English Windows and icacls fails.
+    icacls $adminKeysPath /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  X Could not set the permissions sshd requires on $adminKeysPath (icacls exit $LASTEXITCODE)" -ForegroundColor Red
+        exit 1
+    }
 
-    # Restart SSH service
-    Restart-Service sshd
+    # Restart sshd only when the key list changed (it re-reads the file per connection anyway).
+    if ($changed) { Restart-Service sshd }
 
-    Write-Host "  OK SSH key configured" -ForegroundColor Green
+    $keyBody = ($MacPublicKey.Trim() -split '\s+')[1]
+    if (-not (Select-String -LiteralPath $adminKeysPath -SimpleMatch $keyBody -Quiet)) {
+        Write-Host "  X The key is not in $adminKeysPath after writing it" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "  OK SSH key configured ($(if ($changed) { 'added' } else { 'already present' }); $($merged.Count) key(s) in total)" -ForegroundColor Green
 } else {
     if (Test-Path $adminKeysPath) {
         Write-Host "  OK SSH key already configured" -ForegroundColor Green

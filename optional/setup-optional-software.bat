@@ -85,6 +85,8 @@ set "NEXUS_INSTALLER=%TEMP%\HYTE-Nexus-Setup.exe"
 if exist "%NEXUS_INSTALLER%" del /f /q "%NEXUS_INSTALLER%" >nul 2>&1
 echo Downloading the HYTE Nexus installer from the official HYTE link...
 curl.exe -L --fail --retry 3 --progress-bar -o "%NEXUS_INSTALLER%" "%NEXUS_URL%"
+:: A transfer cut half way leaves a partial file: never run that.
+if errorlevel 1 del /f /q "%NEXUS_INSTALLER%" >nul 2>&1
 if not exist "%NEXUS_INSTALLER%" (
     echo ERROR: Failed to download the HYTE Nexus installer.
     set "FAILURES=%FAILURES% HYTE-Nexus;"
@@ -134,6 +136,8 @@ if not defined MUDFISH_URL (
 )
 echo Downloading %MUDFISH_URL%
 curl.exe -L --fail --retry 3 --progress-bar -o "%MUDFISH_INSTALLER%" "%MUDFISH_URL%"
+:: A transfer cut half way leaves a partial file: never run that.
+if errorlevel 1 del /f /q "%MUDFISH_INSTALLER%" >nul 2>&1
 if not exist "%MUDFISH_INSTALLER%" (
     echo ERROR: Mudfish download failed.
     set "FAILURES=%FAILURES% Mudfish;"
@@ -187,8 +191,18 @@ for /f "usebackq delims=" %%u in (`powershell -NoProfile -ExecutionPolicy Bypass
 if not defined ICEDRIVE_URL set "ICEDRIVE_URL=https://cdn.icedrive.net/static/apps/win/IcedriveSetup-v3.62.exe"
 echo Downloading %ICEDRIVE_URL%
 curl.exe -L --fail --retry 3 --progress-bar -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -e "https://icedrive.net/apps/desktop-laptop" -o "%ICEDRIVE_INSTALLER%" "%ICEDRIVE_URL%"
+if errorlevel 1 del /f /q "%ICEDRIVE_INSTALLER%" >nul 2>&1
 if not exist "%ICEDRIVE_INSTALLER%" (
     echo ERROR: IceDrive download failed.
+    set "FAILURES=%FAILURES% IceDrive;"
+    goto :eof
+)
+:: It runs elevated, so only IceDrive's own signed installer runs (same check as 2-setup-windows.bat):
+:: a captive-portal page, a truncated file or anything else served from that URL is refused.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-AuthenticodeSignature -LiteralPath $env:ICEDRIVE_INSTALLER; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Ice Privacy LTD') { exit 0 } else { Write-Host ('IceDrive installer rejected: signature ' + $s.Status + ', signer ' + $s.SignerCertificate.Subject); exit 1 }"
+if errorlevel 1 (
+    del /f /q "%ICEDRIVE_INSTALLER%" >nul 2>&1
+    echo ERROR: IceDrive installer is not signed by Ice Privacy LTD - not running it.
     set "FAILURES=%FAILURES% IceDrive;"
     goto :eof
 )

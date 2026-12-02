@@ -53,8 +53,12 @@ if ($Tunnel -gt 0) {
 } elseif ($Script) {
     if (-not (Test-Path $Script)) { throw "Script not found: $Script" }
     # Stream the script over stdin so it runs as one bash session on the box,
-    # like plink -m did.
-    Get-Content -Raw $Script | & $ssh.Source @common 'bash -s'
+    # like plink -m did. LF only and no BOM (SD-022): Windows PowerShell 5.1 can put a BOM in
+    # front of text piped to a native command (bash then reports "<BOM>#!/bin/bash: command not
+    # found"), and a CRLF script fails line by line with "$'\r': command not found".
+    $OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    try { [Console]::InputEncoding = $OutputEncoding } catch { }
+    ((Get-Content -Raw $Script) -replace "`r`n", "`n") | & $ssh.Source @common 'bash -s'
 } elseif ($Command) {
     & $ssh.Source @common $Command
 } else {

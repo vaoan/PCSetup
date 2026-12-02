@@ -140,7 +140,9 @@ function Format-Duration([int]$Seconds) {
 
 function Get-SafeName([string]$Text, [int]$Max = 120) {
     $invalid = [IO.Path]::GetInvalidFileNameChars() -join ''
-    $s = (($Text -replace "[$([regex]::Escape($invalid))]", '') -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
+    # Whitespace first: line breaks and tabs are also invalid file-name characters, and stripping
+    # them before they became spaces glued the lines of a caption together ("one`ntwo" -> "onetwo").
+    $s = (($Text -replace '\s+', ' ') -replace "[$([regex]::Escape($invalid))]", '' -replace '\s+', ' ').Trim()
     if ($s.Length -gt $Max) { $s = $s.Substring(0, $Max).Trim() }
     return $s
 }

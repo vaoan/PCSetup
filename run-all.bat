@@ -69,7 +69,10 @@ set "TOTAL_SECONDS=0"
 :: -Value (not the pipeline) so the file is still created when nothing matches. Piping an
 :: empty result into Set-Content never creates it, which made "no scripts here" look
 :: identical to "PowerShell failed" - two problems with very different fixes.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-ChildItem -LiteralPath '%ROOT%' -Filter '*-*.bat' | Where-Object { [char]::IsDigit($_.BaseName[0]) } | Sort-Object { [double]($_.BaseName -split '-')[0] } | ForEach-Object { $_.Name }); Set-Content -LiteralPath '%SCRIPT_LIST%' -Value $names -Encoding ASCII"
+:: The folders are read from the environment ($env:ROOT, $env:SCRIPT_LIST), never pasted into the
+:: command as '%ROOT%': an apostrophe in the path (a user named O'Brien: remote-call.ps1's workspace
+:: is under %TEMP%) closed the PowerShell string, nothing was listed and the run stopped at once.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-ChildItem -LiteralPath $env:ROOT -Filter '*-*.bat' | Where-Object { [char]::IsDigit($_.BaseName[0]) } | Sort-Object { [double]($_.BaseName -split '-')[0] } | ForEach-Object { $_.Name }); Set-Content -LiteralPath $env:SCRIPT_LIST -Value $names -Encoding ASCII"
 if not exist "%SCRIPT_LIST%" (
     echo ERROR: Could not enumerate the setup scripts - PowerShell did not run.
     exit /b 1
@@ -103,7 +106,7 @@ set "ASK_LIST=%TEMP%\pcsetup-ask-%RANDOM%%RANDOM%.txt"
 set "PCSETUP_CHOICES=%TEMP%\pcsetup-choices-%RANDOM%%RANDOM%.txt"
 del "%ASK_LIST%" >nul 2>&1
 del "%PCSETUP_CHOICES%" >nul 2>&1
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-Content -LiteralPath '%SCRIPT_LIST%' | Where-Object { Select-String -LiteralPath (Join-Path '%ROOT%' $_) -SimpleMatch -Pattern 'pcsetup-asks-first' -Quiet }); Set-Content -LiteralPath '%ASK_LIST%' -Value $names -Encoding ASCII"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-Content -LiteralPath $env:SCRIPT_LIST | Where-Object { Select-String -LiteralPath (Join-Path $env:ROOT $_) -SimpleMatch -Pattern 'pcsetup-asks-first' -Quiet }); Set-Content -LiteralPath $env:ASK_LIST -Value $names -Encoding ASCII"
 if exist "%ASK_LIST%" for /f "usebackq delims=" %%f in ("%ASK_LIST%") do call :ask_one "%%f"
 del "%ASK_LIST%" >nul 2>&1
 set "PCSETUP_ASK_ONLY="

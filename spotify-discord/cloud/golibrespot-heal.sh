@@ -190,8 +190,9 @@ verify_healthy() {
         [ "$(systemctl is-active "$UNIT" 2>/dev/null)" = "active" ] && active=1
         code=$(api_code)
         [ "$code" = "200" ] && api=1
+        # Here-string, not `journal_since | grep -q`: see SD-020 at the SD-001 check below.
         if [ "$active" -eq 1 ] && [ "$api" -eq 1 ] &&
-           journal_since "$since" | grep -q 'authenticated Login5'; then
+           grep -q 'authenticated Login5' <<<"$(journal_since "$since")"; then
             return 0
         fi
         [ "$(now)" -ge "$deadline" ] && break
@@ -320,7 +321,13 @@ fi
 
 # SD-001: login5 / spclient token failures. Playback is impossible in this
 # state, and no amount of restarting brings it back on an affected build.
-if echo "$LOGS" | grep -qE 'failed authenticating with login5|failed renewing login5 access token|failed obtaining spclient access token'; then
+#
+# SD-020: grep reads a here-string, never `echo "$LOGS" | grep -q`. Under
+# `set -o pipefail`, grep -q exits at the first match; when the window holds
+# more than a pipe buffer (64 KiB - an error-spamming go-librespot gets there
+# in 3 minutes) echo dies of SIGPIPE, the pipeline returns 141, and the `if`
+# reads a FOUND failure as "not found". The same goes for every `| grep -q`.
+if grep -qE 'failed authenticating with login5|failed renewing login5 access token|failed obtaining spclient access token' <<<"$LOGS"; then
     escalate "login5/spclient authentication failure"
     exit 0
 fi

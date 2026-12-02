@@ -1,5 +1,7 @@
 @echo off
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
+:: Test hook (same as setup-work.bat): PCSETUP_GENERATE_ONLY=1 writes the PowerShell file and stops.
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
 if %errorlevel% neq 0 (
@@ -45,6 +47,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Done!" -ForegroundColor Green
 
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated: %SCRIPT%
+    endlocal
+    exit /b 0
+)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "UN_EXIT=%errorlevel%"
 if %UN_EXIT% neq 0 (

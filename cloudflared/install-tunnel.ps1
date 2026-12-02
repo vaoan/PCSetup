@@ -7,44 +7,9 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $accountId = 'd34896e6a0f8b2fba5e03dec659eac50'
 
-function Read-Secret {
-    param([string]$Key)
-    $secretsPath = Join-Path (Split-Path -Parent $PSScriptRoot) '.secrets'
-    if (-not (Test-Path $secretsPath)) { throw ".secrets not found at $secretsPath" }
-    $line = Get-Content $secretsPath | Where-Object { $_ -match "^$Key=" } | Select-Object -First 1
-    if (-not $line) { throw "Secret '$Key' not found in .secrets" }
-    return ($line -replace "^$Key=", '').Trim()
-}
-
-function Invoke-CloudflareApi {
-    param(
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('GET','POST','PUT','PATCH','DELETE')]
-        [string]$Method,
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [object]$Body = $null
-    )
-
-    $token = Read-Secret 'CLOUDFLARE_ACCOUNT_API_TOKEN'
-    $headers = @{ Authorization = "Bearer $token" }
-    $params = @{
-        Uri     = "https://api.cloudflare.com/client/v4$Path"
-        Headers = $headers
-        Method  = $Method
-    }
-    if ($null -ne $Body) {
-        $params.Body = ($Body | ConvertTo-Json -Depth 12 -Compress)
-        $params.ContentType = 'application/json'
-    }
-    $response = Invoke-RestMethod @params
-    if ($null -eq $response.success -or -not $response.success) {
-        $errors = if ($response.errors) { ($response.errors | ConvertTo-Json -Depth 8 -Compress) } else { 'unknown error' }
-        throw "Cloudflare API $Method $Path failed: $errors"
-    }
-    return $response.result
-}
-
+# Invoke-CloudflareApi and the .secrets reader come from shared-cloudflare-auth.ps1 (with retries
+# for the flaky API). This file used to define its own copies first, which the dot-source below
+# silently replaced - two definitions, one of them dead.
 . (Join-Path $PSScriptRoot 'shared-cloudflare-auth.ps1')
 
 # Check if running as Administrator, if not, restart with elevation
@@ -56,10 +21,12 @@ if (-not $isAdmin) {
     Write-Host ""
 
     $scriptPath = $MyInvocation.MyCommand.Path
-    $arguments = "-ExecutionPolicy Bypass -File `"$scriptPath`""
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
 
-    Start-Process powershell -Verb RunAs -ArgumentList $arguments -Wait
-    exit $LASTEXITCODE
+    # -PassThru + the process's own ExitCode: Start-Process never sets $LASTEXITCODE, so the old
+    # `exit $LASTEXITCODE` reported whatever an earlier native command had left (usually 0).
+    $elevated = Start-Process powershell -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+    exit $elevated.ExitCode
 }
 
 Write-Host ""

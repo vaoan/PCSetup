@@ -332,9 +332,9 @@ function Invoke-Menu([switch]$AskOnly) {
     if ($preset) {
         # Chosen at the start of the run (run-all's choices phase) or set by hand: no menu. Only
         # drives this step offers are taken; the Windows drive never is.
-        $want = @($preset -split '[,; ]+' | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant().TrimEnd('') })
-        for ($i = 0; $i -lt $offer.Count; $i++) { $checked[$i] = ($want -contains $offer[$i].Name.ToUpperInvariant().TrimEnd('')) }
-        $unknown = @($want | Where-Object { $_ -ne 'NONE' -and ($offer | ForEach-Object { $_.Name.ToUpperInvariant().TrimEnd('') }) -notcontains $_ })
+        $want = @($preset -split '[,; ]+' | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant().TrimEnd('\') })
+        for ($i = 0; $i -lt $offer.Count; $i++) { $checked[$i] = ($want -contains $offer[$i].Name.ToUpperInvariant().TrimEnd('\')) }
+        $unknown = @($want | Where-Object { $_ -ne 'NONE' -and ($offer | ForEach-Object { $_.Name.ToUpperInvariant().TrimEnd('\') }) -notcontains $_ })
         if ($unknown.Count) { Write-Host "Not offered here, ignored: $($unknown -join ', ')" -ForegroundColor Yellow }
         Write-Host "Chosen at the start of the run: $preset" -ForegroundColor Gray
     }

@@ -9,11 +9,15 @@ LIMITES OBJETIVO (teclado comodo al tacto)
   Estabilidad    0 crasheos, 0 errores WHEA, 0 reinicios del driver NVIDIA
 
 ARCHIVOS (doble clic, aceptar administrador)
-  1 - MAX FPS (82 FPS - GPU 74C).bat    CPU 4000/3000 MHz, GPU 1425 MHz. RECOMENDADO.
+  0 - JUEGO 90 FPS (...) RECOMENDADO.bat  CPU 4000/3000 MHz, GPU 1600 MHz, tope 90 FPS. RECOMENDADO.
+  1 - MAX FPS (82 FPS - GPU 74C).bat    CPU 4000/3000 MHz, GPU 1425 MHz.
   2 - FRESCO (77 FPS - GPU 69C).bat     CPU 4000/3000 MHz, GPU 1350 MHz.
   3 - FABRICA (98 FPS - GPU 85C).bat    Sin limites (calienta el teclado).
   4 - VER ESTADO ACTUAL.bat             Muestra limites de CPU, ultimo perfil y GPU.
   5 - PROBAR TEMPERATURA (20 min).bat   Prueba a 2560x1600 (CPU+GPU). APROBADA / FALLO.
+  6 - ARREGLAR VENTILADORES.bat         Reinicia PredatorSense y mide las RPM 20 s.
+  (Cada perfil fija tambien el tope de FPS del driver: 0 lo pone en 90, los demas lo quitan.
+   Si algo no queda aplicado, el perfil lo dice en rojo.)
   Ajustes.ps1                           Valores de los perfiles (editable con Bloc de notas).
   perfil_actual.txt                     Se crea solo: ultimo perfil aplicado.
   Resultados\                           Registros de todas las pruebas + RESUMEN_PRUEBAS.txt

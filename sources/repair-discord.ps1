@@ -261,15 +261,27 @@ else {
             $running | Stop-Process -Force -ErrorAction SilentlyContinue
             Wait-Until -Condition { -not (Get-ChannelProcesses) } -TimeoutSeconds 20 | Out-Null
         }
+        # A file still held open (a Discord helper that outlived Stop-Process) made Remove-Item throw
+        # under 'Stop' and end the script with no summary and no transcript stop; it is a recorded
+        # failure now, and the installer is not run over a half-deleted folder.
+        $cleared = $true
         if (Test-Path -LiteralPath $installDir) {
-            Remove-Item -LiteralPath $installDir -Recurse -Force
+            try { Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction Stop }
+            catch {
+                $cleared = $false
+                $failures.Add("could not remove the old $installDir ($($_.Exception.Message)); close Discord and run again")
+                Write-Fail "old install folder could not be removed"
+            }
         }
-        # Normal mode on purpose: the silent -s install is what leaves installer.db unregistered.
-        Write-Info "running the installer (normal mode; it launches Discord itself when done)"
-        Start-Unelevated -Path $installer
-        $actions.Add("reinstalled from $installerUrl")
+        if ($cleared) {
+            # Normal mode on purpose: the silent -s install is what leaves installer.db unregistered.
+            Write-Info "running the installer (normal mode; it launches Discord itself when done)"
+            Start-Unelevated -Path $installer
+            $actions.Add("reinstalled from $installerUrl")
+        }
 
-        if (-not (Wait-Until -Condition { Get-Process -Name $setupName -ErrorAction SilentlyContinue } -TimeoutSeconds 30 -IntervalSeconds 1)) {
+        if (-not $cleared) { }
+        elseif (-not (Wait-Until -Condition { Get-Process -Name $setupName -ErrorAction SilentlyContinue } -TimeoutSeconds 30 -IntervalSeconds 1)) {
             $failures.Add("the installer never started (explorer.exe launch failed?)")
             Write-Fail "installer did not start"
         }

@@ -39,6 +39,23 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     if (-not (Test-Path -LiteralPath $dir)) { return $null }
 >>"%SCRIPT%" echo     Get-ChildItem -LiteralPath $dir -Recurse -Filter 'MakePlace.exe' -File -ErrorAction SilentlyContinue ^| Select-Object -First 1
 >>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # The app keeps the user's own files (saved layouts in its Save folder, settings) inside its
+>>"%SCRIPT%" echo # folder, so the old copy must not be deleted with them. Every file only the old copy has is
+>>"%SCRIPT%" echo # carried into the new one; program files (.exe, .dll, .pdb) are left behind, the release
+>>"%SCRIPT%" echo # brings its own, and a file the release also ships is not overwritten. Returns the failures.
+>>"%SCRIPT%" echo function Copy-MakePlaceUserFiles([string]$from, [string]$to) {
+>>"%SCRIPT%" echo     $failed = 0
+>>"%SCRIPT%" echo     $root = $from.TrimEnd('\')
+>>"%SCRIPT%" echo     foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+>>"%SCRIPT%" echo         if (@('.exe', '.dll', '.pdb') -contains $f.Extension.ToLowerInvariant()) { continue }
+>>"%SCRIPT%" echo         $dest = Join-Path $to $f.FullName.Substring($root.Length + 1)
+>>"%SCRIPT%" echo         if (Test-Path -LiteralPath $dest) { continue }
+>>"%SCRIPT%" echo         try { $null = New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop; Copy-Item -LiteralPath $f.FullName -Destination $dest -Force -ErrorAction Stop }
+>>"%SCRIPT%" echo         catch { Write-Host "  could not carry over $($f.FullName): $($_.Exception.Message)" -ForegroundColor Red }
+>>"%SCRIPT%" echo         if (-not (Test-Path -LiteralPath $dest)) { $failed++ }
+>>"%SCRIPT%" echo     }
+>>"%SCRIPT%" echo     return $failed
+>>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo function Set-MakePlaceShortcut($exe) {
 >>"%SCRIPT%" echo     $shell = New-Object -ComObject WScript.Shell
 >>"%SCRIPT%" echo     $lnk = $shell.CreateShortcut($shortcutPath)
@@ -103,6 +120,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Swap: current copy renamed aside, the new one renamed in; on failure the old one goes back.
 >>"%SCRIPT%" echo Get-Process -ErrorAction SilentlyContinue ^| Where-Object { $_.Path -and $_.Path.StartsWith($makeplaceDir + '\', [StringComparison]::OrdinalIgnoreCase) } ^| Stop-Process -Force -ErrorAction SilentlyContinue
+>>"%SCRIPT%" echo # A leftover .old is what an earlier run could not finish with: its user files go into the current copy first.
+>>"%SCRIPT%" echo if ((Test-Path -LiteralPath $oldDir) -and -not (Test-Path -LiteralPath $makeplaceDir)) { try { [IO.Directory]::Move($oldDir, $makeplaceDir) } catch { Stop-WithFailure "cannot put the leftover $oldDir back: $($_.Exception.Message)" } }
+>>"%SCRIPT%" echo if ((Test-Path -LiteralPath $oldDir) -and (Test-Path -LiteralPath $makeplaceDir) -and (Copy-MakePlaceUserFiles $oldDir $makeplaceDir) -gt 0) { Stop-WithFailure "the leftover $oldDir holds files that could not be carried into $makeplaceDir; it is kept, the new version stays in $newDir" }
 >>"%SCRIPT%" echo if (Test-Path -LiteralPath $oldDir) { Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue }
 >>"%SCRIPT%" echo if (Test-Path -LiteralPath $oldDir) { Stop-WithFailure "cannot clear the leftover $oldDir; the new version stays in $newDir" }
 >>"%SCRIPT%" echo try {
@@ -118,6 +138,8 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo $finalVersion = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -Raw).Trim() } else { $null }
 >>"%SCRIPT%" echo if (-not $finalExe -or $finalVersion -ne $latestVersion) { Stop-WithFailure "MakePlace.exe or version.txt is missing in $makeplaceDir after the swap (the previous copy is in $oldDir)" }
 >>"%SCRIPT%" echo if (Test-Path -LiteralPath $oldDir) {
+>>"%SCRIPT%" echo     $carryFailed = Copy-MakePlaceUserFiles $oldDir $makeplaceDir
+>>"%SCRIPT%" echo     if ($carryFailed -gt 0) { Stop-WithFailure "$carryFailed of your files (saved layouts, settings) could not be carried into the new version; the previous copy is kept in $oldDir" }
 >>"%SCRIPT%" echo     Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
 >>"%SCRIPT%" echo     if (Test-Path -LiteralPath $oldDir) { Write-Host "Note: the previous version could not be fully deleted: $oldDir" -ForegroundColor Yellow }
 >>"%SCRIPT%" echo }

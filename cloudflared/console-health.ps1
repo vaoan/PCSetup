@@ -84,7 +84,13 @@ $cloudflareDir = "$env:USERPROFILE\Documents\Cloudflare"
 $launcherDir   = "$cloudflareDir\launcher"
 $sshwiftyDir   = "$cloudflareDir\sshwifty"
 $cfDir         = "$env:USERPROFILE\.cloudflared"
-$repoCfDir     = 'Z:\Users\Heiner\Documents\PCSetup\cloudflared'
+# The repo is only a fallback source of helper scripts; resolve it rather than name one account's
+# path (PCSETUP_DOCUMENTS is set by script 5).
+$repoCfDir     = @(
+    $(if ($env:PCSETUP_DOCUMENTS) { Join-Path $env:PCSETUP_DOCUMENTS 'PCSetup\cloudflared' }),
+    (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PCSetup\cloudflared'),
+    'Z:\Users\Heiner\Documents\PCSetup\cloudflared'
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 
 $sshwiftyExe   = "$sshwiftyDir\sshwifty_windows_amd64.exe"
 $sshwiftyConf  = "$sshwiftyDir\sshwifty.conf.json"
@@ -122,9 +128,11 @@ $cfSupervisor   = Resolve-Helper 'tunnel-supervisor.ps1'
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { $null }
 if (-not $nodeExe) {
-    # Node comes from the Node.js LTS installer (step 0), machine-wide in Program Files. The S4U
-    # task runs with the machine PATH, so this is only a backstop for an odd PATH.
-    $guess = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+    # Node comes from this account's nvm-windows 2.x (step 0, per user): the .nodejs junction in
+    # its folder is on the User PATH, which the S4U task may not see. That folder is the backstop.
+    $nvmHome = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+    if (-not $nvmHome) { $nvmHome = Join-Path $env:USERPROFILE 'AppData\Local\Author Software\nvm' }
+    $guess = Join-Path $nvmHome '.nodejs\node.exe'
     if (Test-Path $guess) { $nodeExe = $guess }
 }
 
@@ -205,6 +213,22 @@ function Test-HttpOk {
     } catch { return $false }
 }
 
+# Does a relay's command line target exactly this IP? A substring test is not enough: a relay
+# aimed at the stale 172.20.1.25 "contains" the current 172.20.1.2, so it was never restarted.
+function Test-RelayTargetsIp {
+    param([string]$CommandLine, [string]$WslIp)
+    if (-not $CommandLine -or -not $WslIp) { return $false }
+    $ip = [regex]::Escape($WslIp)
+    return ($CommandLine -match "--target-host=$ip(?![\d.])" -or $CommandLine -match "--target=${ip}:")
+}
+
+# Start-Process quotes nothing (5.1): an argument with a space must carry its own quotes.
+function ConvertTo-QuotedArgument {
+    param([string]$Value)
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+
 function Get-WslIp {
     $ip = (& wsl.exe -d $Distro --user root -- bash -c "hostname -I | cut -d ' ' -f1" 2>$null | Out-String).Trim()
     $ip = $ip -replace '[^\d\.]', ''
@@ -240,7 +264,7 @@ function Repair-Relay {
         $ownerPid = Get-PortOwnerPid -Port $Port
         $cmdline  = Get-ProcessCommandLine -ProcessId $ownerPid
         if ($cmdline -match 'tcp-relay\.js|ssh-proxy\.js') {
-            if ($cmdline -notmatch [regex]::Escape($WslIp)) {
+            if (-not (Test-RelayTargetsIp -CommandLine $cmdline -WslIp $WslIp)) {
                 Add-Finding "$Label is relaying to a stale WSL IP (current: $WslIp)"
                 $needStart = $true
                 if (-not $ReportOnly) {
@@ -273,7 +297,7 @@ function Repair-Relay {
     # sits there until the relay dies. That is the shell waiting on the pipe,
     # not the watchdog running. Irrelevant to the scheduled task; when running by
     # hand, redirect to a file instead of piping.
-    $proc = Start-Process -FilePath $nodeExe -ArgumentList (@($ScriptPath) + $RelayArgs) `
+    $proc = Start-Process -FilePath $nodeExe -ArgumentList (@(ConvertTo-QuotedArgument $ScriptPath) + $RelayArgs) `
         -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" `
         -WindowStyle Hidden -PassThru
     $proc.Id | Out-File -FilePath $PidFile -Encoding utf8
@@ -415,13 +439,14 @@ $wslUnits = [ordered]@{
     7688 = 'ungit'
 }
 $wslPortsRaw = (& wsl.exe -d $Distro --user root -- bash -c "ss -tln 2>/dev/null | awk '{print `$4}'" 2>$null | Out-String) -replace "`0", ''
+$startedUnits = @{}
 foreach ($port in $wslUnits.Keys) {
     $unit = $wslUnits[$port]
     if ($wslPortsRaw -notmatch ":$port(\s|$)") {
         Add-Finding "WSL service $unit (port $port) is not listening"
         if (-not $ReportOnly) {
             & wsl.exe -d $Distro --user root -- systemctl start $unit 2>$null | Out-Null
-            Add-Repair "Started WSL service $unit (port $port)"
+            $startedUnits[$port] = $unit
         }
     }
 }
@@ -432,7 +457,18 @@ if ($wslPortsRaw -notmatch ':8080(\s|$)') {
     Add-Finding "WSL service code-server@$codeUser (port 8080) is not listening"
     if (-not $ReportOnly) {
         & wsl.exe -d $Distro --user root -- systemctl start "code-server@$codeUser" 2>$null | Out-Null
-        Add-Repair "Started WSL service code-server@$codeUser (port 8080)"
+        $startedUnits[8080] = "code-server@$codeUser"
+    }
+}
+# Verify, do not announce: `systemctl start` returning is not a service listening. Each start used
+# to be logged as a repair whether or not the unit came up, so a unit failing on every run (bad
+# config, missing binary) looked healed every five minutes.
+if ($startedUnits.Count -gt 0) {
+    Start-Sleep -Seconds 3
+    $wslPortsAfter = (& wsl.exe -d $Distro --user root -- bash -c "ss -tln 2>/dev/null | awk '{print `$4}'" 2>$null | Out-String) -replace "`0", ''
+    foreach ($port in $startedUnits.Keys) {
+        if ($wslPortsAfter -match ":$port(\s|$)") { Add-Repair "Started WSL service $($startedUnits[$port]) (port $port)" }
+        else { Add-Failure "WSL service $($startedUnits[$port]) was started but port $port is still not listening (journalctl -u $($startedUnits[$port]))" }
     }
 }
 
@@ -481,7 +517,7 @@ if (-not $sshwiftyProc -or -not (Test-PortListening -Port 7682)) {
         } elseif (-not (Test-Path $sshwiftyConf)) {
             Add-Failure "sshwifty config not found: $sshwiftyConf (run sync-secrets.bat)"
         } else {
-            Start-Process -FilePath $sshwiftyExe -ArgumentList '-config', $sshwiftyConf `
+            Start-Process -FilePath $sshwiftyExe -ArgumentList '-config', (ConvertTo-QuotedArgument $sshwiftyConf) `
                 -RedirectStandardError $sshwiftyLog -RedirectStandardOutput "$sshwiftyLog.out" `
                 -WindowStyle Hidden
             Start-Sleep -Seconds 2
@@ -526,7 +562,7 @@ if ($proxyDown -and -not $ReportOnly) {
     } elseif (-not $nodeExe) {
         Add-Failure "node.exe not found - run 0-init-prereqs.bat"
     } else {
-        $proc = Start-Process -FilePath $nodeExe -ArgumentList $proxyScript `
+        $proc = Start-Process -FilePath $nodeExe -ArgumentList (ConvertTo-QuotedArgument $proxyScript) `
             -RedirectStandardError $proxyLog -RedirectStandardOutput "$proxyLog.out" `
             -WindowStyle Hidden -PassThru
         $proc.Id | Out-File -FilePath $proxyPidFile -Encoding utf8
@@ -572,7 +608,7 @@ if ($chatProxyDown -and -not $ReportOnly) {
     } elseif (-not $nodeExe) {
         Add-Failure "node.exe not found - run 0-init-prereqs.bat"
     } else {
-        $proc = Start-Process -FilePath $nodeExe -ArgumentList $chatProxyScript `
+        $proc = Start-Process -FilePath $nodeExe -ArgumentList (ConvertTo-QuotedArgument $chatProxyScript) `
             -RedirectStandardError $chatProxyLog -RedirectStandardOutput "$chatProxyLog.out" `
             -WindowStyle Hidden -PassThru
         $proc.Id | Out-File -FilePath $chatProxyPidFile -Encoding utf8
@@ -618,9 +654,9 @@ if ($supAlive) {
             Add-Failure "dev-config.yml not found: $devConfigPath"
         } else {
             $sup = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $cfSupervisor,
-                '-ConfigPath', $devConfigPath, '-CfLog', $cfLog, '-LogPath', $cfSupervisorLog,
-                '-CfPidFile', $cfPidFile, '-Label', 'dev-console'
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (ConvertTo-QuotedArgument $cfSupervisor),
+                '-ConfigPath', (ConvertTo-QuotedArgument $devConfigPath), '-CfLog', (ConvertTo-QuotedArgument $cfLog),
+                '-LogPath', (ConvertTo-QuotedArgument $cfSupervisorLog), '-CfPidFile', (ConvertTo-QuotedArgument $cfPidFile), '-Label', 'dev-console'
             ) -WindowStyle Hidden -PassThru
             $sup.Id | Out-File -FilePath $cfSupervisorPidFile -Encoding utf8
             Add-Repair "Started the cloudflared supervisor (PID $($sup.Id))"

@@ -34,6 +34,9 @@ param(
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-ScriptName', $ScriptName)
     if ($SkipVerify) { $argList += '-SkipVerify' }
+    # -BaseUrl and -VerifyRetries were dropped by the relaunch, so a non-admin run silently
+    # verified against the default hostname.
+    $argList += @('-BaseUrl', $BaseUrl, '-VerifyRetries', $VerifyRetries)
     Start-Process PowerShell -ArgumentList $argList -Verb RunAs
     exit
 }
@@ -64,14 +67,21 @@ if (-not (Test-Path $curl)) { Fail 'curl.exe not found (expected on Windows 10+)
 
 $tmp = Join-Path $env:TEMP 'worker.js'
 Copy-Item $workerPath $tmp -Force
+# The token goes to curl through a header FILE (-H @file), never on its command line: a command
+# line is readable by every process on the machine (Get-CimInstance Win32_Process).
+$headerFile = [IO.Path]::GetTempFileName()
 try {
+    [IO.File]::WriteAllText($headerFile, "Authorization: Bearer $token`n", (New-Object System.Text.ASCIIEncoding))
     $metadata = '{"main_module":"worker.js","compatibility_date":"2026-07-01"}'
     $response = & $curl -s -X PUT `
-        -H "Authorization: Bearer $token" `
+        -H "@$headerFile" `
         -F "metadata=$metadata;type=application/json" `
         -F "worker.js=@$tmp;type=application/javascript+module" `
         "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/workers/scripts/$ScriptName"
-} finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+} finally {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    Remove-Item $headerFile -Force -ErrorAction SilentlyContinue
+}
 
 $result = $response | ConvertFrom-Json
 if (-not $result.success) {

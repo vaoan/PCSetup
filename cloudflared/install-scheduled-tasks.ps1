@@ -1,142 +1,82 @@
-# Install Scheduled Tasks for Cloudflare Tunnels
-# Run this to restore auto-start behavior after format
-# Automatically elevates to Administrator if needed
-
-$ErrorActionPreference = "Stop"
-
-# Check if running as Administrator, if not, restart with elevation
-$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-
-if (-not $isAdmin) {
-    Write-Host ""
-    Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
-    Write-Host ""
-
-    $scriptPath = $MyInvocation.MyCommand.Path
-    Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -File `"$scriptPath`"" -Wait
-    exit $LASTEXITCODE
+# Auto-elevate to Administrator
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $elevated = Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs -Wait -PassThru
+    exit $elevated.ExitCode
 }
 
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "Install Scheduled Tasks" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
+# Re-registers the two tunnel scheduled tasks (ffxivbe-tunnel, ssh-tunnel) from the config files
+# install-tunnel.ps1 / install-ssh-tunnel.ps1 already wrote. Use those installers for a full setup;
+# this only restores the tasks.
+#
+# Until 2026-12-02 this registered the OLD launcher - wscript + a .vbs that started cloudflared
+# directly, with no tunnel-supervisor.ps1. cloudflared exits when the edge is not reachable yet at
+# boot, so a tunnel restored this way died at every reboot (the documented reboot network race),
+# and the script then sat on "Press any key". Now it registers exactly what the installers
+# register (Get-SupervisedTunnelTaskArgument), stops the running instance first so nothing is
+# doubled, verifies each task, and exits non-zero when one is missing.
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$configDir = Join-Path $env:USERPROFILE ".cloudflared"
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'shared-cloudflare-auth.ps1')
 
-function New-CloudflaredStartupTriggers {
-    param([string]$UserName)
+$configDir     = Join-Path $env:USERPROFILE '.cloudflared'
+$supervisorSrc = Join-Path $PSScriptRoot 'tunnel-supervisor.ps1'
+$supervisorDst = Join-Path $configDir 'tunnel-supervisor.ps1'
+$failures      = New-Object System.Collections.Generic.List[string]
 
-    return @(
-        (New-ScheduledTaskTrigger -AtStartup),
-        (New-ScheduledTaskTrigger -AtLogOn -User $UserName)
-    )
-}
+$tunnels = @(
+    @{ Task = 'ffxivbe-tunnel'; Config = 'config.yml';     Description = 'Cloudflare Tunnel for www.ffxiv.be (supervised, boot-started)'; Installer = 'install-tunnel.ps1' },
+    @{ Task = 'ssh-tunnel';     Config = 'ssh-config.yml'; Description = 'SSH Tunnel for pc.ffxiv.be (supervised, boot-started)';         Installer = 'install-ssh-tunnel.ps1' }
+)
 
-function New-CloudflaredTaskSettings {
-    return New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RunOnlyIfNetworkAvailable -Hidden -MultipleInstances IgnoreNew
-}
+Write-Host ''
+Write-Host '========================================' -ForegroundColor Cyan
+Write-Host 'Install Scheduled Tasks (supervised tunnels)' -ForegroundColor Green
+Write-Host '========================================' -ForegroundColor Cyan
 
-# ============================================
-# Web Tunnel (ffxivbe-tunnel)
-# ============================================
-Write-Host "[1/2] Web Tunnel (ffxivbe-tunnel)..." -ForegroundColor Yellow
+if (-not (Test-Path -LiteralPath $supervisorSrc)) { Write-Host "  X tunnel-supervisor.ps1 not found next to this script" -ForegroundColor Red; exit 1 }
+New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+Copy-Item -LiteralPath $supervisorSrc -Destination $supervisorDst -Force
 
-$webTaskName = "ffxivbe-tunnel"
-$webConfigPath = Join-Path $configDir "config.yml"
-$webLauncherPath = Join-Path $configDir "ffxivbe-tunnel-launcher.vbs"
-$cloudflaredPath = 'C:\Program Files (x86)\cloudflared\cloudflared.exe'
+foreach ($t in $tunnels) {
+    Write-Host ''
+    Write-Host "[$($t.Task)]" -ForegroundColor Yellow
+    $configPath = Join-Path $configDir $t.Config
+    if (-not (Test-Path -LiteralPath $configPath)) {
+        $failures.Add("$($t.Task): $configPath not found - run $($t.Installer) for the full setup")
+        Write-Host "  X $($t.Config) not found - run $($t.Installer)" -ForegroundColor Red
+        continue
+    }
 
-if (-not (Test-Path $webConfigPath)) {
-    Write-Host "  SKIP config.yml not found" -ForegroundColor Yellow
-    Write-Host "  Run install-tunnel.ps1 for full setup" -ForegroundColor Gray
-} else {
-    # Remove existing task if present
-    Unregister-ScheduledTask -TaskName $webTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    $stopped = Stop-SupervisedTunnel -TaskName $t.Task -ConfigPath $configPath
+    if ($stopped -gt 0) { Write-Host "  OK Stopped $stopped process(es) from the previous task" -ForegroundColor Gray }
+    Unregister-ScheduledTask -TaskName $t.Task -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $configDir "$($t.Task)-launcher.vbs") -Force -ErrorAction SilentlyContinue
 
-    $webLauncherContent = @"
-Set shell = CreateObject("WScript.Shell")
-shell.Run Chr(34) & "$cloudflaredPath" & Chr(34) & " tunnel --config " & Chr(34) & "$webConfigPath" & Chr(34) & " run ffxivbe-tunnel", 0, False
-"@
-    Set-Content -Path $webLauncherPath -Value $webLauncherContent
-
-    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$webLauncherPath`""
-    $trigger = New-CloudflaredStartupTriggers -UserName $env:USERNAME
-    $settings = New-CloudflaredTaskSettings
+    $argument = Get-SupervisedTunnelTaskArgument -SupervisorPath $supervisorDst -ConfigPath $configPath -RunTarget $t.Task `
+        -CfLog (Join-Path $configDir "$($t.Task).log") -LogPath (Join-Path $configDir "$($t.Task)-supervisor.log") -Label $t.Task
+    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
+    $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME))
+    # ExecutionTimeLimit 0: the supervisor IS the task's long-lived process; the 3-day default kills it.
+    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Hidden -MultipleInstances IgnoreNew -ExecutionTimeLimit 0
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest
+    Register-ScheduledTask -TaskName $t.Task -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description $t.Description | Out-Null
+    Start-ScheduledTask -TaskName $t.Task
 
-    Register-ScheduledTask -TaskName $webTaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Cloudflare Tunnel for www.ffxiv.be (boot-started)" | Out-Null
-    Write-Host "  OK Task installed: $webTaskName" -ForegroundColor Green
-
-    Start-ScheduledTask -TaskName $webTaskName
-    Write-Host "  OK Task started" -ForegroundColor Green
+    $state = $null
+    for ($i = 0; $i -lt 10; $i++) {
+        $state = (Get-ScheduledTask -TaskName $t.Task -ErrorAction SilentlyContinue).State
+        if ($state -eq 'Running') { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($state -eq 'Running') { Write-Host "  OK $($t.Task) registered and running (supervised)" -ForegroundColor Green }
+    else { $failures.Add("$($t.Task): task state is '$state', not Running"); Write-Host "  X $($t.Task) is $state" -ForegroundColor Red }
 }
 
-# ============================================
-# SSH Tunnel (ssh-tunnel)
-# ============================================
-Write-Host ""
-Write-Host "[2/2] SSH Tunnel (ssh-tunnel)..." -ForegroundColor Yellow
-
-$sshTaskName = "ssh-tunnel"
-$sshConfigPath = Join-Path $configDir "ssh-config.yml"
-$sshLauncherPath = Join-Path $configDir "ssh-tunnel-launcher.vbs"
-$sshTunnelName = "ssh-tunnel"
-
-if (-not (Test-Path $sshConfigPath)) {
-    Write-Host "  SKIP ssh-config.yml not found" -ForegroundColor Yellow
-    Write-Host "  Run install-ssh-tunnel.ps1 for full setup" -ForegroundColor Gray
-} else {
-    # Remove existing task if present
-    Unregister-ScheduledTask -TaskName $sshTaskName -Confirm:$false -ErrorAction SilentlyContinue
-
-    $sshLauncherContent = @"
-Set shell = CreateObject("WScript.Shell")
-shell.Run Chr(34) & "$cloudflaredPath" & Chr(34) & " tunnel --config " & Chr(34) & "$sshConfigPath" & Chr(34) & " run $sshTunnelName", 0, False
-"@
-    Set-Content -Path $sshLauncherPath -Value $sshLauncherContent
-
-    $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$sshLauncherPath`""
-    $trigger = New-CloudflaredStartupTriggers -UserName $env:USERNAME
-    $settings = New-CloudflaredTaskSettings
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest
-
-    Register-ScheduledTask -TaskName $sshTaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "SSH Tunnel for pc.ffxiv.be (boot-started)" | Out-Null
-    Write-Host "  OK Task installed: $sshTaskName" -ForegroundColor Green
-
-    Start-ScheduledTask -TaskName $sshTaskName
-    Write-Host "  OK Task started" -ForegroundColor Green
+Write-Host ''
+if ($failures.Count -gt 0) {
+    Write-Host 'Problems:' -ForegroundColor Red
+    foreach ($f in $failures) { Write-Host "  - $f" -ForegroundColor Red }
+    exit 1
 }
-
-# ============================================
-# Summary
-# ============================================
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "Done!" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
-
-Write-Host "Scheduled Tasks Status:" -ForegroundColor Cyan
-$webTask = Get-ScheduledTask -TaskName $webTaskName -ErrorAction SilentlyContinue
-$sshTask = Get-ScheduledTask -TaskName $sshTaskName -ErrorAction SilentlyContinue
-
-if ($webTask) {
-    Write-Host "  ffxivbe-tunnel: $($webTask.State)" -ForegroundColor $(if ($webTask.State -eq 'Running') { 'Green' } else { 'Yellow' })
-} else {
-    Write-Host "  ffxivbe-tunnel: Not installed" -ForegroundColor Gray
-}
-
-if ($sshTask) {
-    Write-Host "  ssh-tunnel: $($sshTask.State)" -ForegroundColor $(if ($sshTask.State -eq 'Running') { 'Green' } else { 'Yellow' })
-} else {
-    Write-Host "  ssh-tunnel: Not installed" -ForegroundColor Gray
-}
-
-Write-Host ""
-Write-Host "Both tunnels will now start automatically at boot and logon." -ForegroundColor Gray
-Write-Host ""
-Write-Host "Press any key to exit..."
-$null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+Write-Host 'Both tunnels are registered, supervised and running; they start at boot and at logon.' -ForegroundColor Green
+exit 0

@@ -24,6 +24,19 @@ $iobitPattern = '\\IObit\\'
 
 function Test-IObitPath([string]$text) { return ($text -and $text -match $iobitPattern) }
 
+# A Startup .lnk is read as bytes, never through WScript.Shell / IShellLink: resolving an advertised
+# shortcut can call into Windows Installer, and an MSI repair runs Restart Manager, which closes the
+# programs using that product's files (2026-12-01, uninstall\driver-booster.bat: FFXIV and the
+# terminal were closed). The target is stored as ANSI and/or UTF-16 text; UTF-16 is decoded at both
+# byte offsets, because a string can start at an odd one.
+function Test-IObitShortcutBytes([byte[]]$Bytes) {
+    if (-not $Bytes -or $Bytes.Length -eq 0) { return $false }
+    if ([Text.Encoding]::Default.GetString($Bytes) -match $iobitPattern) { return $true }
+    if ([Text.Encoding]::Unicode.GetString($Bytes) -match $iobitPattern) { return $true }
+    if ($Bytes.Length -gt 1 -and [Text.Encoding]::Unicode.GetString($Bytes, 1, $Bytes.Length - 1) -match $iobitPattern) { return $true }
+    return $false
+}
+
 $runKeys = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
@@ -70,12 +83,12 @@ function Get-IObitAutostarts {
             }
         }
     }
-    $shell = New-Object -ComObject WScript.Shell
     foreach ($folder in $startupFolders) {
         if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
         foreach ($lnk in @(Get-ChildItem -LiteralPath $folder -Filter *.lnk -ErrorAction SilentlyContinue)) {
-            $target = $shell.CreateShortcut($lnk.FullName).TargetPath
-            if (Test-IObitPath $target) { $null = $items.Add([pscustomobject]@{ Kind = 'Startup'; Name = $lnk.FullName; Ref = $lnk.FullName }) }
+            $bytes = $null
+            try { $bytes = [IO.File]::ReadAllBytes($lnk.FullName) } catch { }
+            if (Test-IObitShortcutBytes $bytes) { $null = $items.Add([pscustomobject]@{ Kind = 'Startup'; Name = $lnk.FullName; Ref = $lnk.FullName }) }
         }
     }
     foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {

@@ -38,11 +38,19 @@ function Read-Passphrase {
 }
 
 function Assert-GhAuth {
+    # Continue inside this function: under Stop, Windows PowerShell 5.1 turns any stderr line of a
+    # redirected native command (2>&1 and 2>$null alike) into a terminating NativeCommandError, so
+    # gh/git writing to stderr threw instead of reaching the friendly Fail below.
+    $ErrorActionPreference = 'Continue'
     & gh auth status 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "gh CLI not authenticated. Run: gh auth login" }
 }
 
 function Get-RepoSlug {
+    # Continue inside this function: under Stop, Windows PowerShell 5.1 turns any stderr line of a
+    # redirected native command (2>&1 and 2>$null alike) into a terminating NativeCommandError, so
+    # gh/git writing to stderr threw instead of reaching the friendly Fail below.
+    $ErrorActionPreference = 'Continue'
     $out = & gh repo view --json nameWithOwner -q '.nameWithOwner' 2>&1
     if ($LASTEXITCODE -ne 0 -or -not "$out".Trim()) {
         Fail "Could not determine repository slug. Are you in a GitHub repo?"
@@ -51,6 +59,10 @@ function Get-RepoSlug {
 }
 
 function Resolve-WorkflowRef {
+    # Continue inside this function: under Stop, Windows PowerShell 5.1 turns any stderr line of a
+    # redirected native command (2>&1 and 2>$null alike) into a terminating NativeCommandError, so
+    # gh/git writing to stderr threw instead of reaching the friendly Fail below.
+    $ErrorActionPreference = 'Continue'
     $branch = (& git branch --show-current 2>&1).Trim()
     if (-not $branch) { $branch = 'main' }
 
@@ -83,6 +95,10 @@ function Start-SyncWorkflow { param([string]$ref)
 }
 
 function Wait-ForRun { param([string]$prevRunId)
+    # Continue inside this function: under Stop, Windows PowerShell 5.1 turns any stderr line of a
+    # redirected native command (2>&1 and 2>$null alike) into a terminating NativeCommandError, so
+    # gh/git writing to stderr threw instead of reaching the friendly Fail below.
+    $ErrorActionPreference = 'Continue'
     Write-Log "Waiting for workflow to complete..."
     Start-Sleep -Seconds 3
     $start = [DateTime]::UtcNow
@@ -90,7 +106,7 @@ function Wait-ForRun { param([string]$prevRunId)
         $json = & gh run list --workflow $WORKFLOW_FILE --limit 1 --json databaseId,status,conclusion 2>&1
         if ($LASTEXITCODE -eq 0 -and $json) {
             try {
-                $runs = @($json | ConvertFrom-Json)
+                $runs = @($json | ConvertFrom-Json -ErrorAction Stop)
                 if ($runs.Count -gt 0) {
                     $run = $runs[0]
                     if ("$($run.databaseId)" -eq $prevRunId) {
@@ -165,7 +181,10 @@ $passphrase = Read-Passphrase
 Write-Log "Repository: $repo"
 Write-Log "openssl: $openssl"
 
-$prevRunId = (& gh run list --workflow $WORKFLOW_FILE --limit 1 --json databaseId -q '.[0].databaseId' 2>$null).Trim()
+# String-wrapped before .Trim(): with no earlier run gh prints nothing, and $null.Trim() threw.
+$ErrorActionPreference = 'Continue'
+$prevRunId = "$(& gh run list --workflow $WORKFLOW_FILE --limit 1 --json databaseId -q '.[0].databaseId' 2>$null)".Trim()
+$ErrorActionPreference = 'Stop'
 Start-SyncWorkflow (Resolve-WorkflowRef)
 $runId      = Wait-ForRun $prevRunId
 Write-Host ""

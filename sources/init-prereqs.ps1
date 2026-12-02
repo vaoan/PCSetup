@@ -88,7 +88,8 @@ function Refresh-SetupEnvironment {
     # Only makes sure these are present in this process; the registry order wins (machine first,
     # then user). Scoop's shims stay behind Windows' own folders and the installed tools.
     $extra = @(
-        "$env:ProgramFiles\nodejs",
+        "$env:LOCALAPPDATA\Author Software\nvm",
+        "$env:LOCALAPPDATA\Author Software\nvm\.nodejs",
         "$env:ProgramData\npm",
         "$env:ProgramData\scoop\shims",
         "$env:USERPROFILE\scoop\shims"
@@ -658,8 +659,10 @@ function Get-InstalledPython {
 
 function Get-InstalledJdk([string]$Major) {
     # Temurin's MSI folders: jdk-17.0.21.102-hotspot, jdk-8.0.514.1-hotspot.
+    # Newest by version, not by name: as text jdk-17.0.9 sorts after jdk-17.0.21.
     $hit = Get-ChildItem (Join-Path $env:ProgramFiles "Eclipse Adoptium\jdk-$Major.*\bin\java.exe") -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending | Select-Object -First 1
+        Sort-Object { $v = [version]'0.0'; if ($_.FullName -match '\\jdk-(\d+(?:\.\d+){1,3})') { try { $v = [version]$Matches[1] } catch { } }; $v } -Descending |
+        Select-Object -First 1
     if ($hit) { return $hit.FullName }
 }
 
@@ -680,8 +683,44 @@ function Get-Installed7Zip {
     if (Test-Path -LiteralPath $p) { return $p }
 }
 
+# Node.js comes from nvm-windows 2.x, per user (the owner's call, 2026-12-02). The free
+# ("Community") 2.x build installs only into %LOCALAPPDATA%\Author Software\nvm of the account
+# that runs it; a machine-wide root is a paid "Certified Build", and 1.x (the last with a machine
+# root and a symlink) has had no release since January 2025. So Node is a per-user exception:
+# other accounts run nvm's installer themselves. nvm runs in "link" mode: <home>\.nodejs is a
+# junction to <home>\.link\nodejs, itself a junction to installs\v<version>, so the real node.exe
+# and npm.cmd are on the User PATH - not the Zig shims of "shim" mode, which broke npm when
+# Scoop's nvm 2.0 used them. The 1.x layout an earlier draft of this change wrote
+# (C:\ProgramData\nvm, C:\nvm4w\nodejs, machine NVM_HOME/NVM_SYMLINK) is retired by
+# Remove-NvmLeftovers.
+$script:NvmDefaultHome = Join-Path $env:LOCALAPPDATA 'Author Software\nvm'
+$script:NvmMachineRoot = Join-Path $env:ProgramData 'nvm'
+$script:NvmMachineLink = Join-Path $env:SystemDrive 'nvm4w'
+
+# Where nvm-windows 2.x is for this account: its own uninstall entry (Inno, HKCU), then the User
+# NVM_HOME it writes, then the default folder. A NVM_HOME into Scoop is Scoop's nvm, not this one.
+function Get-NvmHome {
+    foreach ($key in Get-ChildItem 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue) {
+        $e = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+        if ("$($e.DisplayName)" -eq 'NVM for Windows' -and $e.InstallLocation -and (Test-Path -LiteralPath (Join-Path $e.InstallLocation 'nvm.exe'))) {
+            return ([string]$e.InstallLocation).TrimEnd('\')
+        }
+    }
+    $u = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+    if ($u -and $u -notmatch '\\scoop\\' -and (Test-Path -LiteralPath (Join-Path $u 'nvm.exe'))) { return $u.TrimEnd('\') }
+    return $script:NvmDefaultHome
+}
+
+function Get-NvmExe {
+    $p = Join-Path (Get-NvmHome) 'nvm.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+}
+
+# The folder nvm's link mode puts on the User PATH; node.exe and npm.cmd of the default version.
+function Get-NvmNodeDir { return (Join-Path (Get-NvmHome) '.nodejs') }
+
 function Get-InstalledNode {
-    $p = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+    $p = Join-Path (Get-NvmNodeDir) 'node.exe'
     if (Test-Path -LiteralPath $p) { return $p }
 }
 
@@ -784,76 +823,177 @@ function Install-VcRedist {
     return $ok
 }
 
-# Node.js LTS from nodejs.org's MSI, when winget cannot run (the CI container) or its install did not
-# verify: the same installer winget would run, SHA256-checked against nodejs.org's SHASUMS256.txt.
-function Install-NodeMsiDirect {
+# nvm-windows itself, the way its project recommends: the setup of the newest stable release on
+# GitHub (nvm-<version>-<arch>-setup.exe since 2.0; 1.x's nvm-setup.exe is gone), Authenticode-
+# checked (signer Author Software Inc., read from the installed nvm.exe 2026-12-02), run silently.
+# It is a per-user Inno setup: started from this elevated process it still installs for this
+# account (the elevated token is the same account), into %LOCALAPPDATA%\Author Software\nvm, and
+# writes the User NVM_HOME and the two User PATH entries itself.
+function Install-NvmDirect {
     try {
+        $rel = Invoke-RestMethod 'https://api.github.com/repos/coreybutler/nvm-windows/releases/latest' -TimeoutSec 60 -Headers @{ 'User-Agent' = 'PCSetup' }
         $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-        # Assigned first: 5.1's Invoke-RestMethod emits a JSON array as ONE object, so piping it
-        # straight into Where-Object would test the whole array at once.
-        $index = Invoke-RestMethod 'https://nodejs.org/dist/index.json' -TimeoutSec 60
-        $lts = $index | Where-Object { $_.lts } | Select-Object -First 1
-        if (-not $lts) { Write-Host "  nodejs.org lists no LTS release." -ForegroundColor Red; return }
-        $name = "node-$($lts.version)-$arch.msi"
-        $sums = [string](Invoke-RestMethod "https://nodejs.org/dist/$($lts.version)/SHASUMS256.txt" -TimeoutSec 60)
-        $m = [regex]::Match($sums, "(?m)^([0-9a-fA-F]{64})\s+$([regex]::Escape($name))\s*$")
-        if (-not $m.Success) { Write-Host "  SHASUMS256.txt has no entry for $name." -ForegroundColor Red; return }
+        $asset = @($rel.assets | Where-Object { $_.name -match ('^nvm-[\d.]+-' + $arch + '-setup\.exe$') }) | Select-Object -First 1
+        if (-not $asset) { Write-Host "  nvm-windows $($rel.tag_name) has no $arch setup asset ($((@($rel.assets.name)) -join ', '))." -ForegroundColor Red; return }
         New-Item -ItemType Directory -Path $script:CacheDir -Force | Out-Null
-        $file = Join-Path $script:CacheDir $name
-        [System.Net.WebClient]::new().DownloadFile("https://nodejs.org/dist/$($lts.version)/$name", $file)
-        if ((Get-FileSha256 $file) -ne $m.Groups[1].Value.ToLowerInvariant()) {
-            Write-Host "  $name does not match nodejs.org's SHA256; deleted, not run." -ForegroundColor Red
+        $file = Join-Path $script:CacheDir $asset.name
+        [System.Net.WebClient]::new().DownloadFile($asset.browser_download_url, $file)
+        if (-not (Test-TrustedSignature -Path $file -SignerPattern 'Author Software Inc\.')) {
+            Write-Host "  $($asset.name) is not signed by Author Software Inc.; deleted, not run." -ForegroundColor Red
             Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
             return
         }
-        $r = Invoke-CommandWithStatus -Label "Installing Node.js $($lts.version) (msi)" -FilePath 'msiexec.exe' -ArgumentList @('/i', $file, '/qn', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
-        Write-Host "  Node.js MSI exit $($r.ExitCode)" -ForegroundColor DarkGray
+        $r = Invoke-CommandWithStatus -Label "Installing nvm-windows $($rel.tag_name)" -FilePath $file -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+        Write-Host "  $($asset.name) exit $($r.ExitCode)" -ForegroundColor DarkGray
     }
-    catch { Write-Host "  Node.js MSI download/install failed: $($_.Exception.Message)" -ForegroundColor Red }
+    catch { Write-Host "  nvm-windows download/install failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
-# Node.js LTS for every account (2026-12-01; it replaced Scoop's nvm, whose v2 shims needed
-# workarounds in every script that called npm and broke npm entirely on Server Core). winget's
-# OpenJS.NodeJS.LTS is the nodejs.org MSI in machine scope: Program Files\nodejs on the machine
-# PATH. Upgrades within LTS come through winget (update-all). Verified by running node and npm.
-function Install-NodeLts {
-    $node = Get-InstalledNode
-    if (-not $node) {
-        if ($script:WingetReady) {
-            Install-WingetPackage 'OpenJS.NodeJS.LTS' 'Node.js LTS' -ExtraArgs @('--scope', 'machine') | Out-Null
-            $node = Get-InstalledNode
-            if (-not $node) {
-                Write-Host "Node.js LTS installer (winget) did not verify; trying the nodejs.org MSI directly." -ForegroundColor Yellow
-                $script:Failures.Add('Node.js LTS installer (winget OpenJS.NodeJS.LTS) did not verify')
-            }
-        }
-        elseif ($env:PCSETUP_CI -ne '1') {
-            $script:Failures.Add('Node.js LTS - winget is not available; the nodejs.org MSI is used instead')
-        }
-        if (-not $node) { Install-NodeMsiDirect; $node = Get-InstalledNode }
+# The Node.js version this PC already runs, as nvm wants it ('26.14.0'): nvm's own default first,
+# then the old nodejs.org MSI's node.exe, then the 1.x draft's version folders. 'lts' when there
+# is none (a fresh machine). Read by running node, never from a folder name.
+function Get-PreviousNodeVersion {
+    $candidates = @((Join-Path (Get-NvmNodeDir) 'node.exe'), (Join-Path $env:ProgramFiles 'nodejs\node.exe'))
+    $candidates += @(Get-ChildItem -LiteralPath $script:NvmMachineRoot -Directory -Filter 'v*' -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'node.exe' })
+    foreach ($exe in $candidates) {
+        if (-not (Test-Path -LiteralPath $exe)) { continue }
+        $v = Get-ToolVersion -Exe $exe -Pattern '^v\d+\.\d+\.\d+'
+        if ("$v".Trim() -match '^v(\d+\.\d+\.\d+)$') { return $Matches[1] }
     }
-    if (-not $node) {
-        Write-Host "Node.js is not installed ($env:ProgramFiles\nodejs\node.exe missing)." -ForegroundColor Red
+    return 'lts'
+}
+
+# What nvm's installer sets for the account, re-asserted on every run (Scoop's `nvm` uninstaller,
+# run later by Remove-NvmLeftovers, deletes NVM_HOME whatever it points at): User NVM_HOME = the
+# nvm folder, and the nvm folder + its .nodejs junction on the User PATH. Node is per-user, so
+# nothing of it goes on the machine PATH.
+function Set-NvmUserEnvironment {
+    $home_ = Get-NvmHome
+    $ok = $true
+    if ([Environment]::GetEnvironmentVariable('NVM_HOME', 'User') -ne $home_) { [Environment]::SetEnvironmentVariable('NVM_HOME', $home_, 'User') }
+    if ([Environment]::GetEnvironmentVariable('NVM_HOME', 'User') -ne $home_) { Write-Host "User NVM_HOME did not read back as $home_." -ForegroundColor Red; $ok = $false }
+    $env:NVM_HOME = $home_
+    foreach ($entry in $home_, (Get-NvmNodeDir)) {
+        if (-not (Test-PathHasEntry 'User' $entry)) { $null = Set-PathEntryAfter -Scope User -Entry $entry }
+        if (-not (Test-PathHasEntry 'User' $entry)) { Write-Host "User PATH lacks $entry." -ForegroundColor Red; $ok = $false }
+    }
+    Refresh-SetupEnvironment
+    return $ok
+}
+
+# nvm-windows 2.x for this account, then Node.js through it: the version the PC had, else the LTS
+# (2026-12-02, the owner's call: "debe venir de nvm"; it had moved to the nodejs.org MSI on
+# 2026-12-01). Installed from its own setup, the way its README recommends, not through winget.
+# Verified by running node and npm from the .nodejs junction and by `nvm default`.
+function Install-NodeLts {
+    $nvm = Get-NvmExe
+    if (-not $nvm) { Install-NvmDirect; $nvm = Get-NvmExe }
+    if (-not $nvm) {
+        Write-Host "nvm-windows is not installed ($(Get-NvmHome)\nvm.exe missing)." -ForegroundColor Red
         return $false
     }
-    # The MSI adds Program Files\nodejs to the machine PATH; make sure, without moving it.
-    $nodeDir = Split-Path -Parent $node
-    if (-not (Test-PathHasEntry 'Machine' $nodeDir)) { $null = Set-PathEntryAfter -Scope Machine -Entry $nodeDir }
-    Refresh-SetupEnvironment
-    $nodeVersion = Get-ToolVersion -Exe $node -Pattern '^v\d+\.'
-    $npmVersion = Get-ToolVersion -Exe (Join-Path $nodeDir 'npm.cmd') -Pattern '^\d+\.\d+'
+    $ok = Set-NvmUserEnvironment
+
+    # The version this PC already had becomes nvm's default (the owner's ask, 2026-12-02: keep
+    # what was there, installed through nvm), else the newest LTS. `nvm use` moves the .link
+    # junction, which every new shell of this account picks up. The npm globals live in
+    # C:\ProgramData\npm, outside any version folder, so they carry over.
+    $target = Get-PreviousNodeVersion
+    Write-Host "Node.js version for nvm: $target" -ForegroundColor Cyan
+    $inst = Invoke-CommandWithStatus -Label "nvm install $target" -FilePath $nvm -ArgumentList @('install', $target)
+    if ($inst.ExitCode -ne 0) { Write-Host "  nvm install $target exit $($inst.ExitCode)" -ForegroundColor Yellow }
+    # Link mode, never shim mode (see the top of this section). Asked for only when the junction
+    # is not there, so an already-linked install is not touched.
+    $nodeDir = Get-NvmNodeDir
+    if (-not ((Get-Item -LiteralPath $nodeDir -Force -ErrorAction SilentlyContinue).LinkType)) {
+        $mode = Invoke-CommandWithStatus -Label 'nvm use link' -FilePath $nvm -ArgumentList @('use', 'link')
+        if ($mode.ExitCode -ne 0) { Write-Host "  nvm use link exit $($mode.ExitCode)" -ForegroundColor Yellow }
+    }
+    $use = Invoke-CommandWithStatus -Label "nvm use $target" -FilePath $nvm -ArgumentList @('use', $target)
+    if ($use.ExitCode -ne 0) { Write-Host "  nvm use $target exit $($use.ExitCode)" -ForegroundColor Yellow }
+    $node = Get-InstalledNode
+    if (-not $node) {
+        Write-Host "nvm use $target left no node.exe in ${nodeDir}: $(("$($inst.Output)`n$($use.Output)").Trim())" -ForegroundColor Red
+        return $false
+    }
+    $nodeVersion = "$(Get-ToolVersion -Exe $node -Pattern '^v\d+\.')".Trim()
+    $npmVersion = "$(Get-ToolVersion -Exe (Join-Path $nodeDir 'npm.cmd') -Pattern '^\d+\.\d+')".Trim()
     if (-not $nodeVersion) { Write-Host "node.exe does not run: $node" -ForegroundColor Red; return $false }
     if (-not $npmVersion) { Write-Host "npm does not run: $(Join-Path $nodeDir 'npm.cmd')" -ForegroundColor Red; return $false }
-    Write-Host "Node.js $nodeVersion, npm $npmVersion ($nodeDir)" -ForegroundColor Green
-    return $true
+    $default = "$((Invoke-Native -FilePath $nvm -ArgumentList @('default')).Output)"
+    if ($default -notmatch [regex]::Escape($nodeVersion)) {
+        Write-Host "nvm default says '$($default.Trim())', $nodeDir runs $nodeVersion." -ForegroundColor Red; $ok = $false
+    }
+    if ($target -ne 'lts' -and $nodeVersion -ne "v$target") {
+        Write-Host "The default Node is $nodeVersion, expected v$target (the version this PC had)." -ForegroundColor Red; $ok = $false
+    }
+    Write-Host "Node.js $nodeVersion, npm $npmVersion (nvm-windows, $nodeDir, this account only)" -ForegroundColor Green
+    return $ok
+}
+
+# The nodejs.org MSI that step 0 installed between 2026-12-01 and 2026-12-02 (OpenJS.NodeJS.LTS)
+# is retired once nvm's Node verified: Program Files\nodejs comes off the machine PATH first, then
+# the MSI is uninstalled - but only when no process runs from that folder (the console relays,
+# MCP servers): an MSI uninstall would have Restart Manager close them. Then it is a note, and the
+# next step 0 run finishes it. Returns $true unless the uninstall ran and did not verify.
+function Remove-NodeMsi {
+    $dir = Join-Path $env:ProgramFiles 'nodejs'
+    $dirKey = ConvertTo-PathKey $dir
+    $ok = Remove-PathEntries -Scope Machine -Match { param($p) $p -eq $dirKey }.GetNewClosure() -Why '(Node now comes from nvm)'
+    # Its uninstall entry, which outlives the folder when the files were deleted by hand (this PC,
+    # 2026-12-02): then only msiexec /x clears it, and there is nothing left to close.
+    $getEntry = {
+        Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue } |
+            Where-Object { "$($_.DisplayName)" -eq 'Node.js' -and "$($_.PSChildName)" -match '^\{[0-9A-F-]+\}$' } | Select-Object -First 1
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'node.exe'))) {
+        $entry = & $getEntry
+        if (-not $entry) { return $ok }
+        $r = Invoke-CommandWithStatus -Label 'Removing the Node.js MSI registration (msiexec)' -FilePath 'msiexec.exe' -ArgumentList @('/x', $entry.PSChildName, '/qn', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
+        Write-Host "  msiexec /x exit $($r.ExitCode)" -ForegroundColor DarkGray
+        if (& $getEntry) { Write-Host "The old Node.js MSI ($($entry.DisplayVersion)) is still registered; its folder is already gone." -ForegroundColor Red; return $false }
+        Write-Host "Removed the old Node.js MSI registration ($($entry.DisplayVersion))." -ForegroundColor Green
+        return $ok
+    }
+    $prefix = $dir.TrimEnd('\') + '\'
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null; try { $p = $_.Path } catch { }
+        $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($running.Count -gt 0) {
+        Write-Host ("The old Node.js MSI in {0} stays for now: {1} process(es) run from it ({2}). Restart them (cloudflared\start-console.bat for the console relays, Claude Code for its MCP servers) and rerun step 0 to remove it." -f $dir, $running.Count, (($running | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', ')) -ForegroundColor Yellow
+        return $ok
+    }
+    if ($script:WingetReady) {
+        $r = Invoke-CommandWithStatus -Label 'Removing the Node.js MSI (winget)' -FilePath 'winget.exe' -ArgumentList @('uninstall', '--id', 'OpenJS.NodeJS.LTS', '-e', '--silent', '--disable-interactivity', '--accept-source-agreements') -WatchProcess @('msiexec') -WatchService @('msiserver')
+        Write-Host "  winget uninstall OpenJS.NodeJS.LTS exit $($r.ExitCode)" -ForegroundColor DarkGray
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'node.exe')) {
+        $entry = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue } |
+            Where-Object { "$($_.DisplayName)" -match '^Node\.js' -and "$($_.PSChildName)" -match '^\{[0-9A-F-]+\}$' } | Select-Object -First 1
+        if ($entry) {
+            $r = Invoke-CommandWithStatus -Label 'Removing the Node.js MSI (msiexec)' -FilePath 'msiexec.exe' -ArgumentList @('/x', $entry.PSChildName, '/qn', '/norestart') -WatchProcess @('msiexec') -WatchService @('msiserver')
+            Write-Host "  msiexec /x exit $($r.ExitCode)" -ForegroundColor DarkGray
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'node.exe')) {
+        Write-Host "The old Node.js MSI is still in $dir." -ForegroundColor Red
+        return $false
+    }
+    Write-Host "Removed the old Node.js MSI ($dir); Node comes from nvm." -ForegroundColor Green
+    return $ok
 }
 
 # npm's global prefix for every account: C:\ProgramData\npm (2026-12-01). By default npm -g goes
 # to %APPDATA%\npm of whoever runs it, so the CLIs script 3 installs elevated existed for one
 # account only. Set machine-wide through NPM_CONFIG_PREFIX (env beats every npmrc except the
 # command line), the folder is admins-write / Users read+execute (a CLI on every account's PATH
-# must not be writable by any of them), and it sits on the machine PATH right after
-# Program Files\nodejs. Verified by asking npm itself: `npm config get prefix`.
+# must not be writable by any of them), and it sits on the machine PATH. Node itself is per-user
+# (nvm-windows 2.x), so another account runs these CLIs only once it has its own nvm + Node.
+# Verified by asking npm itself: `npm config get prefix`.
 function Set-NpmGlobalPrefix {
     $prefix = Join-Path $env:ProgramData 'npm'
     $ok = $true
@@ -865,9 +1005,9 @@ function Set-NpmGlobalPrefix {
     $userPrefix = [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'User')
     if ($userPrefix -and $userPrefix -ne $prefix) { [Environment]::SetEnvironmentVariable('NPM_CONFIG_PREFIX', $null, 'User') }
     $env:NPM_CONFIG_PREFIX = $prefix
-    if (-not (Set-PathEntryAfter -Scope Machine -Entry $prefix -After @("$env:ProgramFiles\nodejs"))) { $ok = $false }
+    if (-not (Set-PathEntryAfter -Scope Machine -Entry $prefix)) { $ok = $false }
     Refresh-SetupEnvironment
-    $npm = Join-Path $env:ProgramFiles 'nodejs\npm.cmd'
+    $npm = Join-Path (Get-NvmNodeDir) 'npm.cmd'
     $got = (Invoke-Native -FilePath $npm -ArgumentList @('config', 'get', 'prefix')).Output
     $got = @("$got" -split "`r?`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 1)
     $got = if ($got.Count) { $got[0].Trim().TrimEnd('\') } else { '' }
@@ -881,56 +1021,88 @@ function Set-NpmGlobalPrefix {
     return $ok
 }
 
-# nvm (Scoop) is retired once Node from the installer verified. `scoop uninstall nvm` runs nvm's
-# own pre_uninstall (drops scoop\persist\nvm\.nodejs from PATH) and removes NVM_HOME. Its persist
-# folder (old Node versions plus the npm globals installed into them: codex, copilot, pnpm) is then
-# deleted too: nothing of the user's lives there (npm's cache is %LOCALAPPDATA%\npm-cache) and
-# script 3 reinstalls the CLIs into C:\ProgramData\npm. If a node.exe from it is still running
-# (the console relays started by console-health.ps1), the folder is left for the next run with a
-# note - killing live services is not step 0's call. Stale PATH entries into nvm (the User PATH
-# line old script 3 added for nvm 2.x's version folder) and %APPDATA%\npm (the per-user prefix
-# the Node MSI puts on the installing account's PATH) are removed. Returns $true when nothing of
-# nvm is left that should be gone by now.
+# Deletes a folder that only an older Node/nvm layout used, unless a process still runs from it
+# (the console relays started by console-health.ps1, Claude Code's MCP servers): killing live
+# services is not step 0's call, so that is a note and the next run finishes it. $false only when
+# the delete ran and the folder is still there.
+function Remove-UnusedNodeFolder([string]$Path, [string]$What) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    $prefix = $Path.TrimEnd('\') + '\'
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null; try { $p = $_.Path } catch { }
+        $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($running.Count -gt 0) {
+        Write-Host ("{0} {1} kept for now: {2} process(es) still run from it ({3}). Restart them (cloudflared\start-console.bat for the console relays, Claude Code for its MCP servers) and rerun step 0 to remove it." -f $What, $Path, $running.Count, (($running | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', ')) -ForegroundColor Yellow
+        return $true
+    }
+    # A junction is removed as a link, never walked into (its target is a live version folder).
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) { [IO.Directory]::Delete($Path, $false) }
+    else { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $Path) { Write-Host "Could not delete $What $Path." -ForegroundColor Red; return $false }
+    Write-Host "Removed $What $Path." -ForegroundColor Green
+    return $true
+}
+
+# What older Node layouts left behind, retired once Node from nvm-windows 2.x verified:
+# - Scoop's nvm (the same nvm-windows 2.0, in shim mode under scoop\persist\nvm): `scoop uninstall
+#   nvm`, then its persist folder (old Node versions plus the npm globals installed into them;
+#   script 3 reinstalls the CLIs into C:\ProgramData\npm). Its uninstaller deletes the User
+#   NVM_HOME whatever it points at, so Set-NvmUserEnvironment re-asserts it at the end.
+# - The machine-wide 1.x draft of 2026-12-02: C:\ProgramData\nvm, the C:\nvm4w\nodejs symlink, the
+#   machine NVM_HOME/NVM_SYMLINK and their PATH entries (literal or %NVM_...%).
+# - PATH entries into Scoop's nvm and %APPDATA%\npm (the per-user prefix the Node MSI adds).
+# - HKCU "Node.js ... via nvm-windows" uninstall entries whose folder no longer exists.
+# Returns $true when nothing is left that should be gone by now.
 function Remove-NvmLeftovers {
     $ok = $true
     if ((Get-Command scoop -ErrorAction SilentlyContinue) -and (Test-ScoopPackageInstalled 'nvm')) {
-        if (-not (Remove-ScoopCopy -Package 'nvm' -Name 'nvm (Node.js now comes from its installer)')) { $ok = $false }
+        if (-not (Remove-ScoopCopy -Package 'nvm' -Name "nvm from Scoop (Node.js comes from this account's nvm-windows now)")) { $ok = $false }
     }
     $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }
-    $persist = Join-Path $scoopRoot 'persist\nvm'
-    if (Test-Path -LiteralPath $persist) {
-        $prefix = $persist.TrimEnd('\') + '\'
-        $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            $p = $null; try { $p = $_.Path } catch { }
-            $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
-        })
-        if ($running.Count -gt 0) {
-            Write-Host ("Old nvm folder {0} kept for now: {1} process(es) still run from it ({2}). Restart them (cloudflared\start-console.bat for the console relays) and rerun step 0 to remove it." -f $persist, $running.Count, (($running | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', ')) -ForegroundColor Yellow
-        }
-        else {
-            Remove-Item -LiteralPath $persist -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $persist) {
-                Write-Host "Could not delete the old nvm folder $persist." -ForegroundColor Red
-                $ok = $false
-            }
-            else { Write-Host "Removed the old nvm folder $persist (old Node versions and their npm globals)." -ForegroundColor Green }
+    if (-not (Remove-UnusedNodeFolder (Join-Path $scoopRoot 'persist\nvm') "Scoop's old nvm folder")) { $ok = $false }
+    if (-not (Remove-UnusedNodeFolder (Join-Path $script:NvmMachineLink 'nodejs') 'the old nvm 1.x symlink')) { $ok = $false }
+    if ((Test-Path -LiteralPath $script:NvmMachineLink) -and -not @(Get-ChildItem -LiteralPath $script:NvmMachineLink -Force -ErrorAction SilentlyContinue).Count) {
+        if (-not (Remove-UnusedNodeFolder $script:NvmMachineLink 'the empty nvm 1.x folder')) { $ok = $false }
+    }
+    if (-not (Remove-UnusedNodeFolder $script:NvmMachineRoot 'the old machine-wide nvm 1.x folder')) { $ok = $false }
+
+    # %NVM_HOME% / %NVM_SYMLINK% are matched as written: expanded, they would now name this
+    # account's nvm, which must stay.
+    foreach ($scope in 'Machine', 'User') {
+        $parts = @(Get-PathParts $scope)
+        $kept = @($parts | Where-Object { $_ -notmatch '^\s*%NVM_(HOME|SYMLINK)%\\?\s*$' })
+        if ($kept.Count -ne $parts.Count) {
+            Set-PathParts $scope $kept
+            Write-Host "  $scope PATH: removed the %NVM_HOME% / %NVM_SYMLINK% entries (Node is per-user now)." -ForegroundColor Green
         }
     }
-    $appDataNpm = ConvertTo-PathKey (Join-Path $env:APPDATA 'npm')
+    $gone = @((ConvertTo-PathKey $script:NvmMachineRoot), (ConvertTo-PathKey (Join-Path $script:NvmMachineLink 'nodejs')), (ConvertTo-PathKey (Join-Path $env:APPDATA 'npm')))
     foreach ($scope in 'User', 'Machine') {
-        if (-not (Remove-PathEntries -Scope $scope -Match { param($p) $p -match '\\scoop\\(apps|persist)\\nvm(\\|$)' -or $p -eq $appDataNpm } -Why '(nvm / per-user npm prefix)')) { $ok = $false }
+        if (-not (Remove-PathEntries -Scope $scope -Match { param($p) $p -match '\\scoop\\(apps|persist)\\nvm(\\|$)' -or $gone -contains $p }.GetNewClosure() -Why '(old nvm / per-user npm prefix)')) { $ok = $false }
     }
     foreach ($name in 'NVM_HOME', 'NVM_SYMLINK') {
-        foreach ($scope in 'User', 'Machine') {
-            $v = [Environment]::GetEnvironmentVariable($name, $scope)
-            if ($v -and $v -match '\\scoop\\(apps|persist)\\nvm(\\|$)') { [Environment]::SetEnvironmentVariable($name, $null, $scope) }
-            if ([Environment]::GetEnvironmentVariable($name, $scope) -match '\\scoop\\(apps|persist)\\nvm(\\|$)') {
-                Write-Host "$scope $name still points into Scoop's nvm." -ForegroundColor Red; $ok = $false
-            }
-        }
-        Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+        # Machine: Node is per-user, so neither belongs there. User: only the ones into Scoop's
+        # nvm or the 1.x layout; the User NVM_HOME of nvm-windows 2.x stays.
+        $old = '\\scoop\\(apps|persist)\\nvm(\\|$)|^' + [regex]::Escape($script:NvmMachineRoot) + '\\?$|^' + [regex]::Escape($script:NvmMachineLink) + '(\\|$)'
+        if ([Environment]::GetEnvironmentVariable($name, 'Machine')) { [Environment]::SetEnvironmentVariable($name, $null, 'Machine') }
+        if ([Environment]::GetEnvironmentVariable($name, 'Machine')) { Write-Host "Machine $name is still set." -ForegroundColor Red; $ok = $false }
+        $v = [Environment]::GetEnvironmentVariable($name, 'User')
+        if ($v -and $v -match $old) { [Environment]::SetEnvironmentVariable($name, $null, 'User') }
+        if ([Environment]::GetEnvironmentVariable($name, 'User') -match $old) { Write-Host "User $name still points at an old nvm." -ForegroundColor Red; $ok = $false }
     }
-    Refresh-SetupEnvironment
+    Remove-Item -Path 'Env:NVM_SYMLINK' -ErrorAction SilentlyContinue
+
+    foreach ($key in @(Get-ChildItem 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'nvm4w-node-*' })) {
+        $loc = (Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue).InstallLocation
+        if ($loc -and -not (Test-Path -LiteralPath $loc)) {
+            Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $key.PSPath) { Write-Host "Could not remove the stale uninstall entry $($key.PSChildName)." -ForegroundColor Red; $ok = $false }
+            else { Write-Host "Removed the stale uninstall entry $($key.PSChildName) ($loc is gone)." -ForegroundColor Green }
+        }
+    }
+    if (-not (Set-NvmUserEnvironment)) { $ok = $false }
     return $ok
 }
 
@@ -2333,9 +2505,12 @@ if (-not $scoopReady) {
 }
 
 if ($scoopReady) {
-    $null = & scoop config aria2-enabled false
     Write-Host "Updating Scoop..." -ForegroundColor Cyan
-    & scoop update
+    # Scoop is a PowerShell script run in THIS session, under 'Stop': an error it writes would end
+    # step 0 here, before Git's fallback, gh, 7-Zip, Python, Node and WSL. Caught and recorded.
+    $global:LASTEXITCODE = 0
+    try { $null = & scoop config aria2-enabled false; & scoop update }
+    catch { Write-Host "scoop update: $($_.Exception.Message)" -ForegroundColor Yellow; $global:LASTEXITCODE = 1 }
     if ($LASTEXITCODE -ne 0) {
         # Not fatal for the installs below (they work from the buckets already on disk).
         Write-Host 'Scoop update failed; continuing with the buckets already on disk.' -ForegroundColor Yellow
@@ -2348,7 +2523,7 @@ if ($scoopReady) {
         $buckets = & scoop bucket list 2>$null | Out-String
         if ($buckets -match "(?m)^\s*$bucket\s+") { continue }
         Write-Host "Adding Scoop bucket: $bucket" -ForegroundColor Cyan
-        & scoop bucket add $bucket
+        try { & scoop bucket add $bucket } catch { Write-Host "scoop bucket add ${bucket}: $($_.Exception.Message)" -ForegroundColor Yellow }
         # Verify by listing again, not by the exit code.
         if ((& scoop bucket list 2>$null | Out-String) -notmatch "(?m)^\s*$bucket\s+") {
             Write-Host "Scoop bucket $bucket is not listed after 'scoop bucket add'." -ForegroundColor Red
@@ -2528,20 +2703,22 @@ if ($env:PCSETUP_CI -ne '1') {
     $null = Repair-ScoopShortcuts -TargetMap @{ 'javaw.exe' = '%JAVA_HOME%\bin\javaw.exe'; 'java.exe' = '%JAVA_HOME%\bin\java.exe' }
 }
 
-# Node.js LTS for every account from its installer (replaces Scoop's nvm), then the machine-wide
-# npm prefix, then nvm is retired - in that order, so a failed install never leaves the machine
-# with no Node at all. Script 3 installs the npm CLIs into the prefix.
+# nvm-windows 2.x + Node.js for this account (a per-user exception, see Get-NvmHome), then the
+# machine-wide npm prefix, then the old nodejs.org MSI, Scoop's nvm and the 1.x draft are retired -
+# in that order, so a failed install never leaves the machine with no Node at all. Script 3
+# installs the npm CLIs into the prefix.
 $nodeReady = $false
 try { $nodeReady = [bool](Install-NodeLts) }
-catch { Write-Host "Node.js LTS: $($_.Exception.Message)" -ForegroundColor Red }
+catch { Write-Host "Node.js through nvm: $($_.Exception.Message)" -ForegroundColor Red }
 if (-not $nodeReady) {
-    $script:Failures.Add('Node.js LTS / npm do not run (Program Files\nodejs)')
+    $script:Failures.Add("Node.js through nvm-windows ($(Get-NvmNodeDir)) does not run")
 }
 elseif (-not (Set-NpmGlobalPrefix)) {
     $script:Failures.Add('npm global prefix C:\ProgramData\npm (NPM_CONFIG_PREFIX, ACL, machine PATH)')
 }
-elseif (-not (Remove-NvmLeftovers)) {
-    $script:Failures.Add('nvm leftovers could not be removed (see above)')
+else {
+    if (-not (Remove-NodeMsi)) { $script:Failures.Add('the old Node.js MSI (Program Files\nodejs) could not be removed (see above)') }
+    if (-not (Remove-NvmLeftovers)) { $script:Failures.Add('old Node/nvm leftovers could not be removed (see above)') }
 }
 
 # Collect the .NET Framework 3.5 enable started at the top. If DISM is still busy, the status

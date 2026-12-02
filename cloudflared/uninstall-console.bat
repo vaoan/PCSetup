@@ -6,4 +6,9 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+:: Windows PowerShell must not inherit a PS7 PSModulePath (see start-console.bat).
+setlocal
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall-console.ps1"
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%

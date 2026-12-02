@@ -6,7 +6,7 @@
 param([int]$Fps = 0, [switch]$Quitar, [switch]$SinPausa)
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  $a = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""; if ($Fps) { $a += " -Fps $Fps" }; if ($Quitar) { $a += " -Quitar" }
+  $a = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""; if ($Fps) { $a += " -Fps $Fps" }; if ($Quitar) { $a += " -Quitar" }; if ($SinPausa) { $a += " -SinPausa" }
   Start-Process powershell -Verb RunAs -ArgumentList $a; exit
 }
 
@@ -66,9 +66,17 @@ public static class NvFrl {
 '@
 }
 
+# Codigo de salida: 0 = el driver quedo como se pidio, 1 = error de NVAPI o el valor leido despues
+# no coincide. Ajustes.ps1 lo llama con & y lee $LASTEXITCODE, asi que el
+# script SIEMPRE termina con exit (sin exit, $LASTEXITCODE seria el del ultimo nvidia-smi).
+$codigo = 0
 try {
   if ($Quitar) { [NvFrl]::Set(0) } elseif ($Fps -gt 0) { [NvFrl]::Set($Fps) }
   $v = [NvFrl]::Get()
   if ($v -le 0) { Write-Host "Limite de FPS NVIDIA: SIN LIMITE" -ForegroundColor Yellow } else { Write-Host "Limite de FPS NVIDIA: $v FPS (global)" -ForegroundColor Green }
-} catch { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red }
+  if (($Quitar -and $v -gt 0) -or (-not $Quitar -and $Fps -gt 0 -and $v -ne $Fps)) {
+    Write-Host "ERROR: el driver no quedo con el valor pedido" -ForegroundColor Red; $codigo = 1
+  }
+} catch { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red; $codigo = 1 }
 if (-not $SinPausa) { try { Read-Host "`nPresiona Enter para cerrar" | Out-Null } catch {} }
+exit $codigo

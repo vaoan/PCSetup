@@ -157,6 +157,11 @@ if (-not (Test-Path -LiteralPath $target)) {
 elseif (Test-ProtectedTarget ([IO.Path]::GetFullPath($target))) {
     Write-Host "Refused: $target is the Windows drive or a system folder; taking ownership of it breaks Windows." -ForegroundColor Red; $exit = 1
 }
+elseif ((Test-Path -LiteralPath $target -PathType Container) -and (([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) -ne 0) -and $target -notmatch '^[A-Za-z]:\\$') {
+    # A junction or symbolic link: walking it would walk its TARGET (C:\Windows, say), and the
+    # protected-folder check above only sees the link's own path. Links are never followed.
+    Write-Host "Refused: $target is a link (junction or symbolic link); links are never followed. Take ownership of the folder it points to instead." -ForegroundColor Red; $exit = 1
+}
 elseif (-not (Test-Path -LiteralPath $target -PathType Container)) {
     $problems = @(Invoke-TakeOwnership $target $false)
     foreach ($p in $problems) { Write-Host "  $p" -ForegroundColor Red }

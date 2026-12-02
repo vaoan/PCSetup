@@ -1,5 +1,6 @@
-# Auto-elevate to Administrator
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+# Auto-elevate to Administrator - only when run directly. It is meant to be dot-sourced, and then it
+# must never relaunch or exit its caller.
+if ($MyInvocation.InvocationName -ne '.' -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Start-Process PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
     exit
 }
@@ -33,9 +34,11 @@ function Invoke-WingetQuiet {
     param([string[]]$Arguments)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { $out = @(& winget.exe @Arguments 2>&1 | ForEach-Object { [string]$_ }) }
+    # -1 unless winget really ran: a missing winget throws before setting $LASTEXITCODE, and the
+    # stale 0 of an earlier native command read as "listed" - installed - by Test-WingetScope.
+    $code = -1
+    try { $out = @(& winget.exe @Arguments 2>&1 | ForEach-Object { [string]$_ }); $code = $LASTEXITCODE }
     catch { $out = @($_.Exception.Message) }
-    $code = $LASTEXITCODE
     $ErrorActionPreference = $prev
     return @{ ExitCode = $code; Output = $out }
 }
@@ -174,7 +177,8 @@ function Split-UninstallCommand {
     param([string]$Command)
     $c = ([string]$Command).Trim()
     $m = [regex]::Match($c, '^"([^"]+)"\s*(.*)$')
-    if (-not $m.Success) { $m = [regex]::Match($c, '^(\S+?\.exe)\s*(.*)$', 'IgnoreCase') }
+    # Unquoted: up to the first ".exe" - a per-user path can hold spaces ("C:\Users\Jane Doe\...").
+    if (-not $m.Success) { $m = [regex]::Match($c, '^(.+?\.exe)(?:\s+(.*))?$', 'IgnoreCase') }
     if (-not $m.Success) { return $null }
     return @{ Exe = [Environment]::ExpandEnvironmentVariables($m.Groups[1].Value); Args = $m.Groups[2].Value.Trim() }
 }

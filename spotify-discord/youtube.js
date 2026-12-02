@@ -148,9 +148,12 @@ function baseArgs() {
  * @returns A short message for the user.
  * @failureMode SD-015 "Sign in to confirm you're not a bot" means the cookies
  * are missing or no longer signed in.
+ * @failureMode SD-023 The age gate also starts "Sign in to confirm" ("...your
+ * age"), so it is checked before the bot check.
  */
 function friendlyError(stderr) {
   const text = String(stderr || '');
+  if (/confirm your age|age-restricted/i.test(text)) return 'That video is age-restricted.';
   if (/confirm you.?re not a bot|Sign in to confirm/i.test(text)) {
     return hasCookies()
       ? 'YouTube wants the bot to sign in again. The YouTube cookies on the server have expired and need re-exporting.'
@@ -158,7 +161,6 @@ function friendlyError(stderr) {
   }
   if (/Private video/i.test(text)) return 'That video is private.';
   if (/Video unavailable|This video is not available|has been removed/i.test(text)) return 'That video is unavailable.';
-  if (/age|inappropriate/i.test(text) && /confirm your age|age-restricted/i.test(text)) return 'That video is age-restricted.';
   const err = text.split('\n').reverse().find((l) => l.startsWith('ERROR')) || text.trim().split('\n').pop() || 'unknown error';
   return err.replace(/^ERROR:\s*(\[[^\]]+\]\s*)?/, '').slice(0, 180);
 }
@@ -340,4 +342,6 @@ function startYouTubeStream(track) {
   };
 }
 
-module.exports = { isYouTubeInput, resolveYouTube, searchYouTube, startYouTubeStream, hasCookies };
+// friendlyError, trackFromInfo and cookieSession are exported for tests/youtube.test.js (node --test);
+// nothing else in the bot calls them from outside.
+module.exports = { isYouTubeInput, resolveYouTube, searchYouTube, startYouTubeStream, hasCookies, friendlyError, trackFromInfo, cookieSession };

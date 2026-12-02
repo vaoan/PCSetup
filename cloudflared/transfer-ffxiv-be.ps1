@@ -52,6 +52,10 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 $ErrorActionPreference = 'Stop'
 $API = 'https://api.dnsimple.com/v2'
 
+# The elevation relaunch above passes -Nameservers "a,b" through -File, which binds it as ONE
+# string - DNSimple would have been asked to delegate to the single nameserver "a,b".
+$Nameservers = @($Nameservers | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 function Write-Step { param($m) Write-Host "`n=== $m" -ForegroundColor Cyan }
 function Write-Ok   { param($m) Write-Host "    $m" -ForegroundColor Green }
 function Write-Warn { param($m) Write-Host "    $m" -ForegroundColor Yellow }

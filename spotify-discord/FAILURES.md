@@ -37,6 +37,10 @@ referenced but missing here, or if a documented auto-heal has no detector in the
 | [SD-017](#sd-017) | ffmpeg fetching the googlevideo URL directly → HTTP 403 | `prevented` |
 | [SD-018](#sd-018) | a skipped YouTube track's yt-dlp keeps running (orphaned child) | `prevented` |
 | [SD-019](#sd-019) | the VPS SSH key exists on one PC only → no way in from anywhere else | `prevented` |
+| [SD-020](#sd-020) | the healer reads a match as "no match" (`pipefail` + `grep -q` SIGPIPE) | `prevented` |
+| [SD-021](#sd-021) | a bad secret leaves a half-written `state.json` / cookies file on a rebuild | `prevented` |
+| [SD-022](#sd-022) | a script sent with `vps-ssh.ps1 -Script` arrives with a BOM or CRLF | `prevented` |
+| [SD-023](#sd-023) | an age-restricted YouTube video is reported as "cookies expired" | `prevented` |
 
 ---
 
@@ -307,3 +311,58 @@ referenced but missing here, or if a documented auto-heal has no detector in the
   `~\.ssh\racknerd_vps_ed25519` when that file is missing, with LF endings and an ACL for the
   current user only, which Windows OpenSSH requires. On a Mac or Linux:
   `base64 -d` the value to the same path and `chmod 600` it.
+
+## SD-020
+**the healer reads a match as "no match" (`pipefail` + `grep -q` SIGPIPE)**
+
+- **Found:** 2026-12-02, in a code audit. Not seen live; reproduced in bash 5.3: with
+  `set -o pipefail`, `echo "$big" | grep -q '<first line>'` returns **141** when `$big` is over a
+  pipe buffer (64 KiB), and `grep -q ... <<<"$big"` returns 0.
+- **Root cause:** `grep -q` exits at its first match. If the writer still has data, it dies of
+  SIGPIPE, and `pipefail` makes the whole pipeline report 141, so `if` takes the *false* branch.
+  The healer ran `set -uo pipefail` and checked the SD-001 lines with `echo "$LOGS" | grep -qE`:
+  the busier go-librespot's journal (error spam is exactly what SD-001 produces), the likelier the
+  detector was to miss it. `verify_healthy` had the same shape (`journal_since | grep -q
+  'authenticated Login5'`), which would read a good upgrade as a failed one and roll it back.
+- **Prevented by:** `grep` reads a here-string (`<<<"$LOGS"`, `<<<"$(journal_since ...)"`) in
+  `cloud/golibrespot-heal.sh`, so there is no pipeline whose writer can die.
+  `tests/spotify-discord.tests.ps1` fails on any `| grep -q` in the healer and repeats the 141
+  under bash.
+
+## SD-021
+**a bad secret leaves a half-written `state.json` / cookies file on a rebuild**
+
+- **Found:** 2026-12-02, in a code audit of `cloud/setup-cloud.sh`.
+- **Root cause:** `SPOTIFY_GO_LIBRESPOT_STATE_B64` and `YOUTUBE_COOKIES_B64` were decoded straight
+  into their final paths (`base64 -d > state.json`). A truncated or mangled secret leaves an empty
+  or partial file there, and then: the `[ ! -f state.json ]` guard skips every later restore, the
+  first-run check (`ls *.json`) reports "credentials present" and skips the login instructions,
+  and for the cookies `hasCookies()` says they are installed while YouTube refuses them.
+- **Prevented by:** both are decoded to a `.tmp` file (umask 077), checked (the state must hold a
+  `"data":"` credential blob, the cookies must be non-empty), and only then moved into place; a
+  failed decode deletes the temp file and says so. Tested by running the extracted blocks under
+  bash with a good and a bad secret.
+
+## SD-022
+**a script sent with `vps-ssh.ps1 -Script` arrives with a BOM or CRLF**
+
+- **Found:** 2026-12-02, in a code audit. The same BOM was already seen and fixed in
+  `set-youtube-cookies.ps1` (`\xEF\xBB\xBFset: command not found` on the VPS); `vps-ssh.ps1`
+  streams scripts the same way and had no such guard.
+- **Root cause:** Windows PowerShell 5.1 encodes text piped to a native command with
+  `$OutputEncoding`, which can carry a BOM, and `Get-Content -Raw` keeps a script's CRLF; bash
+  then fails on the first line or on every `\r`.
+- **Prevented by:** `vps-ssh.ps1 -Script` sets a BOM-less UTF-8 `$OutputEncoding` and converts
+  CRLF to LF before piping into `ssh ... 'bash -s'`.
+
+## SD-023
+**an age-restricted YouTube video is reported as "cookies expired"**
+
+- **Found:** 2026-12-02, in a code audit of `youtube.js`.
+- **Root cause:** yt-dlp's age gate reads `Sign in to confirm your age. This video may be
+  inappropriate for some users.` `friendlyError` tested `/...|Sign in to confirm/` for the SD-015
+  bot check first, so the age-restricted branch below it could never match: the user was told the
+  server's cookies had expired (or were missing) and someone would re-export good cookies for
+  nothing.
+- **Prevented by:** the age check runs before the bot check. `spotify-discord/tests/youtube.test.js`
+  (`node --test`) asserts both messages.

@@ -145,7 +145,12 @@ function Get-RegFileMismatch {
         }
         elseif ($data -match '^dword:([0-9a-fA-F]{8})$') {
             $want = [Convert]::ToUInt32($Matches[1], 16)
-            $have = if ($state.Exists) { [uint32]([int64]$state.Value -band 0xFFFFFFFF) } else { $null }
+            # 0xFFFFFFFFL, not 0xFFFFFFFF: in PowerShell the latter is the Int32 -1, so a DWORD with the
+            # high bit set (read back as a negative Int32) stayed negative and [uint32] threw - the
+            # whole check died instead of comparing. A value of another type (REG_SZ, REG_BINARY
+            # where a DWORD belongs) is a mismatch, not an exception.
+            $have = $null
+            if ($state.Exists) { try { $have = [uint32]([int64]$state.Value -band 0xFFFFFFFFL) } catch { $have = "$($state.Value)" } }
             if ($have -ne $want) { $out.Add("$label = $(if ($state.Exists) { $have } else { 'missing' }), expected $want") }
         }
         elseif ($data -match '^"((?:[^"\\]|\\.)*)"$') {

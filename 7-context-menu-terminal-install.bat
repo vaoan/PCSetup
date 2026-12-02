@@ -1,4 +1,5 @@
 @echo off
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
@@ -99,7 +100,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo foreach ($r in $roots) { Remove-ShellEntry $r 'Open WezTerm here' }
 >>"%SCRIPT%" echo if ($wezTerm) {
 >>"%SCRIPT%" echo     Write-Host "Adding 'Open in WezTerm as Administrator' -> $wezTerm" -ForegroundColor Cyan
->>"%SCRIPT%" echo     $wezCommand = 'powershell -WindowStyle Hidden -Command "Start-Process ''' + $wezTerm + ''' -ArgumentList ''start'',''--no-auto-connect'',''--cwd'',''%%V'' -Verb RunAs"'
+>>"%SCRIPT%" echo     # One argument string with the folder in double quotes (\" in the outer command line). Start-Process
+>>"%SCRIPT%" echo     # joins -ArgumentList with plain spaces and quotes nothing, so the old ''--cwd'',''%%V'' reached
+>>"%SCRIPT%" echo     # WezTerm as "--cwd C:\a b": any folder with a space opened WezTerm in the wrong place and ran "b".
+>>"%SCRIPT%" echo     # A trailing backslash (a drive root, D:\) is doubled so it cannot escape the closing quote.
+>>"%SCRIPT%" echo     $wezCommand = 'powershell -WindowStyle Hidden -Command "Start-Process ''' + $wezTerm + ''' -ArgumentList (''start --no-auto-connect --cwd \"'' + (''%%V'' -replace ''\\$'', ''\\'') + ''\"'') -Verb RunAs"'
 >>"%SCRIPT%" echo     foreach ($r in $roots) { Set-ShellEntry $r 'OpenWezTermAdmin' 'Open in WezTerm as Administrator' $wezTerm $wezCommand }
 >>"%SCRIPT%" echo } else {
 >>"%SCRIPT%" echo     # WezTerm is 2-setup-windows.bat's job. In the CI container script 2 does not run (no winget on
@@ -120,6 +125,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     exit 1
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo Write-Host "Done!" -ForegroundColor Green
+
+:: Test hook: write the PowerShell file and stop (parsed under Windows PowerShell 5.1 by
+:: tests\root-scripts.tests.ps1 without changing anything on the machine).
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated %SCRIPT%
+    endlocal & exit /b 0
+)
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "CM_EXIT=%errorlevel%"

@@ -66,7 +66,10 @@ if (-not (Test-Path $cfExe)) {
     exit 1
 }
 
-$cfArgs = @('tunnel', '--config', $ConfigPath, 'run')
+# Start-Process joins -ArgumentList with plain spaces and quotes nothing (Windows PowerShell 5.1),
+# so a config path under a profile with a space (C:\Users\Jane Doe\...) reached cloudflared as two
+# arguments and the tunnel never started. Quote it here.
+$cfArgs = @('tunnel', '--config', "`"$ConfigPath`"", 'run')
 if ($RunTarget) { $cfArgs += $RunTarget }
 
 Write-SupLog "Supervisor started (PID $PID). config=$ConfigPath target='$RunTarget'"
@@ -91,6 +94,9 @@ while ($true) {
         continue
     }
 
+    # Touch .Handle now: without an open handle .ExitCode reads $null once the process is gone, and
+    # every exit was logged as "code " with nothing to go on.
+    $null = $proc.Handle
     if ($CfPidFile) { $proc.Id | Out-File -FilePath $CfPidFile -Encoding utf8 }
     Write-SupLog "cloudflared running (PID $($proc.Id))"
 

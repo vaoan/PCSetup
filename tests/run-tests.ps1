@@ -7,8 +7,8 @@ $ErrorActionPreference = 'Stop'
 # The suite checks tools the setup just installed, but a process started afterwards (the next
 # RUN step in the container build, a terminal opened before the setup) can carry a PATH older
 # than what the setup wrote. Rebuild it from Machine + User like a fresh logon, keeping anything
-# this process had on top. In the container this is what makes `npm` resolve to the real Node
-# folder script 3 puts first in the User PATH, ahead of nvm's shim (which cannot run npm there).
+# this process had on top. This is what makes `node`/`npm` resolve to nvm's .nodejs junction,
+# which nvm-windows puts on the User PATH (Node is per-user since 2026-12-02).
 try {
     $pathParts = New-Object System.Collections.Generic.List[string]
     foreach ($scope in 'Machine', 'User') {

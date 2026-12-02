@@ -49,10 +49,12 @@ Describe "container installed toolchain" {
         ($output -match 'gh version' -or $output -match 'cli/releases/tag') | Should -BeTrue
     }
 
-    # Node.js LTS comes from the nodejs.org MSI in Program Files (no winget in the container, so
-    # step 0's SHA256-checked direct MSI); nvm is gone (2026-12-01).
-    It "Node.js installed in Program Files" {
-        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeTrue
+    # Node.js comes from the account's nvm-windows 2.x (its own signed setup from GitHub, which
+    # needs no winget), in link mode (2026-12-02).
+    It "Node.js installed through nvm" {
+        $nvmHome = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+        if (-not $nvmHome) { $nvmHome = Join-Path $env:LOCALAPPDATA 'Author Software\nvm' }
+        Test-Path (Join-Path $nvmHome '.nodejs\node.exe') | Should -BeTrue
         (node --version 2>&1 | Out-String) | Should -Match 'v\d+'
     }
 
@@ -64,8 +66,9 @@ Describe "container installed toolchain" {
         [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') | Should -Be (Join-Path $env:ProgramData 'npm')
     }
 
-    It "nvm is not installed" {
-        (Get-Command nvm -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+    It "no Node.js MSI and no machine-wide nvm" {
+        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeFalse
+        [Environment]::GetEnvironmentVariable('NVM_HOME', 'Machine') | Should -BeNullOrEmpty
     }
 }
 

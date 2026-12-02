@@ -61,10 +61,13 @@ Describe "0-init-prereqs" {
     It "GitHub CLI installed" {
         (gh --version 2>&1 | Out-String) | Should -Match 'gh version'
     }
-    # Node.js LTS from its installer for every account (2026-12-01); nvm is retired.
-    It "Node.js installed in Program Files\nodejs" {
-        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeTrue
-        (& "$env:ProgramFiles\nodejs\node.exe" --version 2>&1) | Should -Match 'v\d+'
+    # Node.js from this account's nvm-windows 2.x in link mode (2026-12-02, a per-user exception).
+    It "Node.js runs from nvm's .nodejs junction" {
+        $nvmHome = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+        if (-not $nvmHome) { $nvmHome = Join-Path $env:LOCALAPPDATA 'Author Software\nvm' }
+        Test-Path (Join-Path $nvmHome 'nvm.exe') | Should -BeTrue
+        (Get-Item -LiteralPath (Join-Path $nvmHome '.nodejs') -Force).LinkType | Should -Be 'Junction'
+        (& (Join-Path $nvmHome '.nodejs\node.exe') --version 2>&1) | Should -Match 'v\d+'
     }
     It "npm installed" {
         (npm --version 2>&1) | Should -Match '\d+\.\d+'
@@ -72,10 +75,13 @@ Describe "0-init-prereqs" {
     It "npm's global prefix is C:\ProgramData\npm for every account" -Skip:($IsCI) {
         [Environment]::GetEnvironmentVariable('NPM_CONFIG_PREFIX', 'Machine') | Should -Be (Join-Path $env:ProgramData 'npm')
     }
-    It "nvm is gone (Scoop package and PATH entries)" -Skip:($IsCI) {
-        (Get-Command nvm -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty
+    It "Scoop's nvm, the old Node MSI and the machine nvm 1.x draft are gone" -Skip:($IsCI) {
+        Test-Path "$env:ProgramFiles\nodejs\node.exe" | Should -BeFalse
+        Test-Path "$env:ProgramData\nvm" | Should -BeFalse
+        Test-Path "$env:SystemDrive\nvm4w\nodejs" | Should -BeFalse
+        foreach ($name in 'NVM_HOME', 'NVM_SYMLINK') { [Environment]::GetEnvironmentVariable($name, 'Machine') | Should -BeNullOrEmpty }
         foreach ($scope in 'Machine', 'User') {
-            @([Environment]::GetEnvironmentVariable('Path', $scope) -split ';' | Where-Object { $_ -match '\\scoop\\(apps|persist)\\nvm' }) | Should -BeNullOrEmpty
+            @([Environment]::GetEnvironmentVariable('Path', $scope) -split ';' | Where-Object { $_ -match '\\scoop\\(apps|persist)\\nvm|%NVM_|\\ProgramData\\nvm|\\nvm4w\\' }) | Should -BeNullOrEmpty
         }
     }
     It "Chocolatey is neither installed nor used by step 0 or update-all" {
@@ -124,20 +130,34 @@ Describe "0-init-prereqs" {
         # Script 2 no longer has its own 7-Zip row.
         Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw | Should -Not -Match "Id = '7zip\.7zip'"
     }
-    It "step 0 installs Node.js LTS machine-wide with a machine npm prefix and retires nvm" {
+    It "step 0 installs Node through this account's nvm-windows 2.x (link mode), with a machine npm prefix" {
         $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
-        $s | Should -Match "Install-WingetPackage 'OpenJS\.NodeJS\.LTS' 'Node\.js LTS' -ExtraArgs @\('--scope', 'machine'\)"
-        # Without winget (CI) the nodejs.org MSI, checked against SHASUMS256.txt.
-        $s | Should -Match 'function Install-NodeMsiDirect'
-        $s | Should -Match 'SHASUMS256\.txt'
-        $s | Should -Match "\[Environment\]::SetEnvironmentVariable\('NPM_CONFIG_PREFIX', \`$prefix, 'Machine'\)"
-        $s | Should -Match "Set-PathEntryAfter -Scope Machine -Entry \`$prefix -After @\(`"\`$env:ProgramFiles\\nodejs`"\)"
-        $s | Should -Match "'config', 'get', 'prefix'"
-        # Install, then prefix, then retire nvm - a failed install never leaves no Node at all.
-        $s.IndexOf('try { $nodeReady = [bool](Install-NodeLts) }') | Should -BeLessThan $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))')
-        $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))') | Should -BeLessThan $s.IndexOf('elseif (-not (Remove-NvmLeftovers))')
         $code = (($s -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-        $code | Should -Not -Match '& nvm '
+        # nvm's own setup from its latest GitHub release (2.x names it nvm-<ver>-<arch>-setup.exe;
+        # looking for 1.x's nvm-setup.exe found nothing), signature-checked, no machine /DIR (the
+        # free 2.x build supports only its per-user root).
+        $s | Should -Match "repos/coreybutler/nvm-windows/releases/latest"
+        $s | Should -Match ([regex]::Escape("'^nvm-[\d.]+-' + `$arch + '-setup\.exe$'"))
+        $s | Should -Match "SignerPattern 'Author Software Inc\\\.'"
+        $code | Should -Not -Match '/DIR='
+        $code | Should -Not -Match "Install-WingetPackage 'OpenJS\.NodeJS"
+        $s | Should -Match "Join-Path \`$env:LOCALAPPDATA 'Author Software\\nvm'"
+        # Link mode: node/npm run from <nvm>\.nodejs, never from the shims.
+        $s | Should -Match "function Get-NvmNodeDir \{ return \(Join-Path \(Get-NvmHome\) '\.nodejs'\) \}"
+        $s | Should -Match "@\('use', 'link'\)"
+        $code | Should -Not -Match '\.shim'
+        # Nothing of Node goes on the machine PATH or into machine variables.
+        $code | Should -Not -Match "SetEnvironmentVariable\('NVM_(HOME|SYMLINK)', [^,]+, 'Machine'\)"
+        $s | Should -Match "\[Environment\]::SetEnvironmentVariable\('NPM_CONFIG_PREFIX', \`$prefix, 'Machine'\)"
+        $s | Should -Match "Set-PathEntryAfter -Scope Machine -Entry \`$prefix\)"
+        $s | Should -Match "'config', 'get', 'prefix'"
+        # Install, then prefix, then retire - a failed install never leaves no Node at all.
+        $s.IndexOf('try { $nodeReady = [bool](Install-NodeLts) }') | Should -BeLessThan $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))')
+        $s.IndexOf('elseif (-not (Set-NpmGlobalPrefix))') | Should -BeLessThan $s.IndexOf('if (-not (Remove-NodeMsi))')
+        $s.IndexOf('if (-not (Remove-NodeMsi))') | Should -BeLessThan $s.IndexOf('if (-not (Remove-NvmLeftovers))')
+        # Scoop's nvm uninstaller deletes NVM_HOME, so the user environment is re-asserted after it.
+        $leftovers = $s.Substring($s.IndexOf('function Remove-NvmLeftovers'))
+        $leftovers.IndexOf("Remove-ScoopCopy -Package 'nvm'") | Should -BeLessThan $leftovers.IndexOf('Set-NvmUserEnvironment')
     }
     It "step 0 keeps the user's Scoop shims off the machine PATH and the global shims after Windows' folders" {
         $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
@@ -457,7 +477,9 @@ Describe "0-init-prereqs" {
         $script | Should -Match "\`$netfxPending = Start-WindowsFeatureEnable -FeatureName 'NetFx3'"
         $script.IndexOf("Start-WindowsFeatureEnable -FeatureName 'NetFx3'") | Should -BeLessThan $script.IndexOf('$installedGit = Get-InstalledGit')
         $script | Should -Match "-Source \`$netfxSource -Started \`$netfxPending"
-        $script.IndexOf('-Started $netfxPending') | Should -BeGreaterThan $script.IndexOf('& nvm use lts')
+        # Collected after Node ('& nvm use lts' once made this IndexOf -1, so the check always passed).
+        $script.IndexOf('$nodeReady = [bool](Install-NodeLts)') | Should -BeGreaterThan 0
+        $script.IndexOf('-Started $netfxPending') | Should -BeGreaterThan $script.IndexOf('$nodeReady = [bool](Install-NodeLts)')
         $script.IndexOf('-Started $netfxPending') | Should -BeLessThan $script.LastIndexOf('Enable-WslPrerequisites')
         $helper = Get-Content (Join-Path $PSScriptRoot "..\sources\status-line.ps1") -Raw
         $helper | Should -Match 'function Start-CommandCapture'
@@ -2757,6 +2779,27 @@ Describe "uninstall\driver-booster" {
         $out | Should -Be '0'
     }
 
+    It "finds \IObit\ in a shortcut whether the UTF-16 text starts at an even or an odd byte" {
+        $ast = [Management.Automation.Language.Parser]::ParseInput($dbSrc, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-IObitShortcut' }, $true)
+        $fn | Should -Not -BeNullOrEmpty
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $dir = Join-Path $env:TEMP "pcsetup-db-lnk-$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        try {
+            $text = [Text.Encoding]::Unicode.GetBytes('C:\Program Files (x86)\IObit\x\x.exe')
+            foreach ($pad in 0, 1) {
+                $f = Join-Path $dir "s$pad.lnk"
+                [IO.File]::WriteAllBytes($f, [byte[]](@(0) * (16 + $pad) + $text + @(0, 0)))
+                Test-IObitShortcut $f | Should -BeTrue -Because "offset $pad"
+            }
+            $clean = Join-Path $dir 'clean.lnk'
+            [IO.File]::WriteAllBytes($clean, [byte[]](@(0) * 17 + [Text.Encoding]::Unicode.GetBytes('C:\Program Files\Other\o.exe')))
+            Test-IObitShortcut $clean | Should -BeFalse
+        }
+        finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
     It "uninstalls silently, for every account, and verifies what is left" {
         # Inno Setup's own silent switches; no prompt in an unattended run.
         $dbSrc | Should -Match "'/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'"
@@ -3096,7 +3139,10 @@ Describe "cloudflared staging recovery" {
 
     # Needs the Cloudflare API credentials in .secrets (repo root or its parent); a freshly
     # formatted machine has none until the secrets are synced, which is not a setup failure.
-    It "public installable endpoints pass full verifier" -Skip:($IsCI -or -not ((Test-Path (Join-Path $PSScriptRoot '..\.secrets')) -or (Test-Path (Join-Path $PSScriptRoot '..\..\.secrets')))) {
+    # It WRITES to Cloudflare: verify-public-routes.ps1 opens all six Access apps to everyone for
+    # the route check and then restores the gate. So it runs only when asked for with
+    # PCSETUP_TEST_LIVE_ACCESS=1, never as a side effect of a normal test run (2026-12-02).
+    It "public installable endpoints pass full verifier" -Skip:($env:PCSETUP_TEST_LIVE_ACCESS -ne '1' -or $IsCI -or -not ((Test-Path (Join-Path $PSScriptRoot '..\.secrets')) -or (Test-Path (Join-Path $PSScriptRoot '..\..\.secrets')))) {
         $routes = @(Get-CloudflaredPublicRoutes)
         $routes.Count | Should -BeGreaterThan 0
 

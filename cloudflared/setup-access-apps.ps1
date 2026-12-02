@@ -56,7 +56,9 @@ $hostApps = [ordered]@{
 }
 
 # -- 1. Reusable "allow owner email" policy -----------------------------------
-$emailList    = @($Emails | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+# ConvertTo-FlatList, not a plain trim: the elevation relaunch above passes -Emails "a,b" through
+# -File, which binds it as ONE string - the allow policy then held the single address "a,b".
+$emailList    = @(ConvertTo-FlatList -Value $Emails)
 if (-not $emailList) { throw "No emails supplied for the allow policy." }
 $reusable     = @(Get-CloudflareReusablePolicies -RepoRoot $repoRoot -AccountId $AccountId)
 $allowInclude = @($emailList | ForEach-Object { @{ email = @{ email = $_ } } })
@@ -138,6 +140,19 @@ foreach ($hostname in $hostApps.Keys) {
         }
     }
 }
+
+# -- 3b. Verify: read the apps back. A PUT that Cloudflare accepted but did not apply, or an app
+# that was never created, leaves a tunnelled hostname PUBLIC - so the gate is checked, not assumed.
+$appsAfter = @(Get-CloudflareAccessApps -RepoRoot $repoRoot -AccountId $AccountId)
+$ungated = @()
+foreach ($hostname in $hostApps.Keys) {
+    $app = $appsAfter | Where-Object { ($_.domain -eq $hostname) -or ($_.self_hosted_domains -contains $hostname) } | Select-Object -First 1
+    if (-not (Test-AccessAppGated -App $app -PolicyIds @($bypass.id, $allow.id))) { $ungated += $hostname }
+}
+if ($ungated.Count -gt 0) {
+    throw "Access gate NOT in place for: $($ungated -join ', ') - these hostnames may be public. Re-run setup-access-apps.ps1."
+}
+Write-Log "Verified: all $($hostApps.Count) app(s) reference both reusable policies."
 
 # -- 4. Org-global session timeout (best-effort fallback) ---------------------
 # App-level session_duration OVERRIDES the org global per app, so the 8760h set

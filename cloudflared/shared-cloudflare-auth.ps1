@@ -19,12 +19,25 @@ function Read-RepoSecret {
         throw ".secrets not found at any of: $($candidateRoots -join ', ')"
     }
 
-    $line = Get-Content $secretsPath | Where-Object { $_ -match "^$Key=" } | Select-Object -First 1
+    # Tolerant of `KEY = value` and of quotes around the value, like the other readers in this
+    # repo (deploy-shortener.ps1, tests\recovery.tests.ps1): a hand-edited .secrets used to read as
+    # "not found" here while every other script found the key.
+    $pattern = '^\s*' + [regex]::Escape($Key) + '\s*='
+    $line = Get-Content $secretsPath | Where-Object { $_ -match $pattern } | Select-Object -First 1
     if (-not $line) {
         throw "Secret '$Key' not found in .secrets"
     }
 
-    return ($line -replace "^$Key=", '').Trim()
+    return (($line -replace ($pattern + '\s*'), '').Trim().Trim('"').Trim("'"))
+}
+
+# Splits values that arrive comma-joined. A [string[]] parameter given "a,b" through
+# `powershell -File` (which is how every auto-elevation block here relaunches a script) arrives as
+# ONE string, "a,b" - so allowlist-current-ip.ps1 -IpCidr and setup-access-apps.ps1 -Emails sent
+# Cloudflare a single bogus entry whenever they had to elevate themselves first.
+function ConvertTo-FlatList {
+    param([string[]]$Value)
+    return @($Value | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 }
 
 function Ensure-CloudflareCertPem {
@@ -70,6 +83,38 @@ function Stop-SupervisedTunnel {
         Where-Object { $_.CommandLine -match "\\$configLeaf" })
     foreach ($t in $tunnels) { Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue }
     return ($supervisors.Count + $tunnels.Count)
+}
+
+# Returns the authorized_keys lines with $Key added unless a line already carries the same key
+# material (type + base64 body; the comment may differ). Existing lines are kept, in order.
+function Merge-AuthorizedKey {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$Existing = @(),
+        [Parameter(Mandatory = $true)][string]$Key
+    )
+    $lines = @($Existing | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.TrimEnd() })
+    $parts = $Key.Trim() -split '\s+'
+    if ($parts.Count -lt 2) { throw "Not an SSH public key: '$Key'" }
+    $body = $parts[1]
+    foreach ($l in $lines) {
+        if (($l -split '\s+') -contains $body) { return $lines }
+    }
+    return @($lines + $Key.Trim())
+}
+
+# The scheduled-task action line that runs a tunnel under tunnel-supervisor.ps1. One definition, so
+# install-scheduled-tasks.ps1 registers exactly what install-tunnel.ps1 / install-ssh-tunnel.ps1 do
+# (it used to register the old wscript + .vbs launcher, which died at every reboot).
+function Get-SupervisedTunnelTaskArgument {
+    param(
+        [Parameter(Mandatory = $true)][string]$SupervisorPath,
+        [Parameter(Mandatory = $true)][string]$ConfigPath,
+        [Parameter(Mandatory = $true)][string]$RunTarget,
+        [Parameter(Mandatory = $true)][string]$CfLog,
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    return "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SupervisorPath`" -ConfigPath `"$ConfigPath`" -RunTarget $RunTarget -CfLog `"$CfLog`" -LogPath `"$LogPath`" -Label $Label"
 }
 
 function Invoke-CloudflaredDnsRoute {
@@ -138,13 +183,46 @@ function Invoke-CloudflareApi {
         $params.ContentType = 'application/json'
     }
 
-    $response = Invoke-RestMethod @params
+    # The Cloudflare API times out or answers 5xx now and then ("Client.Timeout exceeded while
+    # awaiting headers", seen on real setup runs, a different call each time). One blip used to
+    # abort a whole installer - or, in verify-public-routes.ps1, leave an app on the temporary
+    # everyone-bypass policy. Idempotent calls are retried; POST is retried only on 429, because a
+    # POST that timed out may already have created the policy/app/tunnel it was asked for.
+    $maxAttempts = 4
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $response = Invoke-RestMethod @params
+            break
+        } catch {
+            $status = $null
+            try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { }
+            $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+            if ($attempt -ge $maxAttempts -or -not (Test-CloudflareApiRetryable -Method $Method -StatusCode $status)) {
+                throw "Cloudflare API $Method $Path failed (HTTP $status): $detail"
+            }
+            Write-Warning "Cloudflare API $Method $Path failed (HTTP $status, attempt $attempt of $maxAttempts); retrying in $(2 * $attempt) s"
+            Start-Sleep -Seconds (2 * $attempt)
+        }
+    }
     if ($null -eq $response.success -or -not $response.success) {
         $errors = if ($response.errors) { ($response.errors | ConvertTo-Json -Depth 8 -Compress) } else { 'unknown error' }
         throw "Cloudflare API $Method $Path failed: $errors"
     }
 
     return $response.result
+}
+
+# Whether a failed Cloudflare API call may be repeated. $StatusCode is $null when no HTTP answer
+# arrived at all (timeout, connection reset, DNS).
+function Test-CloudflareApiRetryable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Method,
+        $StatusCode
+    )
+    if ($StatusCode -eq 429) { return $true }                 # rate limited: nothing was done
+    if ($Method -eq 'POST') { return $false }                 # not idempotent: may have been applied
+    if ($null -eq $StatusCode -or "$StatusCode" -eq '') { return $true }
+    return ([int]$StatusCode -ge 500)
 }
 
 function Get-CloudflareCurrentPublicIp {
@@ -162,12 +240,27 @@ function Convert-PublicIpToCidr {
         [string]$Ip
     )
 
+    # Validated: a captive portal or an error page answering one of the IP probes must not end
+    # up as a "CIDR" in the bypass policy (Cloudflare rejects the whole PUT, or worse, accepts junk).
     $cleanIp = $Ip.Trim()
-    if ($cleanIp -match ':') {
-        return "$cleanIp/128"
+    $parsed = $null
+    if (-not [System.Net.IPAddress]::TryParse($cleanIp, [ref]$parsed) -or ($cleanIp -notmatch '^[0-9a-fA-F:.]+$')) {
+        throw "Not an IP address: '$cleanIp'"
+    }
+    # [ipaddress] also accepts "12345" (= 0.0.48.57); a real probe answer is a dotted quad.
+    if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $cleanIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        throw "Not an IP address: '$cleanIp'"
+    }
+    if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        return "$($parsed.ToString())/128"
     }
 
-    return "$cleanIp/32"
+    return "$($parsed.ToString())/32"
+}
+
+function Test-PublicIpText {
+    param([string]$Ip)
+    try { $null = Convert-PublicIpToCidr -Ip $Ip; return $true } catch { return $false }
 }
 
 function Get-CloudflareCurrentPublicIpCidrs {
@@ -253,7 +346,7 @@ const { chromium } = require(String.raw`$playwrightModule`);
 
     $cidrs = @(
         $ips |
-            Where-Object { $_ } |
+            Where-Object { $_ -and (Test-PublicIpText -Ip $_) } |
             ForEach-Object { Convert-PublicIpToCidr -Ip $_ } |
             Select-Object -Unique
     )
@@ -283,6 +376,20 @@ function Get-CloudflareAccessApps {
     }
 
     return @($response)
+}
+
+# True when an Access app (as GET /access/apps returns it) references every policy id given.
+function Test-AccessAppGated {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()]$App,
+        [Parameter(Mandatory = $true)][string[]]$PolicyIds
+    )
+    if (-not $App) { return $false }
+    $ids = @($App.policies | ForEach-Object { [string]$_.id } | Where-Object { $_ })
+    foreach ($id in $PolicyIds) {
+        if (-not $id -or $ids -notcontains $id) { return $false }
+    }
+    return $true
 }
 
 function Remove-CloudflareAccessPolicy {

@@ -22,8 +22,9 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 :: Installs the npm-based CLIs (Codex, Copilot, pnpm) for every account. Node.js itself, npm and
 :: the machine-wide npm prefix C:\ProgramData\npm (NPM_CONFIG_PREFIX, on the machine PATH, admins
 :: write / Users read) belong to 0-init-prereqs.bat: this script only checks them and fails with a
-:: pointer to step 0. nvm is gone (2026-12-01), and with it the nvm 2.x workarounds that lived here
-:: (the npm-cli.js fallback for Server Core, the User PATH prepend of nvm's version folder).
+:: pointer to step 0. Node comes from this account's nvm-windows 2.x in link mode (2026-12-02):
+:: the real node.exe/npm.cmd are on the User PATH, so none of Scoop's nvm 2.0 shim workarounds
+:: (npm-cli.js through node.exe, a User PATH prepend of the version folder) are needed here.
 ::
 :: Redirection goes FIRST on every line. Written as `echo ... >>"%SCRIPT%"`, a line ending in a
 :: standalone digit is read by CMD as a file-handle redirect: `echo $maxAttempts = 3>>"%SCRIPT%"`
@@ -103,7 +104,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # Step 0 owns Node, npm and the prefix. Check them, never install them here.
 >>"%SCRIPT%" echo foreach ($tool in 'node', 'npm') {
 >>"%SCRIPT%" echo     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
->>"%SCRIPT%" echo         Write-Host "$tool is not available. Run 0-init-prereqs.bat first (it installs Node.js LTS)." -ForegroundColor Red
+>>"%SCRIPT%" echo         Write-Host "$tool is not available. Run 0-init-prereqs.bat first (it installs Node.js)." -ForegroundColor Red
 >>"%SCRIPT%" echo         exit 1
 >>"%SCRIPT%" echo     }
 >>"%SCRIPT%" echo }

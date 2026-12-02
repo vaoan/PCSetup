@@ -10,6 +10,9 @@ WIN_USER=$(cmd.exe /c "echo %USERNAME%" 2>/dev/null | tr -d '\r\n')
 WIN_HOST=$(cmd.exe /c "echo %COMPUTERNAME%" 2>/dev/null | tr -d '\r\n')
 SSHWIFTY_KEY_DIR="/mnt/c/Users/$WIN_USER/Documents/Cloudflare/sshwifty/keys"
 PCSETUP_DIR="/mnt/z/Users/Heiner/Documents/PCSetup"
+# The proxies and helper scripts are copied from the folder this script runs from, not from one
+# account's path: the repo is wherever setup-cloudflare.ps1 calls it from.
+CF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ECLIPSE_DIR="/mnt/z/Github/eclipse-con"
 LIBRA_DIR="/mnt/z/Github/libra"
 PUCK_DIR="/mnt/z/Github/puck"
@@ -393,13 +396,13 @@ echo "[setup-console-wsl] code-server workspace + terminal auto-open configured 
 # -- 8b. code-server icons (classic pink VS Code logo) ------------------------
 # Split into its own script: a code-server upgrade replaces /usr/lib/code-server
 # and reverts this, so it must stay runnable standalone afterwards.
-bash /mnt/z/Users/Heiner/Documents/PCSetup/cloudflared/restore-code-server-icons.sh
+bash "$CF_DIR/restore-code-server-icons.sh"
 
 # -- 9. Configure tmux mouse mode and ttyd-console service --------------------
 grep -q "mouse on" /root/.tmux.conf 2>/dev/null || echo "set -g mouse on" >> /root/.tmux.conf
 echo "[setup-console-wsl] tmux mouse mode enabled"
 
-cp /mnt/z/Users/Heiner/Documents/PCSetup/cloudflared/ttyd-proxy.js /usr/local/bin/ttyd-proxy.js
+cp "$CF_DIR/ttyd-proxy.js" /usr/local/bin/ttyd-proxy.js
 
 cat > /etc/systemd/system/ttyd-persistent.service << 'TTYDSERVICE'
 [Unit]
@@ -450,7 +453,7 @@ systemctl daemon-reload
 echo "[setup-console-wsl] ttyd services configured (proxy:7683, persistent:7684, fresh:7685)"
 
 # -- 10. Start services -------------------------------------------------------
-cp /mnt/z/Users/Heiner/Documents/PCSetup/cloudflared/dashboard.js /usr/local/bin/dashboard.js
+cp "$CF_DIR/dashboard.js" /usr/local/bin/dashboard.js
 
 cat > /etc/systemd/system/dashboard.service << 'DASHSERVICE'
 [Unit]
@@ -514,7 +517,7 @@ RestartSec=3
 WantedBy=multi-user.target
 UNGITSERVICE
 
-cp /mnt/z/Users/Heiner/Documents/PCSetup/cloudflared/git-proxy.js /usr/local/bin/git-proxy.js
+cp "$CF_DIR/git-proxy.js" /usr/local/bin/git-proxy.js
 
 cat > /etc/systemd/system/git-proxy.service << 'GITPROXYSERVICE'
 [Unit]

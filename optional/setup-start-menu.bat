@@ -1,10 +1,12 @@
 @echo off
 if /I "%PCSETUP_CI%"=="1" goto :after_admin_check
+:: Test hook (same as setup-work.bat): PCSETUP_GENERATE_ONLY=1 writes the PowerShell file and stops.
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" goto :after_admin_check
 :: Auto-elevate to Administrator (preserving the chosen action across elevation)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }" >nul 2>&1
 if %errorlevel% neq 0 (
-    :: No -ArgumentList when there is no argument: Start-Process rejects an empty string there,
-    :: so a plain double-click used to fail to elevate and the window just closed.
+    rem No -ArgumentList when there is no argument: Start-Process rejects an empty string there,
+    rem so a plain double-click used to fail to elevate and the window just closed.
     if "%~1"=="" (
         powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process '%~f0' -Verb RunAs"
     ) else (
@@ -24,6 +26,7 @@ if /I "%ACTION%"=="backup"  goto :have_action
 if /I "%ACTION%"=="restore" goto :have_action
 if /I "%ACTION%"=="1" set "ACTION=backup" & goto :have_action
 if /I "%ACTION%"=="2" set "ACTION=restore" & goto :have_action
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" set "ACTION=backup" & goto :have_action
 
 echo.
 echo  Start Menu Backup/Restore Tool
@@ -156,6 +159,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo Write-Host "Start Menu layout restored. Press the Windows key to see it." -ForegroundColor Green
 >>"%SCRIPT%" echo if ($failed -gt 0) { exit 1 }
 
+if /I "%PCSETUP_GENERATE_ONLY%"=="1" (
+    echo Generated: %SCRIPT%
+    endlocal
+    exit /b 0
+)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%"
 set "SM_EXIT=%errorlevel%"
 if %SM_EXIT% neq 0 (

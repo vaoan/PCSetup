@@ -4,7 +4,13 @@ param([int]$Minutos = 20, [string]$Etiqueta = "", [switch]$SoloGPU, [switch]$Sol
 $LIM_CPU = 80; $LIM_GPU = 75; $LIM_HOT = 85
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Minutos $Minutos"; exit
+  # Reenvia TODOS los parametros (antes solo -Minutos: -SoloGPU, -SoloCPU, -Hilos y -Etiqueta se perdian
+  # y la copia elevada hacia otra prueba distinta de la pedida).
+  $reenvio = foreach ($k in $PSBoundParameters.Keys) {
+    $v = $PSBoundParameters[$k]
+    if ($v -is [switch]) { if ($v) { "-$k" } } else { "-$k `"$v`"" }
+  }
+  Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($reenvio -join ' ')"; exit
 }
 $base = Split-Path $PSCommandPath
 $res  = Join-Path $base "Resultados"; New-Item -ItemType Directory -Force $res | Out-Null
@@ -14,7 +20,7 @@ $csv = Join-Path $res "prueba_$stamp.csv"
 $lhm = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "LibreHardwareMonitor*" | Select-Object -First 1 -ExpandProperty FullName
 $p95 = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "mersenne.prime95*" | Select-Object -First 1 -ExpandProperty FullName
 $fm  = "C:\Program Files\Geeks3D\FurMark2_x64\furmark.exe"
-if (-not $lhm -or -not $p95 -or -not (Test-Path $fm)) { Write-Host "Faltan herramientas (LibreHardwareMonitor / Prime95 / FurMark 2)." -ForegroundColor Red; try { Read-Host } catch {}; exit 1 }
+if (-not $lhm -or -not $p95 -or -not (Test-Path $fm)) { Write-Host "Faltan herramientas (LibreHardwareMonitor / Prime95 / FurMark 2)." -ForegroundColor Red; try { Read-Host "`nPresiona Enter para cerrar" | Out-Null } catch {}; exit 1 }
 
 Write-Host "Prueba de $Minutos min a 2560x1600. No uses la laptop. Ctrl+C para cancelar." -ForegroundColor Cyan
 Write-Host "Requisito: PredatorSense en Rendimiento/Turbo y cargador conectado.`n"
@@ -110,3 +116,4 @@ $informe | Out-File (Join-Path $res "RESUMEN_PRUEBAS.txt") -Append -Encoding utf
 "" | Out-File (Join-Path $res "RESUMEN_PRUEBAS.txt") -Append -Encoding utf8
 Write-Host "`n$informe" -ForegroundColor $(if ($ok) {'Green'} else {'Red'})
 try { Read-Host "`nPresiona Enter para cerrar" | Out-Null } catch {}
+exit $(if ($ok) { 0 } else { 1 })

@@ -41,6 +41,38 @@ $cfSupervisorPidFile = "$cfDir\cloudflared-dev-supervisor.pid"
 $cfSupervisorLog    = "$cfDir\cloudflared-dev-supervisor.log"
 $nodeCmd       = Get-Command node -ErrorAction SilentlyContinue
 $nodeExe       = if ($nodeCmd) { $nodeCmd.Source } else { $null }
+# Node comes from this account's nvm-windows 2.x (step 0): its .nodejs junction, if PATH lacks it.
+$nvmHome       = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+if (-not $nvmHome) { $nvmHome = Join-Path $env:USERPROFILE 'AppData\Local\Author Software\nvm' }
+if (-not $nodeExe -and (Test-Path (Join-Path $nvmHome '.nodejs\node.exe'))) { $nodeExe = Join-Path $nvmHome '.nodejs\node.exe' }
+
+# The repo is NOT $PSScriptRoot when this runs from the deployed copy in Documents\Cloudflare (the
+# web-console task runs that copy). Resolve it rather than naming one account's path: the repo
+# itself, PCSETUP_DOCUMENTS (script 5), this account's Documents, then the original location.
+function Resolve-RepoCloudflaredDir {
+    param([string[]]$Candidates)
+    foreach ($dir in $Candidates) {
+        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'shared-cloudflare-auth.ps1'))) { return $dir }
+    }
+    return $null
+}
+function ConvertTo-WslPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:\\') { throw "Not a drive path: $Path" }
+    return '/mnt/' + $Path.Substring(0, 1).ToLower() + ($Path.Substring(2) -replace '\\', '/').TrimEnd('/')
+}
+# Start-Process quotes nothing (5.1): an argument with a space must carry its own quotes.
+function ConvertTo-QuotedArgument {
+    param([string]$Value)
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+$repoCfDir = Resolve-RepoCloudflaredDir -Candidates @(
+    $PSScriptRoot,
+    $(if ($env:PCSETUP_DOCUMENTS) { Join-Path $env:PCSETUP_DOCUMENTS 'PCSetup\cloudflared' }),
+    (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PCSetup\cloudflared'),
+    'Z:\Users\Heiner\Documents\PCSetup\cloudflared'
+)
 
 function Write-Log { param([string]$msg) Write-Host "[start-console] $msg" }
 function Fail { param([string]$msg) Write-Host "[start-console] ERROR: $msg" -ForegroundColor Red; exit 1 }
@@ -172,7 +204,7 @@ function Start-TcpRelay {
     Start-Sleep -Milliseconds 200
 
     $proc = Start-Process -FilePath $NodePath `
-        -ArgumentList $ScriptPath, "--listen-port=$Port", "--target-host=$wslIp", "--target-port=$Port" `
+        -ArgumentList (ConvertTo-QuotedArgument $ScriptPath), "--listen-port=$Port", "--target-host=$wslIp", "--target-port=$Port" `
         -RedirectStandardError $logFile `
         -WindowStyle Hidden `
         -PassThru
@@ -212,11 +244,15 @@ if ($mirrored) {
 # `bash -c "for f in ...; do cp ... `$f ...; done"` looks right but the loop
 # variable does not survive wsl.exe argument passing, so the copy silently
 # no-ops and the stale file keeps serving.
-$repoWslPath = '/mnt/z/Users/Heiner/Documents/PCSetup/cloudflared'
-foreach ($proxy in 'dashboard.js', 'git-proxy.js', 'ttyd-proxy.js') {
-    wsl -d $distro --user root -- cp -f "$repoWslPath/$proxy" "/usr/local/bin/$proxy" 2>$null
+if ($repoCfDir) {
+    $repoWslPath = ConvertTo-WslPath -Path $repoCfDir
+    foreach ($proxy in 'dashboard.js', 'git-proxy.js', 'ttyd-proxy.js') {
+        wsl -d $distro --user root -- cp -f "$repoWslPath/$proxy" "/usr/local/bin/$proxy" 2>$null
+    }
+    Write-Log "WSL proxies: redeployed from repo ($repoWslPath)"
+} else {
+    Write-Log "WSL proxies: repo not found - keeping the deployed copies"
 }
-Write-Log "WSL proxies: redeployed from repo"
 
 wsl -d $distro --user root -- bash -c "systemctl start code-server@$codeUser ttyd-persistent ttyd-fresh ttyd-proxy dashboard ungit git-proxy 2>/dev/null || true" | Out-Null
 wsl -d $distro --user root -- bash -c "systemctl restart ttyd-proxy dashboard git-proxy 2>/dev/null || true" | Out-Null
@@ -245,8 +281,12 @@ if ($mirrored) {
     Stop-ListenerOnPort -Port 2222
     Start-Sleep -Milliseconds 300
 
+    # Checked here, before the first relay: this check used to sit in step 5, after the relays had
+    # already been started with an empty -FilePath.
+    if (-not $nodeExe) { Fail "node.exe not found. Node.js is installed by 0-init-prereqs.bat." }
+
     $sshProxyProc = Start-Process -FilePath $nodeExe `
-        -ArgumentList $sshProxyScript, "--target=${wslIp}:22" `
+        -ArgumentList (ConvertTo-QuotedArgument $sshProxyScript), "--target=${wslIp}:22" `
         -RedirectStandardError $sshProxyLog `
         -WindowStyle Hidden `
         -PassThru
@@ -284,8 +324,7 @@ Write-Log "SSHwifty: started -> 127.0.0.1:7682"
 # this script next restarted the proxy. Re-copy on every run.
 # NOTE: this script itself runs from a COPY at Documents\Cloudflare, so
 # $PSScriptRoot is NOT the repo - the repo path has to be explicit.
-$repoCfDir = 'Z:\Users\Heiner\Documents\PCSetup\cloudflared'
-if (Test-Path $repoCfDir) {
+if ($repoCfDir) {
     foreach ($asset in 'console-proxy.js', 'console-launcher.js',
                        'console-pwa-manifest.webmanifest', 'console-pwa-sw.js',
                        'console-pwa-icon-192.png', 'console-pwa-icon-512.png',
@@ -295,7 +334,7 @@ if (Test-Path $repoCfDir) {
     }
     Write-Log "Launcher assets: redeployed from repo"
 } else {
-    Write-Log "Launcher assets: repo not reachable at $repoCfDir - keeping deployed copies"
+    Write-Log "Launcher assets: repo not found - keeping deployed copies"
 }
 
 if (-not (Test-Path $proxyScript)) { Fail "Proxy script not found: $proxyScript`nRun setup-console-windows.ps1 first." }
@@ -310,10 +349,10 @@ if (Test-Path $proxyPidFile) {
 Stop-ListenerOnPort -Port 7681
 Start-Sleep -Milliseconds 300
 
-if (-not $nodeExe) { Fail "node.exe not found. Run 3-setup-node.bat first." }
+if (-not $nodeExe) { Fail "node.exe not found. Node.js is installed by 0-init-prereqs.bat." }
 
 $proxyProc = Start-Process -FilePath $nodeExe `
-    -ArgumentList $proxyScript `
+    -ArgumentList (ConvertTo-QuotedArgument $proxyScript) `
     -RedirectStandardError $proxyLog `
     -WindowStyle Hidden `
     -PassThru
@@ -341,7 +380,7 @@ if (Test-Path $chatProxyScript) {
     Start-Sleep -Milliseconds 300
 
     $chatProxyProc = Start-Process -FilePath $nodeExe `
-        -ArgumentList $chatProxyScript `
+        -ArgumentList (ConvertTo-QuotedArgument $chatProxyScript) `
         -RedirectStandardError $chatProxyLog `
         -WindowStyle Hidden `
         -PassThru
@@ -378,8 +417,9 @@ Get-Process cloudflared -ErrorAction SilentlyContinue | ForEach-Object {
 Start-Sleep -Milliseconds 500
 
 $supProc = Start-Process -FilePath 'powershell.exe' `
-    -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $cfSupervisor,
-        '-ConfigPath', $devConfigPath, '-CfLog', $cfLog, '-LogPath', $cfSupervisorLog, '-CfPidFile', $cfPidFile, '-Label', 'dev-console' `
+    -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (ConvertTo-QuotedArgument $cfSupervisor),
+        '-ConfigPath', (ConvertTo-QuotedArgument $devConfigPath), '-CfLog', (ConvertTo-QuotedArgument $cfLog), '-LogPath', (ConvertTo-QuotedArgument $cfSupervisorLog),
+        '-CfPidFile', (ConvertTo-QuotedArgument $cfPidFile), '-Label', 'dev-console' `
     -WindowStyle Hidden `
     -PassThru
 $supProc.Id | Out-File -FilePath $cfSupervisorPidFile -Encoding utf8
@@ -391,7 +431,9 @@ Write-Log "  supervisor log:  $cfSupervisorLog"
 Start-Sleep -Seconds 5
 
 $sshwiftyOk = [bool](Get-Process -Name "sshwifty_windows_amd64" -ErrorAction SilentlyContinue)
-$proxyOk    = (Test-Path $proxyPidFile)
+# Alive, not merely "a pid file exists": a proxy that died at once (port taken, syntax error in a
+# fresh copy) used to be reported as running.
+$proxyOk    = ($proxyProc -and -not $proxyProc.HasExited -and [bool](Get-NetTCPConnection -State Listen -LocalPort 7681 -ErrorAction SilentlyContinue))
 # Tunnel is "ok" when the supervisor is alive. If the edge is up (interactive run)
 # cloudflared is already connected; at boot it connects as soon as the net is ready.
 $tunnelOk   = (Test-Path $cfSupervisorPidFile) -and [bool](Get-Process -Id ([int](Get-Content $cfSupervisorPidFile -ErrorAction SilentlyContinue).Trim()) -ErrorAction SilentlyContinue)

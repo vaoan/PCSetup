@@ -6,6 +6,15 @@
 # Para detenerlo: crear el archivo DETENER en Resultados\
 param([int]$Min = 10, [int]$MinFinal = 20, [switch]$Prueba, [switch]$Cuatro, [switch]$SoloCPU, [switch]$SoloGPU,
       [switch]$Una, [int]$P = 4000, [int]$E = 3000, [int]$G = 0)
+# Administrador: powercfg en todos los planes y nvidia-smi -lgc/-rgc lo necesitan. Va despues de
+# param() (debe ser la primera instruccion) y reenvia los parametros a la copia elevada.
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  $reenvio = foreach ($k in $PSBoundParameters.Keys) {
+    $v = $PSBoundParameters[$k]
+    if ($v -is [switch]) { if ($v) { "-$k" } } else { "-$k `"$v`"" }
+  }
+  Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($reenvio -join ' ')"; exit
+}
 $ErrorActionPreference = 'Continue'
 $FPS_PRUEBA = 100; $FPS_JUEGO = 90
 $CPU_FIJA = @(4400,3400)
@@ -20,6 +29,12 @@ function Log($t) { $l = "$(Get-Date -Format 'HH:mm:ss')  $t"; Write-Host $l; $l 
 $lhm = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "LibreHardwareMonitor*" | Select-Object -First 1 -ExpandProperty FullName
 $p95 = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter "mersenne.prime95*" | Select-Object -First 1 -ExpandProperty FullName
 $fm  = "C:\Program Files\Geeks3D\FurMark2_x64\furmark.exe"
+# Sin esta comprobacion, con Prime95 ausente "$p95\prime.txt" era "\prime.txt" (raiz de la unidad
+# actual) y Get-ChildItem $null listaba la carpeta actual en vez de las DLL de LibreHardwareMonitor.
+if (-not $lhm -or -not $p95 -or -not (Test-Path $fm)) {
+  Remove-Item $lock -ErrorAction SilentlyContinue
+  Write-Host "Faltan herramientas (LibreHardwareMonitor / Prime95 / FurMark 2)." -ForegroundColor Red; exit 1
+}
 Get-ChildItem $lhm -Filter *.dll | ForEach-Object { try { [void][Reflection.Assembly]::LoadFrom($_.FullName) } catch {} }
 $acer = Get-CimInstance -Namespace root\wmi -ClassName AcerGamingFunction -ErrorAction SilentlyContinue
 function Get-Rpm($x) { try { $o = [uint64](Invoke-CimMethod -InputObject $acer -MethodName GetGamingSysInfo -Arguments @{gmInput=[uint32]$x}).gmOutput; [int](($o -shr 8) -band 0xFFFF) } catch { 0 } }
@@ -58,6 +73,9 @@ TortureTime=3
 TortureThreads=$([Environment]::ProcessorCount)
 "@ | Set-Content "$p95\prime.txt" -Encoding ascii
 $localTxt = "$p95\local.txt"; $localBak = "$p95\local.txt.bak_barrido"
+# Respaldo de la configuracion propia de Prime95: el finally de abajo la restaura desde aqui y, si no
+# hay respaldo, BORRA local.txt. Sin esta copia el local.txt del usuario se perdia en cada barrido.
+if ((Test-Path $localTxt) -and -not (Test-Path $localBak)) { Copy-Item $localTxt $localBak -Force }
 
 function Run-Test($id, $cpuP, $cpuE, $gpu, $min) {
   Set-Cpu $cpuP $cpuE | Out-Null; Set-Gpu $gpu | Out-Null

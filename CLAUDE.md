@@ -129,7 +129,7 @@ installed or configured really ended up right, so later files can trust it. Conc
 
   | Thing | Owner |
   |---|---|
-  | winget (App Installer), Git, gh (MSI), 7-Zip (MSI, also Scoop's extractor), Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, the machine PATH order, Python, VC++ (Microsoft's installers), .NET 8/9 runtimes, Java, Node.js LTS + the machine npm prefix `C:\ProgramData\npm`, WSL + Ubuntu + `.wslconfig`, power settings + the 90 % CPU cap, the ACL of `C:\ProgramData\PCSetup` | step 0 |
+  | winget (App Installer), Git, gh (MSI), 7-Zip (MSI, also Scoop's extractor), Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, the machine PATH order, Python, VC++ (Microsoft's installers), .NET 8/9 runtimes, Java, nvm-windows 2.x + Node.js (per user) + the machine npm prefix `C:\ProgramData\npm`, WSL + Ubuntu + `.wslconfig`, power settings + the 90 % CPU cap, the ACL of `C:\ProgramData\PCSetup` | step 0 |
   | ownership of every drive except Windows' | 0.1 |
   | cloudflared (winget MSI), the GUI apps, Docker Desktop | 2 |
   | the npm CLIs (codex, copilot, pnpm) | 3 |
@@ -140,8 +140,9 @@ installed or configured really ended up right, so later files can trust it. Conc
   | the ACL of `C:\PCSetup-logs` | `sources\start-log.ps1` (and its inline copy in `remote-call.ps1`) |
   | fetching the repo and running `run-all.bat` | `remote-call.ps1`, with no CI install path |
 
-  Chocolatey and nvm belong to nobody: neither is installed or used since 2026-12-01, and step 0
-  retires both when an older run left them (see `0-init-prereqs.bat`).
+  Chocolatey belongs to nobody: it is neither installed nor used since 2026-12-01, and step 0
+  retires it when an older run left it (see `0-init-prereqs.bat`). Node comes from nvm again since
+  2026-12-02 (see the nvm notes under step 0).
 - **A failure is anything not in the state the script promised.** A yellow "skipping" that leaves
   something uninstalled is a failure that names the way out. The few deliberate exceptions are:
   - a pending reboot;
@@ -159,7 +160,8 @@ installed or configured really ended up right, so later files can trust it. Conc
   because uninstalling it deletes the app's data. The per-user exceptions are the apps with no
   machine installer at all: Telegram, 2FAGuard (only a portable zip), Spotify (Store),
   Prism Launcher, XIVLauncher, FFLogs, Re:MakePlace and the Unlock PDF shortcuts (the jar lives
-  in the private Documents). Each one is named where it is installed.
+  in the private Documents). Each one is named where it is installed. **Node.js is one too since
+  2026-12-02**: it comes from nvm-windows 2.x, whose free build installs only per user (see step 0).
 - **No UAC prompt once the run has started (2026-12-01, the owner's rule).** The run elevates
   once, at the start; every install and uninstall after that uses those rights. Never drop to an
   unelevated process to install or remove something: the first version of the per-user migration
@@ -483,6 +485,34 @@ To add a new secret:
 
 ## Testing
 
+**Every folder has its own Pester file (2026-12-02, the owner's "tests de todo" audit):**
+
+| File | Covers |
+|---|---|
+| `tests\setup.tests.ps1` | cross-cutting setup contracts (the first and largest suite) |
+| `tests\root-scripts.tests.ps1` | every top-level `.bat`/`.ps1`: structure, generated scripts parsed under 5.1 and compared line by line with their echo lines, launchers on stub sources |
+| `tests\sources.tests.ps1` | every `sources\*.ps1`: parses under 5.1, safe to dot-source, unit tests of the helpers |
+| `tests\cloudflared.tests.ps1` | every file in `cloudflared\`: 5.1 parse, `node --check`, `bash -n`, helpers with the Cloudflare API mocked |
+| `tests\optional.tests.ps1` | `optional\` and `uninstall\` |
+| `tests\gpu-fixes.tests.ps1` | `GPU Fixes\` (structure and pure logic only; the scripts change clocks and drivers) |
+| `tests\spotify-discord.tests.ps1` | `spotify-discord\`, plus `node --test` in `spotify-discord\tests\` |
+
+Every bug fixed in that audit has a test that was run against the old code and failed there.
+The rules for writing these tests:
+- **No test may change the machine or a live service.** Tests run generated scripts with
+  `PCSETUP_GENERATE_ONLY=1`, pure functions extracted by AST, and temp folders. The one test that
+  writes to Cloudflare Access ("public installable endpoints pass full verifier": it opens the six
+  apps for the route check, then restores the gate) runs only with `PCSETUP_TEST_LIVE_ACCESS=1`.
+  `verify-console.ps1` runs that same leg, so it is not read-only either.
+- **Proving a test fails "on the old code" must not run the old script.** An old `.bat` may not
+  have the `PCSETUP_GENERATE_ONLY` hook yet, and then it does its real work. In the audit, the
+  old `uninstall\context-menu-*.bat` ran under an elevated session and removed scripts 7 and 9's
+  context-menu entries; they were restored by re-running 7 and 9. Check the old text, or run the
+  old copy only where the hook already existed.
+- **Never name a variable `$p` in a script that calls `Invoke-Pester` in-process.** Pester 6
+  overwrites it. In the audit, a restore loop that used `$p` wrote a repo file over Pester's own
+  `Pester.ScriptScope.ps1`, which then had to be reinstalled from the Gallery.
+
 ### Flow 1 — Windows setup (Docker)
 
 Runs the full install inside a Windows Server Core container and verifies all packages with Pester. Requires Docker Desktop in Windows containers mode.
@@ -530,12 +560,13 @@ them:
 | `99-remove-windows-ai.bat` | no Copilot/Recall to remove |
 
 Scripts **0, 0.1, 1, 3, 4, 7, 8 and 9 run for real**, and `container.tests.ps1` asserts their
-effects (Node in Program Files, the machine npm prefix and the CLIs in it, both execution policy
-scopes, long paths, no Chocolatey or nvm) rather than merely that the files exist. Step 0.1 finds
+effects (Node through nvm, the machine npm prefix and the CLIs in it, both execution policy
+scopes, long paths, no Chocolatey, no Node MSI) rather than merely that the files exist. Step 0.1 finds
 no drive but C: there, and script 8 treats a missing Steam as expected only under `PCSETUP_CI`.
 Without winget, step 0 takes its fallbacks, each first-party and verified: signature-checked
-MinGit, then Scoop's Git; the nodejs.org MSI checked against `SHASUMS256.txt`; Microsoft's
-`vc_redist` permalinks checked by signature. Outside CI the same fallbacks are recorded failures.
+MinGit, then Scoop's Git; Microsoft's
+`vc_redist` permalinks checked by signature. Outside CI the same fallbacks are recorded failures. Node needs no fallback: nvm's own signed setup
+comes from GitHub, not winget.
 
 > **The CI branch used to `return` before running anything.** `remote-call.ps1` had
 > `if ($env:PCSETUP_CI -eq '1') { ...bootstrap... } else { run-all.bat }` — so in the container it
@@ -604,7 +635,7 @@ packages, Defender, and WSL. `PCSETUP_CI` is deliberately **not** set in the gue
   — no guest IP, firewall rule or WinRM setup, and it works before the network is up.
 - The install itself is `irm i.ffxiv.be | iex`, i.e. the documented fresh-machine path. **It pulls
   the branch from GitHub, so unpushed local commits are not what gets tested.**
-- The result table reads the installed paths (Git, gh, 7-Zip, Node in Program Files), the machine
+- The result table reads the installed paths (Git, gh, 7-Zip, Node under the User `NVM_HOME`), the machine
   `NPM_CONFIG_PREFIX`, both execution policy scopes and step 0.1's `status.json` state; there is no
   `choco` row any more.
 
@@ -672,9 +703,9 @@ later script assumes, every piece for all accounts and verified by running it (`
 `git`, `gh`, `7z`, `python`, `java`, `node`, `npm`): **winget** (made to run), **Git** (installer,
 before anything needs it), Scoop + buckets, **gh** and **7-Zip** (MSIs), Python and Temurin JDK
 17/8 (installers), the **VC++** runtimes (Microsoft's installers), **.NET 8/9** desktop runtimes,
-**Node.js LTS** + the machine npm prefix, the 90 % CPU cap, and the WSL2 prerequisites with the
-`.wslconfig` memory cap. **No Chocolatey and no nvm** since 2026-12-01: both are retired when an
-older run left them (`Remove-UnusedChocolatey` removes a Chocolatey that holds no package but
+**nvm-windows + Node.js** (per user) + the machine npm prefix, the 90 % CPU cap, and the WSL2
+prerequisites with the `.wslconfig` memory cap. **No Chocolatey** since 2026-12-01: it is retired
+when an older run left it (`Remove-UnusedChocolatey` removes a Chocolatey that holds no package but
 itself - folder, PATH entry, `Chocolatey*` variables - and names the packages of one that still
 holds some instead of orphaning them). Done on this PC 2026-12-01.
 
@@ -730,25 +761,55 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 >   keeps an env-var target and expands it at launch; checked).
 > - **Python 3.15 is a pinned line.** winget upgrades within 3.15; 3.16 is a new package id.
 >   The Scoop Python had only `pip` installed and no venv on this PC pointed at it.
-> - **Node.js LTS is `OpenJS.NodeJS.LTS` in machine scope** (Program Files\nodejs; it replaced
->   Scoop's nvm, whose v2 shims needed a workaround in every script that called npm and broke npm
->   entirely on Server Core). Without winget, or when it does not verify, the nodejs.org MSI is
->   used, checked against that release's `SHASUMS256.txt`. Upgrades within LTS come from winget
->   (`update-all.bat`).
+> - **Node.js comes from nvm-windows 2.x, per user, in link mode (2026-12-02, the owner's call:
+>   "debe venir de nvm").** From 2026-12-01 to 12-02 it was the `OpenJS.NodeJS.LTS` MSI in Program
+>   Files. Why per user: the free ("Community") 2.x build installs only into
+>   `%LOCALAPPDATA%\Author Software\nvm`; its release notes send machine-wide installs to the paid
+>   "Certified Builds". 1.2.2, the last release with a machine root (`C:\ProgramData\nvm`) and a
+>   symlink (`C:\nvm4w\nodejs`), has had no release since January 2025, so it was not used.
+>   - **Install:** `Install-NvmDirect` takes the latest stable release's `nvm-<version>-<arch>-setup.exe`.
+>     1.x's `nvm-setup.exe` asset no longer exists. The setup must be signed by Author Software Inc.,
+>     and it runs `/VERYSILENT` with no `/DIR`. Started elevated, it still installs for this account,
+>     and it writes the User `NVM_HOME` and two User PATH entries: the nvm folder and its `.nodejs`.
+>     `Set-NvmUserEnvironment` checks all three on every run.
+>   - **Link mode:** `<nvm>\.nodejs` is a junction to `.link\nodejs`, which is a junction to
+>     `installs\v<version>`. So the real `node.exe` and `npm.cmd` are on PATH. Shim mode
+>     (`.shim\*.exe`, Zig shims) is what broke npm under Scoop's nvm 2.0 (see the history note
+>     below). If the junction is missing, `nvm use link` is run.
+>   - **Version:** the version the PC already had becomes the default: nvm's own, else the old
+>     MSI's, else the 1.x draft's. A fresh machine gets `lts`. Verified by running node and npm
+>     from `.nodejs` and by `nvm default`.
+>   - **Consequences:**
+>     - Another account has no Node until it runs nvm's setup itself, so the CLIs in
+>       `C:\ProgramData\npm` do not run for it.
+>     - `update-all.bat` no longer upgrades Node: winget does not own it. `nvm upgrade` updates nvm
+>       itself; a newer Node is `nvm install <version>` + `nvm use <version>`.
+>     - Console scripts (`start-console.ps1`, `console-health.ps1`, whose S4U task may not see the
+>       User PATH) fall back to `<User NVM_HOME>\.nodejs\node.exe`.
 > - **npm's global prefix is `C:\ProgramData\npm` for every account.** By default `npm -g` goes to
 >   `%APPDATA%\npm` of whoever runs it, so the CLIs script 3 installed elevated existed for one
 >   account only. `Set-NpmGlobalPrefix` sets machine `NPM_CONFIG_PREFIX` (env beats every npmrc but
 >   the command line; a different per-user value is removed), gives the folder Administrators +
 >   SYSTEM full control and Users read/execute only (a CLI on everyone's PATH must not be writable
->   by any of them), puts it on the machine PATH right after `Program Files\nodejs`, and verifies
->   with `npm config get prefix`.
-> - **nvm is retired after Node verified** (`Remove-NvmLeftovers`): `scoop uninstall nvm`, its
->   `scoop\persist\nvm` folder (old Node versions and the npm globals installed into them), the
->   PATH entries into nvm and `%APPDATA%\npm`, and `NVM_HOME`/`NVM_SYMLINK`. Order: install, then
->   prefix, then retire, so a failed install never leaves the machine with no Node. If a `node.exe`
->   from the persist folder still runs (the console relays started by `console-health.ps1`), the
->   folder is kept with a note: killing live services is not step 0's call. Restart them
->   (`cloudflared\start-console.bat`) and rerun step 0.
+>   by any of them), puts it on the machine PATH, and verifies with `npm config get prefix`.
+> - **The older Node layouts are retired after nvm's Node verified.** The order is install, then
+>   prefix, then retire, so a failed install never leaves the machine with no Node.
+>   - `Remove-NodeMsi`: the `OpenJS.NodeJS.LTS` MSI. If its folder is already gone but it is still
+>     registered (this PC, 2026-12-02), it is removed with `msiexec /x`.
+>   - `Remove-NvmLeftovers`:
+>     - Scoop's `nvm` and its `scoop\persist\nvm`.
+>     - The machine-wide 1.x draft: `C:\ProgramData\nvm`, `C:\nvm4w\nodejs`, the machine
+>       `NVM_HOME`/`NVM_SYMLINK`, and their PATH entries, literal or `%NVM_...%`. The `%NVM_...%`
+>       entries are matched as written, because expanded they would name the per-user nvm that
+>       stays.
+>     - PATH entries into `%APPDATA%\npm`.
+>     - HKCU "Node.js ... via nvm-windows" uninstall entries whose folder is gone.
+>     - Scoop's nvm uninstaller deletes `NVM_HOME` whatever it points at, so the user environment
+>       is re-asserted at the end.
+>   - A folder that a running `node.exe` still uses (console relays, Claude Code's MCP servers) is
+>     kept with a note, because killing live services is not step 0's call. Restart them and rerun
+>     step 0. Removing it by hand as a non-admin fails with "access denied": that is the folder's
+>     admins-only ACL, not a lock.
 > - **The machine PATH is repaired every run** (`Repair-ScoopMachinePath`). The user's own
 >   `%USERPROFILE%\scoop\shims` had been put on the MACHINE PATH, first, ahead of `system32`, so every
 >   account resolved tools from one profile and could shadow Windows' own executables. It is
@@ -777,9 +838,7 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 >   verified by calling the real function under 5.1 (winget downloaded and ran the installer).
 > - Git, Python and Java were migrated on this PC 2026-12-01 by running step 0 twice: a fresh shell
 >   resolves `git`, `python`, `py` and `java` (8) to Program Files; Unlock PDF's shortcuts were
->   repointed. gh, 7-Zip, VC++, Node and the nvm retirement were added the same day and take
->   effect on the next step 0 run (the machine is mid-migration: nvm and the per-user Scoop
->   copies are still there until then).
+>   repointed. gh, 7-Zip and VC++ were added the same day and take effect on the next step 0 run.
 > - Like the rest of step 0 since then, a failed install is recorded in `$script:Failures`
 >   and the script goes on (no `throw`); without Scoop the fallback is skipped and that is the failure.
 
@@ -884,14 +943,15 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 > (`wsl -l -q`) stay silent. Redirected output (CI) gets a plain line only when the whole
 > percentage changes or every 30 s.
 >
-> **(History) nvm 2.0 is why Node moved to its installer.** The scoop `main` bucket moved `nvm` to
+> **(History) nvm 2.0's shim mode is why Node moved to its installer on 2026-12-01, and why it is
+> back on nvm in link mode, not shim mode, since 2026-12-02.** The scoop `main` bucket moved `nvm` to
 > 2.0.0 in September 2026. v2 runs in *shim mode*: Zig-built `node.exe`/`npm.exe`/`pnpm.exe` shims
 > in `scoop\persist\nvm\.nodejs` on PATH, the real `npm.cmd` in a version folder that is not, and
 > `npm prefix -g` = that version folder, so `npm install -g` put the CLIs where no new terminal
 > could see them. Every caller needed a workaround (`npm`, never `npm.cmd`; script 3 prepending the
 > prefix to the User PATH), and on Server Core nvm could not sign its scripts, so npm did not run
-> at all. With `OpenJS.NodeJS.LTS` and the machine prefix none of that is left; `npm` (not
-> `npm.cmd`) stays the rule in every call site anyway.
+> at all. With link mode and the machine prefix none of that is left; `npm` (not `npm.cmd`)
+> stays the rule in every call site anyway.
 >
 > **Delivery Optimization is switched to HTTP-only (policy `DODownloadMode=0`) before the first
 > download.** Every store-backed download here goes through DO — the Ubuntu distro from
@@ -1048,7 +1108,7 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 
 > **Bootstrap PATH entries are appended last, never prepended.** An installed `git` has to win
 > over the portable copy. `Refresh-SetupEnvironment` rebuilds `$env:Path` from scratch on every
-> call (machine PATH, then user PATH, then a few known folders such as `Program Files\nodejs` and
+> call (machine PATH, then user PATH, then a few known folders such as nvm's folder, its `.nodejs` and
 > `C:\ProgramData\npm` that a fresh install has not broadcast yet), so it re-appends
 > `$script:BootstrapPaths` at the end — drop that and the fallback disappears from PATH mid-run,
 > taking `scoop bucket add` with it.
@@ -1389,7 +1449,7 @@ Also deploys `%USERPROFILE%\.wezterm.lua` (GPU-accelerated config with Catppucci
 > twice, and fails if the prompt takes 3 s.
 
 ### 3-setup-node.bat
-Installs the npm-based CLI tools for every account. **Node.js LTS, npm and the machine npm prefix
+Installs the npm-based CLI tools for every account. **Node.js (nvm, per user), npm and the machine npm prefix
 `C:\ProgramData\npm` belong to `0-init-prereqs.bat`**, not here: this script checks that `node` and
 `npm` run, that `npm config get prefix` is `C:\ProgramData\npm` and that the prefix is on the
 machine PATH, and exits 1 with a pointer to step 0 otherwise. Each package is retried up to 4
@@ -1422,11 +1482,12 @@ installed or reported as a failure; no call site can quietly opt a package out.
 > the script still exited 0. Only a *standalone* digit triggers this — the neighbouring
 > `-bor 3072>>"%SCRIPT%"` is fine because `2` is preceded by `7`, not a space.
 
-> **(History) The nvm 2.x fallback is gone with nvm (2026-12-01).** On Server Core nvm 2.x could not
-> verify the scripts it signs (`unable to read delegated script identity`), so every npm call failed
-> and script 3 ran `npm-cli.js` through the real `node.exe` (`Get-NvmVersionDir`) and prepended
-> nvm's version folder to the User PATH. With Node from its MSI in Program Files and the machine
-> prefix on the machine PATH, none of that is needed, in the container or on a desktop.
+> **(History) The nvm 2.x shim fallback is gone (2026-12-01).** On Server Core nvm 2.x in shim mode
+> could not verify the scripts it signs (`unable to read delegated script identity`), so every npm
+> call failed and script 3 ran `npm-cli.js` through the real `node.exe` (`Get-NvmVersionDir`) and
+> prepended nvm's version folder to the User PATH. Node is back on nvm since 2026-12-02 but in
+> **link mode** (real `node.exe`/`npm.cmd` on the User PATH) with the machine prefix, so none of
+> that is needed. If the container ever shows the shim error again, check `nvm env` says `link`.
 >
 > **Script 3 no longer needs `gh` at all**, now that the extension step is gone — it only reports
 > that `gh copilot` is built in. Nothing here depends on `gh auth login` having been run.
@@ -2352,7 +2413,7 @@ no-verification shape:
 
 | File | Purpose |
 |---|---|
-| `optional/shallow-clone-ffxiv-profiles.bat` | Old single-repo clone of `vaoan/Profiles`; it EMPTIES the destination first - use `restore-ffxiv-profiles.bat` |
+| `optional/shallow-clone-ffxiv-profiles.bat` | Kept as a shortcut to `restore-ffxiv-profiles.bat -Only Profiles` (2026-12-02). It used to empty the destination before cloning, with no backup; the restore never deletes |
 
 ### optional/restore-ffxiv-profiles.bat (FFXIV after a format)
 **Optional, run by hand. It is not part of `run-all.bat`.** Until 2026-11-30 it was also step 12

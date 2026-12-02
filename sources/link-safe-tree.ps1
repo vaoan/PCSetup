@@ -22,7 +22,8 @@ if ($MyInvocation.InvocationName -ne '.' -and -not ([Security.Principal.WindowsP
 # direct children of dir). It is also called on a folder that cannot be listed, before listing it
 # again (taking ownership is what makes it listable). -Subtree gets a link-free folder to treat
 # recursively. Paths are plain (no \\?\ prefix); the walk itself uses \\?\ so long paths work.
-# Returns @{ Folders; Links; Skipped; Unlistable } (the unlistable paths, at most 200).
+# Returns @{ Folders; Links; Skipped; Unlistable; RootIsLink } (the unlistable paths, at most 200;
+# RootIsLink = the root itself is a junction/symlink, so nothing was done).
 
 function Invoke-LinkSafeTree {
     param(
@@ -39,8 +40,16 @@ function Invoke-LinkSafeTree {
     $r = $Root.TrimEnd('\')
     if ($r -match '^[A-Za-z]:$') { $r += '\' }
     if (-not $r.StartsWith('\\?\')) { $r = '\\?\' + $r }
-    $null = Invoke-LinkSafeNode ([IO.DirectoryInfo]$r) $true
-    return @{ Folders = $script:lstState.Folders; Links = $script:lstState.Links; Skipped = $script:lstState.Skipped; Unlistable = @($script:lstState.Unlistable) }
+    $rootInfo = [IO.DirectoryInfo]$r
+    # The root itself may be a junction or a symbolic link (right-click > Take Ownership on one):
+    # listing it lists its TARGET, so the walk would take a junction to C:\Windows as if it were
+    # the tree. A link root is counted and left alone; nothing is called on it or below it.
+    if ($rootInfo.Exists -and (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -and -not ($r -match '^\\\\\?\\[A-Za-z]:\\$')) {
+        $script:lstState.Links++
+        return @{ Folders = 0; Links = 1; Skipped = 0; Unlistable = @(); RootIsLink = $true }
+    }
+    $null = Invoke-LinkSafeNode $rootInfo $true
+    return @{ Folders = $script:lstState.Folders; Links = $script:lstState.Links; Skipped = $script:lstState.Skipped; Unlistable = @($script:lstState.Unlistable); RootIsLink = $false }
 }
 
 function ConvertTo-PlainPath([string]$Path) {

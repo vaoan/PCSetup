@@ -57,35 +57,8 @@ $script:cloudflareAccountApiToken = Read-Secret 'CLOUDFLARE_ACCOUNT_API_TOKEN'
 if (-not $script:cloudflareAccountApiToken -or $script:cloudflareAccountApiToken -eq 'replace_me') {
     Fail "CLOUDFLARE_ACCOUNT_API_TOKEN is missing or placeholder in .secrets."
 }
-function Invoke-CloudflareApi {
-    param(
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('GET','POST','PUT','PATCH','DELETE')]
-        [string]$Method,
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-        [object]$Body = $null
-    )
-
-    $headers = @{ Authorization = "Bearer $script:cloudflareAccountApiToken" }
-    $params = @{
-        Uri     = "https://api.cloudflare.com/client/v4$Path"
-        Headers = $headers
-        Method  = $Method
-    }
-    if ($null -ne $Body) {
-        $params.Body = ($Body | ConvertTo-Json -Depth 12 -Compress)
-        $params.ContentType = 'application/json'
-    }
-
-    $response = Invoke-RestMethod @params
-    if ($null -eq $response.success -or -not $response.success) {
-        $errors = if ($response.errors) { ($response.errors | ConvertTo-Json -Depth 8 -Compress) } else { 'unknown error' }
-        Fail "Cloudflare API $Method $Path failed: $errors"
-    }
-    return $response.result
-}
-
+# Invoke-CloudflareApi comes from shared-cloudflare-auth.ps1 (retries the flaky API). A local copy
+# used to sit here and was silently replaced by the dot-source below.
 . (Join-Path $PSScriptRoot 'shared-cloudflare-auth.ps1')
 
 # -- 1. Create directories ----------------------------------------------------
@@ -126,6 +99,10 @@ function Get-PresetKeyReference {
 function Get-WslHostFingerprint {
     param([string]$DistroName)
 
+    # Continue, not Stop, around wsl: under Stop, Windows PowerShell 5.1 turns ANY stderr line of a
+    # redirected native command into a terminating error - `2>$null` included - so a WSL warning on
+    # stderr killed the whole setup here instead of being ignored.
+    $ErrorActionPreference = 'Continue'
     $fingerprintLine = & wsl -d $DistroName --user root -- bash -lc "ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub 2>/dev/null | head -n 1" 2>$null | Select-Object -First 1
     if (-not $fingerprintLine) {
         Fail "Could not read WSL SSH host fingerprint."
@@ -172,7 +149,7 @@ function Set-OrAddPreset {
     }
 }
 
-$wslIp = (& wsl -d $distro --user root -- bash -lc "hostname -I | cut -d ' ' -f1" 2>$null | Out-String).Trim()
+$wslIp = (& wsl -d $distro --user root -- bash -lc "hostname -I 2>/dev/null | cut -d ' ' -f1" | Out-String).Trim()
 if (-not $wslIp) {
     Write-Log "Could not resolve WSL IP during setup."
     $wslSshHost = '127.0.0.1:2222'

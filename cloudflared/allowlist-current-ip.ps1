@@ -18,7 +18,7 @@ param(
 # Auto-elevate to Administrator
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -AccountId `"$AccountId`""
-    if ($IpCidr) { $argList += " -IpCidr $($IpCidr -join ',')" }
+    if ($IpCidr) { $argList += " -IpCidr `"$($IpCidr -join ',')`"" }
     if ($DryRun) { $argList += ' -DryRun' }
     Start-Process PowerShell -ArgumentList $argList -Verb RunAs
     exit
@@ -37,8 +37,10 @@ function Write-Log {
 
 New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.cloudflared\reports') -Force | Out-Null
 
-$currentIpCidrs = if ($IpCidr) {
-    @($IpCidr | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+# -IpCidr "a,b" arrives as ONE string through the elevation relaunch (-File); split it.
+$IpCidr = @(ConvertTo-FlatList -Value $IpCidr)
+$currentIpCidrs = if ($IpCidr.Count -gt 0) {
+    $IpCidr
 } else {
     @(Get-CloudflareCurrentPublicIpCidrs)
 }

@@ -412,3 +412,183 @@ Describe 'Spotify-Discord bridge: deployment truth' {
         [version]($version -replace '[^0-9.]', '') | Should -BeGreaterOrEqual ([version]'0.19.0')
     }
 }
+
+# --- every file in the folder: syntax, line endings, regressions of the 2026-12-02 audit ---
+$DiscoveryJs = @(Get-ChildItem -LiteralPath $DiscoveryBridge -Recurse -Filter '*.js' -File |
+    Where-Object { $_.FullName -notmatch '\\node_modules\\' } | ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } })
+$DiscoverySh = @(Get-ChildItem -LiteralPath (Join-Path $DiscoveryBridge 'cloud') -Filter '*.sh' -File |
+    ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } })
+$DiscoveryPs = @(Get-ChildItem -LiteralPath (Join-Path $DiscoveryBridge 'cloud') -Filter '*.ps1' -File |
+    ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } })
+
+BeforeAll {
+    # Git for Windows' bash (the one on PATH may be WSL's launcher, which needs a running distro).
+    $script:Bash = @(
+        (Join-Path $env:ProgramFiles 'Git\bin\bash.exe'),
+        (Join-Path $env:ProgramFiles 'Git\usr\bin\bash.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $script:Node = (Get-Command node -ErrorAction SilentlyContinue).Source
+
+    # Run a bash snippet (LF, from a temp file) with the given environment; returns stdout + exit code.
+    function Invoke-BashSnippet([string]$Code, [hashtable]$Env = @{}) {
+        $f = Join-Path $TestDrive "snippet-$([guid]::NewGuid().ToString('N')).sh"
+        [IO.File]::WriteAllText($f, ($Code -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+        $saved = @{}
+        foreach ($k in $Env.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $Env[$k]) }
+        try { $out = & $script:Bash $f.Replace('\', '/') 2>&1; return @{ Out = ($out -join "`n"); Code = $LASTEXITCODE } }
+        finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+    }
+}
+
+Describe 'Spotify-Discord bridge: JavaScript <Name>' -ForEach $DiscoveryJs {
+    It 'passes node --check' {
+        if (-not $script:Node) { Set-ItResult -Skipped -Because 'node is not installed'; return }
+        $out = & $script:Node --check $Path 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($out -join "`n")
+    }
+}
+
+Describe 'Spotify-Discord bridge: node unit tests' {
+    It 'spotify-discord/tests passes under node --test' {
+        if (-not $script:Node) { Set-ItResult -Skipped -Because 'node is not installed'; return }
+        $dir = Join-Path (Split-Path -Parent $PSScriptRoot) 'spotify-discord\tests'
+        $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.test.js' | ForEach-Object FullName)
+        $files.Count | Should -BeGreaterThan 0
+        $out = & $script:Node --test @files 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($out -join "`n")
+    }
+}
+
+Describe 'Spotify-Discord bridge: shell script <Name>' -ForEach $DiscoverySh {
+    It 'is LF only (it runs on the VPS)' {
+        [IO.File]::ReadAllText($Path) | Should -Not -Match "`r"
+    }
+    It 'passes bash -n' {
+        if (-not $script:Bash) { Set-ItResult -Skipped -Because 'Git for Windows bash is not installed'; return }
+        $out = & $script:Bash -n $Path.Replace('\', '/') 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($out -join "`n")
+    }
+}
+
+Describe 'Spotify-Discord bridge: PowerShell <Name>' -ForEach $DiscoveryPs {
+    It 'is ASCII or carries a UTF-8 BOM' {
+        $b = [IO.File]::ReadAllBytes($Path)
+        $bom = $b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF
+        ($bom -or @($b | Where-Object { $_ -gt 127 }).Count -eq 0) | Should -BeTrue
+    }
+    It 'parses under Windows PowerShell 5.1' {
+        $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $cmd = "`$t=`$null;`$e=`$null;[void][Management.Automation.Language.Parser]::ParseFile('$($Path.Replace("'", "''"))',[ref]`$t,[ref]`$e);@(`$e).Count"
+        $saved = $env:PSModulePath; $env:PSModulePath = ''
+        try { $n = & $ps51 -NoProfile -Command $cmd } finally { $env:PSModulePath = $saved }
+        "$n".Trim() | Should -Be '0'
+    }
+}
+
+Describe 'Spotify-Discord bridge: config files' {
+    BeforeAll { $script:Bridge = Join-Path (Split-Path -Parent $PSScriptRoot) 'spotify-discord' }
+
+    It 'config.yml writes the pipe the bot reads and keeps the API on 3678 with a fixed callback port' {
+        $c = Get-Content (Join-Path $script:Bridge 'config.yml') -Raw
+        $c | Should -Match '/tmp/spotify-discord\.fifo'
+        $c | Should -Match '3678'
+        $c | Should -Match 'callback_port:\s*8898'
+        (Get-Content (Join-Path $script:Bridge 'bot.js') -Raw) | Should -Match '/tmp/spotify-discord\.fifo'
+    }
+
+    It 'package.json is valid JSON whose dependencies cover every bare require()' {
+        $pkg = Get-Content (Join-Path $script:Bridge 'package.json') -Raw | ConvertFrom-Json
+        $deps = @($pkg.dependencies.PSObject.Properties.Name)
+        $builtins = 'fs', 'path', 'os', 'child_process', 'http', 'https', 'net', 'events', 'stream', 'crypto', 'util', 'url', 'readline', 'timers', 'zlib', 'dns'
+        foreach ($f in 'bot.js', 'dj.js', 'accounts.js', 'youtube.js') {
+            $t = Get-Content (Join-Path $script:Bridge $f) -Raw
+            foreach ($m in [regex]::Matches($t, "require\('([^'./][^']*)'\)")) {
+                $name = $m.Groups[1].Value -replace '^node:', ''
+                $root = if ($name.StartsWith('@')) { ($name -split '/')[0..1] -join '/' } else { ($name -split '/')[0] }
+                if ($builtins -contains $root) { continue }
+                $deps | Should -Contain $root -Because "$f requires '$name'"
+            }
+        }
+    }
+
+    It '.env.example documents every key setup-cloud.sh asks for' {
+        $envEx = Get-Content (Join-Path $script:Bridge '.env.example') -Raw
+        foreach ($k in 'DISCORD_BOT_TOKEN', 'DISCORD_GUILD_ID', 'SPOTIFY_FIFO') { $envEx | Should -Match "(?m)^#?\s*$k=" }
+        # Placeholders only, never a real token.
+        $envEx | Should -Not -Match '(?m)^DISCORD_BOT_TOKEN=[A-Za-z0-9_\-]{20,}\.'
+    }
+}
+
+Describe 'Spotify-Discord bridge: healer reads its logs without SIGPIPE false negatives (SD-020)' {
+    BeforeAll { $script:Healer = Join-Path (Split-Path -Parent $PSScriptRoot) 'spotify-discord\cloud\golibrespot-heal.sh' }
+
+    It 'has no `| grep -q` anywhere (pipefail turns its early exit into 141 = "not found")' {
+        $code = @(Get-Content $script:Healer | Where-Object { $_ -notmatch '^\s*#' })
+        @($code | Where-Object { $_ -match '\|\s*grep\s+-q' }) | Should -BeNullOrEmpty
+    }
+
+    It 'still runs set -o pipefail, which is why the rule matters' {
+        (Get-Content $script:Healer -Raw) | Should -Match 'set -uo pipefail'
+    }
+
+    It 'bash proves the trap: a pipe misses a match the here-string finds' {
+        if (-not $script:Bash) { Set-ItResult -Skipped -Because 'Git for Windows bash is not installed'; return }
+        $r = Invoke-BashSnippet @'
+set -uo pipefail
+LOGS="failed authenticating with login5: UNKNOWN_ERROR
+$(head -c 300000 /dev/zero | tr '\0' 'x')"
+if echo "$LOGS" | grep -qE 'failed authenticating with login5'; then echo pipe=found; else echo pipe=missed; fi
+if grep -qE 'failed authenticating with login5' <<<"$LOGS"; then echo here=found; else echo here=missed; fi
+'@
+        $r.Out | Should -Match 'pipe=missed'
+        $r.Out | Should -Match 'here=found'
+    }
+}
+
+Describe 'Spotify-Discord bridge: setup-cloud.sh never leaves a half-decoded secret (SD-021)' {
+    BeforeAll {
+        $setup = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'spotify-discord\cloud\setup-cloud.sh') -Raw
+        $script:StateBlock = [regex]::Match($setup, '(?ms)^if \[ -n "\$\{SPOTIFY_GO_LIBRESPOT_STATE_B64:-\}" \].*?^fi$').Value
+        $script:CookieBlock = [regex]::Match($setup, '(?ms)^if \[ -n "\$\{YOUTUBE_COOKIES_B64:-\}" \].*?^fi$').Value
+    }
+
+    It 'both restore blocks exist' {
+        $script:StateBlock | Should -Not -BeNullOrEmpty
+        $script:CookieBlock | Should -Not -BeNullOrEmpty
+    }
+
+    It 'state.json: a good secret is restored, a bad one leaves no file' {
+        if (-not $script:Bash) { Set-ItResult -Skipped -Because 'Git for Windows bash is not installed'; return }
+        $dir = (Join-Path $TestDrive 'glr').Replace('\', '/'); New-Item -ItemType Directory $dir -Force | Out-Null
+        $code = "CONFIG_DIR='$dir'`n$($script:StateBlock)"
+        $good = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"credentials":{"username":"u","data":"QUJD"}}'))
+
+        $r = Invoke-BashSnippet $code @{ SPOTIFY_GO_LIBRESPOT_STATE_B64 = '!!!not base64!!!' }
+        Test-Path "$dir/state.json" | Should -BeFalse -Because $r.Out
+        Test-Path "$dir/state.json.tmp" | Should -BeFalse
+        $r = Invoke-BashSnippet $code @{ SPOTIFY_GO_LIBRESPOT_STATE_B64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{}')) }
+        Test-Path "$dir/state.json" | Should -BeFalse -Because 'a blob with no credential is not a login'
+
+        $r = Invoke-BashSnippet $code @{ SPOTIFY_GO_LIBRESPOT_STATE_B64 = $good }
+        Get-Content "$dir/state.json" -Raw | Should -Match '"data":"QUJD"' -Because $r.Out
+    }
+
+    It 'youtube cookies: a bad secret leaves no file, so the next run retries' {
+        if (-not $script:Bash) { Set-ItResult -Skipped -Because 'Git for Windows bash is not installed'; return }
+        $file = (Join-Path $TestDrive 'yt-cookies.txt').Replace('\', '/')
+        $code = "YT_COOKIES='$file'`n$($script:CookieBlock)"
+        $r = Invoke-BashSnippet $code @{ YOUTUBE_COOKIES_B64 = '!!!' }
+        Test-Path $file | Should -BeFalse -Because $r.Out
+        Test-Path "$file.tmp" | Should -BeFalse
+        $r = Invoke-BashSnippet $code @{ YOUTUBE_COOKIES_B64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("# Netscape HTTP Cookie File`n")) }
+        Get-Content $file -Raw | Should -Match 'Netscape' -Because $r.Out
+    }
+}
+
+Describe 'Spotify-Discord bridge: vps-ssh.ps1 -Script sends LF without a BOM (SD-022)' {
+    It 'sets a BOM-less $OutputEncoding and strips CR before piping into bash -s' {
+        $t = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) 'spotify-discord\cloud\vps-ssh.ps1') -Raw
+        $t | Should -Match '\$OutputEncoding = New-Object System\.Text\.UTF8Encoding \$false'
+        $t | Should -Match '-replace "`r`n", "`n"\) \| & \$ssh\.Source @common ''bash -s'''
+    }
+}

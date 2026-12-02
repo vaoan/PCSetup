@@ -78,10 +78,15 @@ function Test-ProcessMatch {
     param(
         [string]$Name,
         [string]$Pattern,
-        [string]$Expected = 'Present'
+        [string]$Expected = 'Present',
+        # Only processes with this image name count. Without it the dev-tunnel pattern also matched
+        # the tunnel-supervisor powershell (its command line carries dev-config.yml), so the check
+        # read "Present" while cloudflared itself was dead.
+        [string]$ProcessName
     )
     $proc = Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -match $Pattern -or ($_.CommandLine -and $_.CommandLine -match $Pattern)
+        (-not $ProcessName -or $_.Name -eq $ProcessName) -and
+        ($_.Name -match $Pattern -or ($_.CommandLine -and $_.CommandLine -match $Pattern))
     } | Select-Object -First 1
     $actual = if ($proc) { "PID $($proc.ProcessId)" } else { 'Missing' }
     Add-Check 'Process' $Name $Expected $actual ([bool]$proc)
@@ -290,7 +295,9 @@ function Test-DeployedCopies {
 
     foreach ($name in 'dashboard.js', 'git-proxy.js', 'ttyd-proxy.js') {
         $repoHash = (Get-FileHash (Join-Path $repoCf $name) -Algorithm SHA256).Hash.ToLower()
-        $wslHash = (& wsl -d Ubuntu-24.04 --user root -- sha256sum "/usr/local/bin/$name" 2>$null |
+        # No PowerShell-side 2>$null: under Stop, 5.1 turns the stderr of a missing deployed copy into
+        # a terminating error and the verifier died without writing its report. bash discards it.
+        $wslHash = (& wsl -d Ubuntu-24.04 --user root -- bash -c "sha256sum /usr/local/bin/$name 2>/dev/null" |
                     Out-String).Trim().Split(' ')[0]
         $ok = $wslHash -and ($wslHash -eq $repoHash)
         Add-Check 'Deployed' "wsl:$name" 'matches repo' $(if ($ok) { 'in sync' } else { 'DRIFTED' }) $ok `
@@ -360,9 +367,9 @@ Write-Host ""
 
 # Tasks and processes
 @('ffxivbe-tunnel', 'ssh-tunnel', 'web-console', 'UpdateWSLPortProxy') | ForEach-Object { Test-Task $_ }
-Test-ProcessMatch -Name 'cloudflared web tunnel' -Pattern 'run ffxivbe-tunnel'
-Test-ProcessMatch -Name 'cloudflared ssh tunnel' -Pattern 'run ssh-tunnel'
-Test-ProcessMatch -Name 'cloudflared dev tunnel' -Pattern 'cloudflared-dev|dev-config\.yml|dev-console'
+Test-ProcessMatch -Name 'cloudflared web tunnel' -Pattern 'run ffxivbe-tunnel' -ProcessName 'cloudflared.exe'
+Test-ProcessMatch -Name 'cloudflared ssh tunnel' -Pattern 'run ssh-tunnel' -ProcessName 'cloudflared.exe'
+Test-ProcessMatch -Name 'cloudflared dev tunnel' -Pattern 'cloudflared-dev|dev-config\.yml|dev-console' -ProcessName 'cloudflared.exe'
 Test-ProcessMatch -Name 'SSHwifty' -Pattern 'sshwifty_windows_amd64\.exe'
 Test-ProcessMatch -Name 'console proxy' -Pattern 'console-proxy\.js'
 Test-ProcessMatch -Name 'chat proxy' -Pattern 'chat-proxy\.js'
