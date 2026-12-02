@@ -829,6 +829,30 @@ function Install-VcRedist {
 # It is a per-user Inno setup: started from this elevated process it still installs for this
 # account (the elevated token is the same account), into %LOCALAPPDATA%\Author Software\nvm, and
 # writes the User NVM_HOME and the two User PATH entries itself.
+#
+# An official Node.js (the nodejs.org MSI in Program Files\nodejs, which step 0 installed from
+# 2026-12-01 to 12-02) cannot stay next to it: in a silent install the setup "adopts" it
+# (/OFFICIALNODE=adopt, the default, passed explicitly here) - it copies that version and the
+# %APPDATA%\npm globals into nvm, then uninstalls the MSI. If that uninstall fails, the setup stops
+# with a non-zero exit and rolls back (docs.nvm-windows.com/install/installers; NVM4106/NVM4115).
+# A node.exe still running from Program Files\nodejs (Claude Code's MCP servers, the console
+# relays) makes it fail, which is what a run-all on a second PC hit on 2026-12-02: step 0 failed
+# after 52 s and nvm was not installed. Those processes run a Node that is being removed anyway,
+# so they are stopped first, by name in the log (the owner's call, 2026-12-02); their apps start
+# them again on the Node from nvm. The setup writes its log next to the download, and the end of
+# that log is printed when it fails.
+function Stop-OfficialNodeProcesses {
+    $prefix = (Join-Path $env:ProgramFiles 'nodejs').TrimEnd('\') + '\'
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null; try { $p = $_.Path } catch { }
+        $p -and $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($running.Count -eq 0) { return }
+    Write-Host ("Stopping {0} process(es) that run the old Node.js MSI, so nvm's setup can remove it: {1}. Restart Claude Code and cloudflared\start-console.bat afterwards if they do not come back on their own." -f $running.Count, (($running | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', ')) -ForegroundColor Yellow
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
+
 function Install-NvmDirect {
     try {
         $rel = Invoke-RestMethod 'https://api.github.com/repos/coreybutler/nvm-windows/releases/latest' -TimeoutSec 60 -Headers @{ 'User-Agent' = 'PCSetup' }
@@ -843,8 +867,15 @@ function Install-NvmDirect {
             Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
             return
         }
-        $r = Invoke-CommandWithStatus -Label "Installing nvm-windows $($rel.tag_name)" -FilePath $file -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+        Stop-OfficialNodeProcesses
+        $setupLog = Join-Path $script:CacheDir 'nvm-setup.log'
+        Remove-Item -LiteralPath $setupLog -Force -ErrorAction SilentlyContinue
+        $r = Invoke-CommandWithStatus -Label "Installing nvm-windows $($rel.tag_name)" -FilePath $file -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/OFFICIALNODE=adopt', "/LOG=$setupLog")
         Write-Host "  $($asset.name) exit $($r.ExitCode)" -ForegroundColor DarkGray
+        if ($r.ExitCode -ne 0) {
+            Write-Host "  nvm's setup failed; the end of its log ($setupLog):" -ForegroundColor Red
+            Get-Content -LiteralPath $setupLog -Tail 25 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+        }
     }
     catch { Write-Host "  nvm-windows download/install failed: $($_.Exception.Message)" -ForegroundColor Red }
 }

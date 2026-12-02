@@ -140,6 +140,14 @@ Describe "0-init-prereqs" {
         $s | Should -Match ([regex]::Escape("'^nvm-[\d.]+-' + `$arch + '-setup\.exe$'"))
         $s | Should -Match "SignerPattern 'Author Software Inc\\\.'"
         $code | Should -Not -Match '/DIR='
+        # An official Node.js MSI is adopted by nvm's setup, which uninstalls it; a node.exe still
+        # running from Program Files\nodejs makes that fail and the setup roll back (second PC,
+        # 2026-12-02), so those processes are stopped first and the setup's log is kept.
+        $s | Should -Match "'/OFFICIALNODE=adopt'"
+        $s | Should -Match '"/LOG=\$setupLog"'
+        $nvmInstall = $s.Substring($s.IndexOf('function Install-NvmDirect'))
+        $nvmInstall.IndexOf('Stop-OfficialNodeProcesses') | Should -BeLessThan $nvmInstall.IndexOf("'/OFFICIALNODE=adopt'")
+        $s | Should -Match "function Stop-OfficialNodeProcesses"
         $code | Should -Not -Match "Install-WingetPackage 'OpenJS\.NodeJS"
         $s | Should -Match "Join-Path \`$env:LOCALAPPDATA 'Author Software\\nvm'"
         # Link mode: node/npm run from <nvm>\.nodejs, never from the shims.

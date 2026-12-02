@@ -772,6 +772,17 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 >     and it runs `/VERYSILENT` with no `/DIR`. Started elevated, it still installs for this account,
 >     and it writes the User `NVM_HOME` and two User PATH entries: the nvm folder and its `.nodejs`.
 >     `Set-NvmUserEnvironment` checks all three on every run.
+>   - **An official Node.js MSI is adopted, and whatever runs it is stopped first.** In a silent
+>     install the setup copies the MSI's Node and the `%APPDATA%\npm` globals into nvm, then
+>     uninstalls the MSI (`/OFFICIALNODE=adopt`, passed explicitly). If that uninstall fails, the
+>     setup stops with a non-zero exit and rolls back. The first `irm` run on a second PC
+>     (2026-12-02) hit exactly that: the MSI from the day before was still there, and step 0 failed
+>     after 52 s with no nvm. A `node.exe` running from `Program Files\nodejs` (Claude Code's MCP
+>     servers, the console relays) blocks the uninstall. `Stop-OfficialNodeProcesses` stops those
+>     processes before the setup and names them in the log (the owner's call); their apps start
+>     them again on nvm's Node. This PC never showed the problem because the MSI's files were
+>     already gone. The setup's own log goes to `%ProgramData%\PCSetup\cache\nvm-setup.log`, and
+>     its last 25 lines are printed when it fails (look for `NVM41xx` codes).
 >   - **Link mode:** `<nvm>\.nodejs` is a junction to `.link\nodejs`, which is a junction to
 >     `installs\v<version>`. So the real `node.exe` and `npm.cmd` are on PATH. Shim mode
 >     (`.shim\*.exe`, Zig shims) is what broke npm under Scoop's nvm 2.0 (see the history note
