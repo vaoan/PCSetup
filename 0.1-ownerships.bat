@@ -24,6 +24,14 @@ if not exist "%SCRIPT%" (
     exit /b 1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Mode Menu
+:: pcsetup-asks-first: run-all.bat calls this once with PCSETUP_ASK_ONLY=1 before any script
+:: runs. -Mode Ask then shows only the checklist and writes PCSETUP_OWNERSHIP_DRIVES to
+:: %PCSETUP_CHOICES%. The real run finds that variable and starts the worker without asking.
+:: Set PCSETUP_OWNERSHIP_DRIVES yourself (D:,E: or NONE) to skip the menu entirely.
+if /I "%PCSETUP_ASK_ONLY%"=="1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Mode Ask -ResultFile "%PCSETUP_CHOICES%"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Mode Menu
+)
 set "RC=%errorlevel%"
 endlocal & exit /b %RC%

@@ -92,9 +92,48 @@ echo Running %TOTAL% setup scripts in order:
 for /f "usebackq delims=" %%f in ("%SCRIPT_LIST%") do echo    %%f
 echo.
 
+:: Choices first, then the run goes on alone (owner's rule, 2026-12-02). A script that has a menu
+:: carries the marker line "pcsetup-asks-first". It is called once here with PCSETUP_ASK_ONLY=1:
+:: it shows only its timed menu, appends its answer as PCSETUP_<NAME>=value lines to
+:: %PCSETUP_CHOICES% and returns without changing anything. Those lines become environment
+:: variables for the real run, where each script finds its answer and asks nothing. Only
+:: marked scripts are called: an unmarked one would ignore PCSETUP_ASK_ONLY and do its work.
+:: Only PCSETUP_ keys are taken from the file.
+set "ASK_LIST=%TEMP%\pcsetup-ask-%RANDOM%%RANDOM%.txt"
+set "PCSETUP_CHOICES=%TEMP%\pcsetup-choices-%RANDOM%%RANDOM%.txt"
+del "%ASK_LIST%" >nul 2>&1
+del "%PCSETUP_CHOICES%" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$names = @(Get-Content -LiteralPath '%SCRIPT_LIST%' | Where-Object { Select-String -LiteralPath (Join-Path '%ROOT%' $_) -SimpleMatch -Pattern 'pcsetup-asks-first' -Quiet }); Set-Content -LiteralPath '%ASK_LIST%' -Value $names -Encoding ASCII"
+if exist "%ASK_LIST%" for /f "usebackq delims=" %%f in ("%ASK_LIST%") do call :ask_one "%%f"
+del "%ASK_LIST%" >nul 2>&1
+set "PCSETUP_ASK_ONLY="
+if exist "%PCSETUP_CHOICES%" (
+    for /f "usebackq tokens=1,* delims==" %%A in (`findstr /b /i /c:"PCSETUP_" "%PCSETUP_CHOICES%"`) do set "%%A=%%B"
+    >>"%PCSETUP_LOG%" echo [run-all] Choices made at the start:
+    >>"%PCSETUP_LOG%" type "%PCSETUP_CHOICES%"
+    echo ========================================
+    echo   Choices made - the rest runs on its own:
+    echo ========================================
+    type "%PCSETUP_CHOICES%"
+    echo.
+    del "%PCSETUP_CHOICES%" >nul 2>&1
+)
+
 for /f "usebackq delims=" %%f in ("%SCRIPT_LIST%") do call :run_one "%%f"
 
 goto :summary
+
+:ask_one
+echo ========================================
+echo Choices for: %~1
+echo ========================================
+>>"%PCSETUP_LOG%" echo [run-all] ---- choices for %~1
+cd /d "%ROOT%"
+set "PCSETUP_ASK_ONLY=1"
+call "%ROOT%%~1"
+set "PCSETUP_ASK_ONLY="
+echo.
+goto :eof
 
 :run_one
 set "SCRIPT=%~1"

@@ -1371,7 +1371,7 @@ Describe "run log and resume" {
     }
     It "ownership-drives.ps1 logs its menu to the run log and its worker to a log of its own" {
         $text = Get-Content (Join-Path $PSScriptRoot "..\sources\ownership-drives.ps1") -Raw
-        $text | Should -Match "function Invoke-Menu \{\s*\r?\n\s*if \(Test-Path -LiteralPath \(Join-Path \`$PSScriptRoot 'start-log\.ps1'\)\)"
+        $text | Should -Match "function Invoke-Menu(\(\[switch\]\`$AskOnly\))? \{\s*\r?\n\s*if \(Test-Path -LiteralPath \(Join-Path \`$PSScriptRoot 'start-log\.ps1'\)\)"
         $text | Should -Match "if \(\`$LogFile\) \{ \`$env:PCSETUP_LOG = \`$LogFile \}"
         $text | Should -Match "-replace '\\\.log\$', '-ownership\.log'"
     }
@@ -1700,6 +1700,48 @@ Describe "run-all" {
             $env:PCSETUP_REMOTE_CALL = $null
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    # Owner's rule (2026-12-02): every choice is made at the start, then the run goes on alone.
+    # Fake scripts: 1-asks is marked, records each call to a file and answers in ask mode; 0-first
+    # is unmarked and must never be called in the choices phase (it would just do its work).
+    It "asks the marked scripts first, before anything runs, and hands the answers to the real run" {
+        $dir = Join-Path $env:TEMP "pcsetup-test-runall-ask-$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        try {
+            Copy-Item (Join-Path $PSScriptRoot "..\run-all.bat") $dir
+            $trace = Join-Path $dir 'trace.txt'
+            [IO.File]::WriteAllText((Join-Path $dir '0-first.bat'), "@echo off`r`n>>`"$trace`" echo run 0-first ask=%PCSETUP_ASK_ONLY%`r`nexit /b 0`r`n")
+            [IO.File]::WriteAllText((Join-Path $dir '1-asks.bat'), (@(
+                        '@echo off', ':: pcsetup-asks-first',
+                        "if `"%PCSETUP_ASK_ONLY%`"==`"1`" (", "    >>`"$trace`" echo ask 1-asks",
+                        '    >>"%PCSETUP_CHOICES%" echo PCSETUP_TEST_PICK=blue', '    >>"%PCSETUP_CHOICES%" echo EVIL=1',
+                        '    exit /b 0', ')',
+                        ">>`"$trace`" echo run 1-asks pick=%PCSETUP_TEST_PICK% evil=%EVIL% ask=%PCSETUP_ASK_ONLY%",
+                        'exit /b 0', '') -join "`r`n"))
+            $env:PCSETUP_REMOTE_CALL = '1'
+            $out = & cmd.exe /c "`"$(Join-Path $dir 'run-all.bat')`"" 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $out
+            $lines = @(Get-Content -LiteralPath $trace | ForEach-Object { $_.Trim() })
+            $lines[0] | Should -Be 'ask 1-asks'
+            $lines[1] | Should -Be 'run 0-first ask='
+            $lines[2] | Should -Be 'run 1-asks pick=blue evil= ask='
+            $lines.Count | Should -Be 3
+        }
+        finally {
+            $env:PCSETUP_REMOTE_CALL = $null
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "the scripts with a menu carry the marker and answer in ask mode" {
+        foreach ($f in '0.1-ownerships.bat', '5-move-profile-folders.bat') {
+            $t = Get-Content (Join-Path $PSScriptRoot "..\$f") -Raw
+            $t | Should -Match 'pcsetup-asks-first'
+            $t | Should -Match 'PCSETUP_ASK_ONLY'
+        }
+        Get-Content (Join-Path $PSScriptRoot '..\0.1-ownerships.bat') -Raw | Should -Match '-Mode Ask -ResultFile "%PCSETUP_CHOICES%"'
+        Get-Content (Join-Path $PSScriptRoot '..\5-move-profile-folders.bat') -Raw | Should -Match 'echo PCSETUP_PROFILE_ACTION=!PF_ACTION!'
     }
 }
 

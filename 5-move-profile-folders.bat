@@ -50,10 +50,19 @@ if not "%TARGET_DRIVE:~-1%"==":" set "TARGET_DRIVE=%TARGET_DRIVE%:"
 :: ahead / another drive / skip), no key = the default plan, so the run stays unattended.
 :: Without an interactive console the menu does not wait at all. GENERATE_ONLY (tests) and a
 :: copy of this file without sources\ skip it and use the config as before.
+::
+:: pcsetup-asks-first: run-all.bat calls this once with PCSETUP_ASK_ONLY=1 before any script
+:: runs. Only the menu below is shown; its answer goes to %PCSETUP_CHOICES% as
+:: PCSETUP_PROFILE_ACTION (MOVE or SKIP) and PCSETUP_PROFILE_DRIVE, and nothing is changed. The
+:: real run finds those variables and does not ask again. Set them yourself to skip the menu.
 set "PF_ACTION="
 set "PF_MENU=%~dp0sources\profile-folders-menu.ps1"
 set "PF_CHOICE=%TEMP%\pcsetup-profile-folders-choice.txt"
-if /I not "%PCSETUP_GENERATE_ONLY%"=="1" if exist "%PF_MENU%" (
+if defined PCSETUP_PROFILE_ACTION (
+    set "PF_ACTION=%PCSETUP_PROFILE_ACTION%"
+    if defined PCSETUP_PROFILE_DRIVE set "TARGET_DRIVE=%PCSETUP_PROFILE_DRIVE%"
+    echo Chosen at the start of the run: !PCSETUP_PROFILE_ACTION! !PCSETUP_PROFILE_DRIVE!
+) else if /I not "%PCSETUP_GENERATE_ONLY%"=="1" if exist "%PF_MENU%" (
     if exist "%PF_CHOICE%" del "%PF_CHOICE%" >nul
     powershell -NoProfile -ExecutionPolicy Bypass -File "%PF_MENU%" -DefaultDrive "%TARGET_DRIVE%" -ProfileFolder "%TARGET_PROFILE_FOLDER%" -MoveFiles "%MOVE_FILES%" -ResultFile "%PF_CHOICE%"
     if exist "%PF_CHOICE%" for /f "usebackq tokens=1,* delims==" %%A in ("%PF_CHOICE%") do (
@@ -61,6 +70,13 @@ if /I not "%PCSETUP_GENERATE_ONLY%"=="1" if exist "%PF_MENU%" (
         if /I "%%~A"=="TARGET_DRIVE" set "TARGET_DRIVE=%%~B"
     )
     if exist "%PF_CHOICE%" del "%PF_CHOICE%" >nul
+)
+if /I "%PCSETUP_ASK_ONLY%"=="1" (
+    if not "!PF_ACTION!"=="" if defined PCSETUP_CHOICES (
+        >>"%PCSETUP_CHOICES%" echo PCSETUP_PROFILE_ACTION=!PF_ACTION!
+        >>"%PCSETUP_CHOICES%" echo PCSETUP_PROFILE_DRIVE=!TARGET_DRIVE!
+    )
+    exit /b 0
 )
 if /I "!PF_ACTION!"=="SKIP" (
     echo SKIP: profile folder relocation skipped - folders stay where they are.

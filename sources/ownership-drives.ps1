@@ -1,6 +1,7 @@
 param(
-    [ValidateSet('Menu', 'Worker', 'Report', 'Wait')][string]$Mode = 'Menu',
+    [ValidateSet('Menu', 'Ask', 'Worker', 'Report', 'Wait')][string]$Mode = 'Menu',
     [string]$Drives = '',
+    [string]$ResultFile = '',
     [string]$LogFile = '',
     [int]$Seconds = 15,
     [int]$MenuSeconds = 60
@@ -21,6 +22,10 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 #                 done; the user can add or remove drives or skip. No key = the default. Then it
 #                 starts the Worker as a separate hidden process and returns at once, so the
 #                 setup goes on installing while the drives are processed.
+#   -Mode Ask     (run-all.bat, before any script runs, through 0.1-ownerships.bat with
+#                 PCSETUP_ASK_ONLY=1) shows the same checklist and only appends
+#                 PCSETUP_OWNERSHIP_DRIVES=<D:,E:|NONE> to -ResultFile. Nothing starts.
+#                 -Mode Menu then takes that variable as the answer and does not ask again.
 #   -Mode Worker  does the work and keeps a status file up to date.
 #   -Mode Report  (run-all.bat, at the end) prints the worker's state; exit 1 if it failed or died.
 #   -Mode Wait    (remote-call.ps1, before a reboot) waits for a running worker to finish.
@@ -303,7 +308,7 @@ function Start-Worker([string[]]$Names) {
     return $true
 }
 
-function Invoke-Menu {
+function Invoke-Menu([switch]$AskOnly) {
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'start-log.ps1')) { . (Join-Path $PSScriptRoot 'start-log.ps1') }
     . (Join-Path $PSScriptRoot 'console-menu.ps1')
     $running = Get-LiveWorker (Read-JsonFile $statusFile)
@@ -316,13 +321,24 @@ function Invoke-Menu {
     Show-OwnershipPlan $list
     if ($offer.Count -eq 0) {
         Write-Host 'No drive other than the Windows one - nothing to do.' -ForegroundColor DarkGray
+        if ($AskOnly) { return 0 }   # nothing to ask; the real run writes the status
         # Replace whatever an older run left: run-all reports the status file, and a stale "failed"
         # for a drive that is gone would fail every later run.
         Write-JsonFile $statusFile ([ordered]@{ State = 'skipped'; Drives = @(); Started = (Get-Date).ToString('s') })
         return 0
     }
     $checked = [bool[]]@($offer | ForEach-Object { [bool]$_.Default })
-    if (Test-InteractiveConsole) {
+    $preset = "$env:PCSETUP_OWNERSHIP_DRIVES".Trim()
+    if ($preset) {
+        # Chosen at the start of the run (run-all's choices phase) or set by hand: no menu. Only
+        # drives this step offers are taken; the Windows drive never is.
+        $want = @($preset -split '[,; ]+' | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant().TrimEnd('') })
+        for ($i = 0; $i -lt $offer.Count; $i++) { $checked[$i] = ($want -contains $offer[$i].Name.ToUpperInvariant().TrimEnd('')) }
+        $unknown = @($want | Where-Object { $_ -ne 'NONE' -and ($offer | ForEach-Object { $_.Name.ToUpperInvariant().TrimEnd('') }) -notcontains $_ })
+        if ($unknown.Count) { Write-Host "Not offered here, ignored: $($unknown -join ', ')" -ForegroundColor Yellow }
+        Write-Host "Chosen at the start of the run: $preset" -ForegroundColor Gray
+    }
+    elseif (Test-InteractiveConsole) {
         $rows = @($offer | ForEach-Object {
                 $label = if ($_.Label) { $_.Label } else { '-' }
                 '{0}  {1,-14} {2,10} used{3}' -f $_.Name, $label, (Format-Size ($_.Size - $_.Free)), $(if ($_.DoneOn) { "  (done $($_.DoneOn))" } else { '' })
@@ -335,6 +351,12 @@ function Invoke-Menu {
     }
     else { Write-Host 'No interactive console - going ahead with the selection above.' -ForegroundColor DarkGray }
     $chosen = @(for ($i = 0; $i -lt $offer.Count; $i++) { if ($checked[$i]) { $offer[$i].Name } })
+    if ($AskOnly) {
+        $value = if ($chosen.Count) { $chosen -join ',' } else { 'NONE' }
+        if ($ResultFile) { Add-Content -LiteralPath $ResultFile -Value "PCSETUP_OWNERSHIP_DRIVES=$value" -Encoding ASCII }
+        Write-Host "Step 0.1 will run with: $value" -ForegroundColor Green
+        return 0
+    }
     if ($chosen.Count -eq 0) {
         Write-Host 'Step 0.1 skipped: no drive changes hands. Run 0.1-ownerships.bat later to do it.' -ForegroundColor Yellow
         Write-JsonFile $statusFile ([ordered]@{ State = 'skipped'; Drives = @(); Started = (Get-Date).ToString('s') })
@@ -348,5 +370,6 @@ switch ($Mode) {
     'Worker' { Invoke-Worker }
     'Report' { exit (Show-Report) }
     'Wait' { exit (Wait-Worker) }
+    'Ask' { exit (Invoke-Menu -AskOnly) }
     default { exit (Invoke-Menu) }
 }

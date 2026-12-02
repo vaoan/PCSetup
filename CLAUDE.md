@@ -82,6 +82,42 @@ adding one, keep all five:
    rather than an encoding one. Eleven tracked `.bat` files were LF before this was pinned. Editors
    and tools that write LF (including agents) reintroduce it silently: check with
    `git ls-files '*.bat' | ...` or just look for lone `\n`.
+7. **Every choice is a menu at the start; after it, the script runs alone (2026-12-02, the owner's
+   rule, for every new script and any option added to an old one).** Ask everything up front,
+   then do the work without asking again. In practice:
+   - **One menu phase, first.** It comes right after elevation and the log start, before any
+     install, download or change. Nothing after it may ask: no `Read-Host`, `pause`, `set /p`,
+     confirmation, message box, or "press a key". Questions that depend on what the script finds
+     (drives, installed copies, existing files) are answered in that same phase, after a
+     read-only scan. Their answers are never asked half way through the work.
+   - **Use the shared menus.** Use `Show-Checklist` from `sources\console-menu.ps1` for
+     multi-select, and the arrow menu pattern from `sources\profile-folders-menu.ps1` for a single
+     choice. Both are timed: 15 s, the first key switches to 60 s. When the timer runs out, the
+     **default** is taken, never the highlighted item. Print the plan (what will happen with the
+     current choices) above the menu, as step 5 does.
+   - **Every option has a default that is safe unattended,** so a run nobody watches still
+     finishes. Without an interactive console (`Test-InteractiveConsole` false: CI, PowerShell
+     Direct, redirected input) or with `PCSETUP_NO_MENU=1`, the defaults are taken without
+     waiting.
+   - **Every option also has a parameter or environment variable** that skips its menu.
+     `run-all`, the tests and other scripts set the choice this way.
+   - Secrets and credentials are never asked for in a menu. They come from `.secrets`. A missing
+     one is a failure that names the key.
+
+   - **In `run-all` every menu comes before the first script.** A script with a menu carries the
+     marker line `:: pcsetup-asks-first`. `run-all.bat` first calls each marked script with
+     `PCSETUP_ASK_ONLY=1`. The script shows only its menu, appends its answers as
+     `PCSETUP_<NAME>=value` to `%PCSETUP_CHOICES%`, and returns without changing anything.
+     `run-all` then loads those lines (only `PCSETUP_` keys) into the environment, logs them, and
+     runs everything. Each script finds its answer and asks nothing. An unmarked script is never
+     called in that phase, because it would ignore the flag and do its work. Current answers:
+     `PCSETUP_OWNERSHIP_DRIVES` (`D:,E:` or `NONE`, step 0.1) and `PCSETUP_PROFILE_ACTION`
+     (`MOVE`/`SKIP`) + `PCSETUP_PROFILE_DRIVE` (step 5). Run alone, a script still shows its menu
+     itself. Tested in `setup.tests.ps1` (`run-all`) with fake scripts.
+
+   Steps 0.1 and 5 are the reference implementations. An installer that pops its own question
+   mid-run (Mudfish's driver step) does not belong in an unattended script; it goes to
+   `optional\setup-optional-software.bat`.
 
 ### Ownership and self-verification (2026-11-30, the owner's rule)
 
