@@ -246,7 +246,9 @@ if (-not $interactive) {
     Write-Host ''
     Write-Host 'No interactive console - going ahead with the plan above.' -ForegroundColor DarkGray
     Save-Choice $action $drive
-    exit 0
+    # return, not exit: under the transcript start-log.ps1 starts, Windows PowerShell 5.1 logs an
+    # "exit" here as 'TerminatingError(): "System error."' - a false error in every run log.
+    return
 }
 
 $timeout = $Seconds
@@ -269,4 +271,4 @@ Write-Host ''
 if ($action -eq 'MOVE') { Write-Host "Going ahead: profile folders -> $drive\Users\$ProfileFolder" -ForegroundColor Green }
 else { Write-Host 'Going ahead: step 5 skipped.' -ForegroundColor Yellow }
 Save-Choice $action $drive
-exit 0
+return

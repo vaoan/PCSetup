@@ -40,10 +40,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Scoop is only used here to find (and retire) old portable copies, so it is optional.
 >>"%SCRIPT%" echo function Test-ScoopApp([string]$package) {
->>"%SCRIPT%" echo     if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { return $false }
->>"%SCRIPT%" echo     # 6^> too: Scoop reports "Could not find app path" via Write-Host.
->>"%SCRIPT%" echo     $prefix = ^& scoop prefix $package 2^>$null 6^>$null
->>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix))
+>>"%SCRIPT%" echo     # The 'current' junction, as a folder: "scoop prefix" prints "Could not find app path" for an
+>>"%SCRIPT%" echo     # app that is not there, and the run log's transcript records it however it is redirected.
+>>"%SCRIPT%" echo     $roots = @($env:SCOOP, (Join-Path $env:USERPROFILE 'scoop'), $env:SCOOP_GLOBAL, (Join-Path $env:ProgramData 'scoop')) ^| Where-Object { $_ }
+>>"%SCRIPT%" echo     foreach ($root in $roots) { if (Test-Path -LiteralPath (Join-Path $root "apps\$package\current")) { return $true } }
+>>"%SCRIPT%" echo     return $false
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Without winget, `winget list` throws CommandNotFound and leaves $LASTEXITCODE at the previous

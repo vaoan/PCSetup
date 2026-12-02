@@ -113,10 +113,11 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Scoop is only used to find (and retire) old portable copies, so it is optional here.
 >>"%SCRIPT%" echo function Test-ScoopApp([string]$package) {
->>"%SCRIPT%" echo     if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { return $false }
->>"%SCRIPT%" echo     # "scoop prefix", not "scoop list": a failed install stays listed with Info='Install failed'.
->>"%SCRIPT%" echo     $prefix = ^& scoop prefix $package 2^>$null 6^>$null
->>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix))
+>>"%SCRIPT%" echo     # The 'current' junction, not "scoop list" (a failed install stays listed with Info='Install
+>>"%SCRIPT%" echo     # failed') and not "scoop prefix" (it prints "Could not find app path" into the run log).
+>>"%SCRIPT%" echo     $roots = @($env:SCOOP, (Join-Path $env:USERPROFILE 'scoop'), $env:SCOOP_GLOBAL, (Join-Path $env:ProgramData 'scoop')) ^| Where-Object { $_ }
+>>"%SCRIPT%" echo     foreach ($root in $roots) { if (Test-Path -LiteralPath (Join-Path $root "apps\$package\current")) { return $true } }
+>>"%SCRIPT%" echo     return $false
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo . "%~dp0..\sources\remove-scoop-copy.ps1"
 >>"%SCRIPT%" echo foreach ($entry in $wingetApps) {

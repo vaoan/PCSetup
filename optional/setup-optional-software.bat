@@ -17,7 +17,7 @@ set "PSModulePath="
 set "FAILURES="
 
 echo === ASUS DriverHub + HYTE Nexus + Mudfish + IceDrive Setup ===
-:: Driver Booster moved to 2-setup-windows.bat (winget table + autostart cleanup).
+:: Driver Booster is not installed by anything any more (2026-12-01); uninstall\driver-booster.bat removes it.
 
 echo.
 echo === ASUS DriverHub ===

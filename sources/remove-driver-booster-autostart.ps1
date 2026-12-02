@@ -12,8 +12,8 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # Matched by install path (anything under an "\IObit\" folder), not by a fixed list of names:
 # the installer registered "Driver Booster Scheduler", "Driver Booster Update" (both at every
 # logon, elevated) and "Driver Booster SkipUAC (<user>)" on 14.0.1, and the names change between
-# versions. Every upgrade re-runs the installer and puts them back, which is why
-# 2-setup-windows.bat runs this after installing and update-all.bat after the winget step.
+# versions. The setup no longer installs Driver Booster (2026-12-01); uninstall\driver-booster.bat
+# runs this before and after removing it.
 #
 # Check -> act -> verify: the scan runs again at the end and anything still present is a failure
 # (exit 1). Idempotent - a clean machine prints "nothing to remove" and exits 0.

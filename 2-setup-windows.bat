@@ -56,10 +56,13 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # A failed install STAYS in "scoop list" forever with an empty Version and
 >>"%SCRIPT%" echo # Info='Install failed', so the old regex matched it and reported "already installed,
 >>"%SCRIPT%" echo # skipping" on every subsequent run - vlc was stuck uninstalled for exactly this reason.
->>"%SCRIPT%" echo # "scoop prefix" resolves the 'current' junction, which a failed install does not have.
+>>"%SCRIPT%" echo # The 'current' junction (this account's or the global Scoop) is what "scoop prefix" resolves, and a
+>>"%SCRIPT%" echo # failed install does not have it. Checked as a folder: "scoop prefix" prints "Could not find app path"
+>>"%SCRIPT%" echo # for every app that is not there, and the run log's transcript records it however it is redirected.
 >>"%SCRIPT%" echo function Test-ScoopApp([string]$package) {
->>"%SCRIPT%" echo     $prefix = ^& scoop prefix $package 2^>$null 6^>$null
->>"%SCRIPT%" echo     return ($LASTEXITCODE -eq 0 -and $prefix -and (Test-Path $prefix))
+>>"%SCRIPT%" echo     $roots = @($env:SCOOP, (Join-Path $env:USERPROFILE 'scoop'), $env:SCOOP_GLOBAL, (Join-Path $env:ProgramData 'scoop')) ^| Where-Object { $_ }
+>>"%SCRIPT%" echo     foreach ($root in $roots) { if (Test-Path -LiteralPath (Join-Path $root "apps\$package\current")) { return $true } }
+>>"%SCRIPT%" echo     return $false
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # The few Scoop apps here are installed GLOBALLY ("scoop install -g": %%ProgramData%%\scoop, shims on the
@@ -200,7 +203,6 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     @{ Id = 'wez.wezterm';                     Name = 'WezTerm' },
 >>"%SCRIPT%" echo     @{ Id = 'Docker.DockerDesktop';            Name = 'Docker Desktop' },
 >>"%SCRIPT%" echo     @{ Id = 'PatchMyPC.PatchMyPC';             Name = 'Patch My PC' },
->>"%SCRIPT%" echo     @{ Id = 'IObit.DriverBooster';             Name = 'Driver Booster' },
 >>"%SCRIPT%" echo     @{ Id = 'XP8CLZL93F5Z4P';                  Name = 'NVIDIA App'; Source = 'msstore'; RequiresGpu = 'NVIDIA'; Optional = $true }
 >>"%SCRIPT%" echo )
 >>"%SCRIPT%" echo foreach ($entry in $wingetApps) { Install-WingetApp $entry.Id $entry.Name $entry.Source $entry.RequiresGpu ([bool]$entry.Optional) $entry.Scope $entry.Appx }
@@ -325,12 +327,6 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     $rk.Close()
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo else { Write-Host "EarTrumpet not installed; skipping autostart." -ForegroundColor Yellow }
->>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # Driver Booster's installer registers elevated logon tasks (scheduler, auto-update, "SkipUAC")
->>"%SCRIPT%" echo # and launches the app. Strip every IObit autostart, task, service and background process; the
->>"%SCRIPT%" echo # app itself stays and runs normally when opened. Idempotent; exit 1 if anything survived.
->>"%SCRIPT%" echo ^& "%~dp0sources\remove-driver-booster-autostart.ps1"
->>"%SCRIPT%" echo if ($LASTEXITCODE -ne 0) { Add-Failure 'Driver Booster autostart cleanup' }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Docker Desktop's installer puts it in HKCU Run, and its WSL VM then holds ~4 GB from logon. On
 >>"%SCRIPT%" echo # 2026-11-20 that plus FFXIV's 13 GB ran the 16 GB PC out of virtual memory: the game stuttered

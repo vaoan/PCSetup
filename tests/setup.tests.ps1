@@ -975,18 +975,13 @@ Describe "2-setup-windows" {
             (Test-WingetPackageInstalled -Id 'PatchMyPC.PatchMyPC')
         [bool]$installed | Should -BeTrue
     }
-    It "Driver Booster is in the winget table and its autostarts are stripped after install and upgrade" {
-        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
-        $bat | Should -Match "Id = 'IObit\.DriverBooster'"
-        # The cleanup must run AFTER the winget loop, or the installer re-registers the tasks.
-        $loop = $bat.IndexOf('foreach ($entry in $wingetApps)')
-        $call = $bat.IndexOf('echo ^& "%~dp0sources\remove-driver-booster-autostart.ps1"')
-        $call | Should -BeGreaterThan $loop
-        $bat | Should -Match "Add-Failure 'Driver Booster autostart cleanup'"
-        $upd = Get-Content (Join-Path $PSScriptRoot "..\update-all.bat") -Raw
-        $upd.IndexOf('echo ^& "%~dp0sources\remove-driver-booster-autostart.ps1"') | Should -BeGreaterThan $upd.IndexOf('Write-Section "winget"')
-        $opt = Get-Content (Join-Path $PSScriptRoot "..\optional\setup-optional-software.bat") -Raw
-        $opt | Should -Not -Match 'winget install --id IObit\.DriverBooster'
+    It "Driver Booster is installed by nothing (2026-12-01, the owner's call); uninstall\driver-booster.bat removes it" {
+        foreach ($f in '2-setup-windows.bat', 'update-all.bat', 'optional\setup-optional-software.bat') {
+            $raw = Get-Content (Join-Path $PSScriptRoot "..\$f") -Raw
+            $raw | Should -Not -Match 'IObit\.DriverBooster' -Because "$f must not install Driver Booster"
+            $raw | Should -Not -Match 'remove-driver-booster-autostart' -Because "$f has nothing of IObit to clean up"
+        }
+        Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\uninstall\driver-booster.bat') | Should -BeTrue
     }
     It "remove-driver-booster-autostart removes IObit tasks and Run values and nothing else" -Skip:(-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $IsCI) {
         # Decoys under a temp "\IObit\" folder: the script matches by install path, so these must go,
@@ -2679,6 +2674,109 @@ Describe "optional installers" {
         $ps1 | Should -Match 'Registry\]::LocalMachine\.CreateSubKey\("SOFTWARE\\Classes\\\$proto"\)'
         $ps1 | Should -Match 'S-1-5-32-545'
         $ps1 | Should -Match 'explorer\.exe'
+    }
+}
+
+Describe "uninstall\driver-booster" {
+    # One self-contained .bat, like the other uninstall scripts: it writes its PowerShell to
+    # %TEMP%\temp-uninstall-driver-booster.ps1 with ">>"%SCRIPT%" echo" lines and runs it.
+    # Everything below checks what CMD actually wrote (PCSETUP_GENERATE_ONLY=1), not the .bat text.
+    BeforeAll {
+        $script:ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $script:dbBat = Join-Path $PSScriptRoot '..\uninstall\driver-booster.bat'
+        $script:dbGen = Join-Path $env:TEMP 'temp-uninstall-driver-booster.ps1'
+        $env:PCSETUP_GENERATE_ONLY = '1'
+        try { & cmd.exe /c "`"$dbBat`"" | Out-Null; $script:dbGenExit = $LASTEXITCODE } finally { $env:PCSETUP_GENERATE_ONLY = $null }
+        $script:dbSrc = Get-Content -LiteralPath $dbGen -Raw
+    }
+
+    It "the .bat is CRLF, elevates, clears PSModulePath, forwards -ReportOnly and never pauses" {
+        $raw = [IO.File]::ReadAllText($dbBat)
+        ($raw -replace "`r`n", '') | Should -Not -Match "`n"
+        $raw | Should -Match 'WindowsBuiltInRole\]::Administrator'
+        $raw | Should -Match 'set "PSModulePath="'
+        $raw | Should -Match "ELEV_ARGS=-ArgumentList '-ReportOnly'"
+        $raw | Should -Match 'set "PCSETUP_REPORT_ONLY=1"'
+        $raw | Should -Not -Match '(?im)^\s*(pause|timeout)\b'
+        # No separate .ps1: the script lives inside the .bat.
+        Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\uninstall\driver-booster.ps1') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\sources\uninstall-driver-booster.ps1') | Should -BeFalse
+    }
+
+    It "the generated script is ASCII, starts the run log and parses under Windows PowerShell 5.1" {
+        $dbGenExit | Should -Be 0
+        @([IO.File]::ReadAllBytes($dbGen) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+        ($dbSrc -split "`r?`n")[0] | Should -Match 'sources\\start-log\.ps1"\) \{ \. "'
+        # CMD ate nothing: carets, pipes and redirections inside the PowerShell survived.
+        $dbSrc | Should -Match ([regex]::Escape("& powershell.exe -NoProfile -ExecutionPolicy Bypass -File `$autostartHelper | Out-Null"))
+        $dbSrc | Should -Match ([regex]::Escape("if (`$cmd -match '^\s*`"([^`"]+)`"\s*(.*)`$')"))
+        $dbSrc | Should -Match ([regex]::Escape("'Driver Booster|IObit'"))
+        $out = & $ps51 -NoProfile -Command "`$e = `$null; [void][Management.Automation.Language.Parser]::ParseFile('$dbGen', [ref]`$null, [ref]`$e); `$e.Count"
+        $out | Should -Be '0'
+    }
+
+    It "uninstalls silently, for every account, and verifies what is left" {
+        # Inno Setup's own silent switches; no prompt in an unattended run.
+        $dbSrc | Should -Match "'/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'"
+        # Every profile, signed-out ones through their NTUSER.DAT, unloaded again.
+        $dbSrc | Should -Match 'ProfileList'
+        $dbSrc | Should -Match 'reg\.exe load'
+        $dbSrc | Should -Match 'reg\.exe unload'
+        # Processes, tasks, services, drivers and autostarts come from the shared helper, before and after.
+        $dbSrc | Should -Match 'sources\\remove-driver-booster-autostart\.ps1"'
+        Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\sources\remove-driver-booster-autostart.ps1') | Should -BeTrue
+        # Shared IObit folders only when no other IObit product is installed.
+        $dbSrc | Should -Match 'other IObit software is installed'
+        # Verified: a re-scan, and leftovers exit 1.
+        $dbSrc | Should -Match 'Verifying'
+        $dbSrc | Should -Match 'exit 1'
+    }
+
+    It "never resolves a shortcut through the shell (an advertised one can start an MSI repair)" {
+        # 2026-12-01: during this script's first test run an MSI repair of AdGuard ran Restart
+        # Manager, which closed FFXIV and the terminal. Shortcuts are read as bytes instead.
+        $dbSrc | Should -Not -Match '-ComObject WScript\.Shell|\.CreateShortcut\('
+    }
+
+    It "-ReportOnly changes nothing and exits 0" -Skip:(-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $before = @(Get-ChildItem 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue).Count
+        $out = & cmd.exe /c "`"$dbBat`" -ReportOnly" 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -Match 'Report only - nothing is changed'
+        @(Get-ChildItem 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue).Count | Should -Be $before
+        @(& reg.exe query HKU 2>$null | Where-Object { $_ -match 'PCSetup-DB-' }).Count | Should -Be 0
+    }
+}
+
+Describe "run log stays free of false errors" {
+    # Found reading the run-all log of 2026-12-01: everything succeeded, yet the log held a
+    # 'TerminatingError(): "System error."' and ~40 "Could not find app path for '<app>'" lines.
+    It "no setup script asks 'scoop prefix' (the transcript records its 'Could not find app path' whatever is redirected)" {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        $hits = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Include '*.ps1', '*.bat' |
+            Where-Object { $_.FullName -notmatch '\\(tests|\.git)\\' } |
+            Select-String -Pattern 'scoop(\.cmd)?\s+prefix\s+\$' |
+            Where-Object { $_.Line -notmatch '^\s*(>>"%SCRIPT%" echo\s*)?#' } |
+            ForEach-Object { "$($_.Path):$($_.LineNumber)" })
+        $hits | Should -BeNullOrEmpty
+    }
+
+    It "the step 5 menu ends with return, not exit (5.1's transcript logs that exit as a TerminatingError)" {
+        $menu = Join-Path $PSScriptRoot '..\sources\profile-folders-menu.ps1'
+        $tmp = Join-Path $env:TEMP ('pcsetup-menu-log-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+        $saved = @{ Log = $env:PCSETUP_LOG; NoMenu = $env:PCSETUP_NO_MENU; Mod = $env:PSModulePath }
+        try {
+            $env:PCSETUP_LOG = Join-Path $tmp 'menu.log'; $env:PCSETUP_NO_MENU = '1'; $env:PSModulePath = $null
+            & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $menu -DefaultDrive 'Q:' -ProfileFolder 'x' -ResultFile (Join-Path $tmp 'choice.txt') | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (Get-Content -LiteralPath (Join-Path $tmp 'choice.txt')) | Should -Contain 'ACTION=SKIP'
+            (Get-Content -LiteralPath $env:PCSETUP_LOG -Raw) | Should -Not -Match 'TerminatingError'
+        }
+        finally {
+            $env:PCSETUP_LOG = $saved.Log; $env:PCSETUP_NO_MENU = $saved.NoMenu; $env:PSModulePath = $saved.Mod
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

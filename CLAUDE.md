@@ -383,6 +383,14 @@ evidence was the PowerShell event log.
   because `sources\` is not on disk yet when it starts its transcript. Every setup script runs
   elevated, so it can always write there.
 - Step 0.1's background worker writes `<run log>-ownership.log`.
+- **The log must not hold false errors** (2026-12-01, a clean run-all whose log still read as
+  failing). Windows PowerShell 5.1's transcript writes `TerminatingError(): "System error."` for an
+  `exit` inside a block of a script whose transcript `start-log.ps1` started (the step 5 menu, which
+  now ends with `return`), and it records Scoop's `Could not find app path for '<app>'` however
+  `scoop prefix` is redirected (`2>$null 6>$null`, `*>$null`: all tried). Scoop detection is
+  therefore a check of the app's `current` folder in the account's or the global Scoop
+  (`Test-ScoopAppFolder` / `Test-ScoopApp`), never `scoop prefix`. Both are asserted in
+  `setup.tests.ps1` ("run log stays free of false errors").
 
 ### Resume after the WSL reboot
 
@@ -1096,7 +1104,7 @@ msstore-only packages, `Scope = 'machine'`, `Appx` for an MSIX, `Scoop` for the 
 replaces). Every entry is verified after install and anything that failed is listed at the end,
 with the script exiting non-zero.
 
-**winget (real installers):** Chrome, WinRAR, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code, GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun for all users), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop host, .NET 10 SDK, WezTerm, Docker Desktop, Patch My PC, Driver Booster, NVIDIA App (msstore)
+**winget (real installers):** Chrome, WinRAR, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code, GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun for all users), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop host, .NET 10 SDK, WezTerm, Docker Desktop, Patch My PC, NVIDIA App (msstore)
 **Scoop, all users (`scoop install -g`, only what has no installer):** OnTopReplica (zip-only, no release since 2018), JetBrainsMono Nerd Font (verified in `HKLM\...\Fonts` and `C:\Windows\Fonts`)
 
 > **Every account, not just the one running the setup (2026-12-01).** Rows with
@@ -1176,22 +1184,11 @@ with the script exiting non-zero.
 > menu (and 7-Zip's), the entries are absent from `Verbs()` even when they work, so test with
 > `CascadedMenu = 0` and put it back.
 
-> **Driver Booster is installed, then stripped of everything it starts on its own.** The IObit
-> installer (14.0.1) registers three scheduled tasks, all `RunLevel Highest`: *Driver Booster
-> Scheduler* and *Driver Booster Update* at every logon, and *Driver Booster SkipUAC (<user>)*,
-> which lets the app open elevated without a UAC prompt. It also launches the app at the end of the
-> install. `sources\remove-driver-booster-autostart.ps1` runs right after the winget loop and
-> removes every task, service, kernel driver, Run/RunOnce value, Startup-folder shortcut and
-> process whose path is under an `\IObit\` folder. It matches the folder, not those three names,
-> so renamed or new entries are caught too. It then re-scans and exits 1 if anything survived. The
-> app stays installed and opens normally from its shortcut, with a UAC prompt now. Measured
-> on this machine on 2026-10-01: the cleanup removed 3 tasks and the running app, and a second run
-> was a no-op. Opening the app afterwards re-created nothing (no task, Run value or service after
-> 25 s). An **upgrade** re-runs the installer, though, so `update-all.bat` runs the same cleanup
-> after its winget step. Its auto-update task is gone, so updates come from `update-all.bat`
-> (winget). It moved here from `optional/setup-optional-software.bat`. `setup.tests.ps1` registers
-> a decoy task and Run value under a temp `\IObit\` folder, runs the script under 5.1, and checks
-> both are removed and an unrelated Run value is kept.
+> **Driver Booster is no longer installed (2026-12-01, the owner's call).** It was a winget row
+> here, followed by `sources\remove-driver-booster-autostart.ps1` (its installer registers three
+> elevated logon tasks, one of them *SkipUAC*, and `update-all.bat` re-ran the cleanup after every
+> upgrade). Both are gone; `uninstall\driver-booster.bat` removes it completely and still uses that
+> helper, whose decoy test in `setup.tests.ps1` stays.
 
 > **Docker Desktop is here so `test-local.bat` can actually be run.** Without it the container
 > test only ever runs in GitHub Actions, which is how the fresh-install path went unexercised long
@@ -1727,7 +1724,6 @@ in `%ProgramFiles%\Patch My PC\Patch My PC Home Updater\`). Order and verificati
 |---|---|---|
 | Scoop | `scoop update`, then `scoop update *` and `scoop update * --global` (the all-users `-g` apps: OnTopReplica, the Nerd Font, TwitchDownloaderCLI) | `scoop status` rows that still have a Latest Version. Held packages are ignored; "Manifest removed" rows are reported as notes, not failures |
 | winget | parse `winget upgrade`, then `winget upgrade --id <id> -e --silent` **per ID** | re-parse the list; anything still there and not in the skip table |
-| Driver Booster autostarts | `sources\remove-driver-booster-autostart.ps1` (an upgrade re-registers its logon tasks) | anything under `\IObit\` still autostarting |
 | npm | `npm install -g <pkg>@latest` per outdated package, only when `npm config get prefix` is the machine prefix `C:\ProgramData\npm` (another prefix would update, or miss, a different set) | `npm outdated -g --json` entries whose current differs from latest |
 | Patch My PC | `PatchMyPC-HomeUpdater.exe /s` (silent, no GUI, exits when done) | non-zero exit code |
 
@@ -2649,6 +2645,36 @@ Removes the context menu entries added by `7-context-menu-terminal-install.bat`.
 
 ### uninstall/context-menu-take-ownership.bat
 Removes the "Take Ownership" context menu entries added by `9-context-menu-take-ownership.bat`.
+
+### uninstall/driver-booster.bat
+Removes IObit Driver Booster completely, for every account (2026-12-01, the owner's ask: "no dejar
+nada"). One self-contained `.bat` like the other uninstall scripts: it writes its PowerShell to
+`%TEMP%\temp-uninstall-driver-booster.ps1` (`>>"%SCRIPT%" echo` lines) and runs it.
+`driver-booster.bat -ReportOnly` lists what it would remove and changes nothing;
+`PCSETUP_GENERATE_ONLY=1` only writes the file (the tests parse it under 5.1). It:
+- stops IObit processes, tasks, services, drivers and autostarts through
+  `sources\remove-driver-booster-autostart.ps1`, before and after the uninstaller;
+- runs the program's own Inno uninstaller `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and waits
+  for the uninstall entry to go (Inno's first process can return before the `_iu*.tmp` copy is done);
+- removes what it leaves: `Program Files (x86)\IObit`, `ProgramData\IObit` (with `Aegis`,
+  `IObitRtt`, the `.ini` files), each profile's `AppData\Roaming|Local|LocalLow\IObit` and
+  `Temp\iobit-*`, `HKLM\SOFTWARE[\WOW6432Node]\IObit`, each account's `Software\IObit` (signed-out
+  accounts through `reg load` of their `NTUSER.DAT`, unloaded in a `finally`), the Start menu
+  folder, the Public and per-account Desktop shortcuts, App Paths and firewall rules into `\IObit\`;
+- the shared IObit parents go only when no other IObit product is installed for any account;
+- re-scans everything and exits 1 naming what is left.
+
+Nothing in the setup installs it any more: script 2's row and `update-all.bat`'s IObit cleanup
+were removed the same day.
+
+> **Shortcuts are read as bytes, never through `WScript.Shell`.** Resolving a `.lnk` through the
+> shell can call into Windows Installer for an advertised shortcut, and an MSI repair runs Restart
+> Manager, which closes every program using that product's files. On 2026-12-01, the second it
+> took the first version to finish (it resolved every Start-menu and Desktop shortcut), an MSI
+> reconfigure of AdGuard started; Restart Manager closed FFXIV and the terminal. The link is not
+> proven, since AdGuard's shortcut is not advertised and Windows logged no missing-component
+> event, but nothing here needs the shell to read a target, so it no longer uses it.
+> `setup.tests.ps1` fails if `WScript.Shell`/`CreateShortcut` comes back.
 
 ## Web Console
 

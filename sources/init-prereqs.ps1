@@ -463,10 +463,20 @@ function Invoke-Logged {
 function Test-ScoopPackageInstalled {
     param([string]$Package)
 
-    # 6>$null: "Could not find app path for 'git'" is Write-Host output, printed for every app
-    # that is (correctly) no longer a Scoop package.
-    $prefix = & scoop prefix $Package 2>$null 6>$null
-    return ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prefix))
+    # The app's 'current' junction in this account's or the global Scoop: what "scoop prefix"
+    # resolves, and a failed install has none. Not "scoop prefix" itself: for every app that is
+    # (correctly) no longer a Scoop package it prints "Could not find app path for 'git'", and the
+    # run log's transcript records that line however its output is redirected (2026-12-01: 40 such
+    # lines in one run-all log, reading like errors).
+    return (Test-ScoopAppFolder $Package)
+}
+
+function Test-ScoopAppFolder([string]$Package) {
+    $roots = @($env:SCOOP, (Join-Path $env:USERPROFILE 'scoop'), $env:SCOOP_GLOBAL, (Join-Path $env:ProgramData 'scoop')) | Where-Object { $_ }
+    foreach ($root in $roots) {
+        if (Test-Path -LiteralPath (Join-Path $root "apps\$Package\current")) { return $true }
+    }
+    return $false
 }
 
 function Install-ScoopPackage {

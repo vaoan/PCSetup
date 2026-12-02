@@ -153,13 +153,6 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     } catch { Add-Failure "winget: $($_.Exception.Message)" }
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
->>"%SCRIPT%" echo # ---------------------------------------------------------------- Driver Booster autostarts
->>"%SCRIPT%" echo # A Driver Booster upgrade re-runs its installer, which re-registers the elevated logon tasks
->>"%SCRIPT%" echo # 2-setup-windows.bat removed. Strip them again; a clean machine is a no-op.
->>"%SCRIPT%" echo Write-Section "Driver Booster autostarts"
->>"%SCRIPT%" echo ^& "%~dp0sources\remove-driver-booster-autostart.ps1"
->>"%SCRIPT%" echo if ($LASTEXITCODE -ne 0) { Add-Failure "Driver Booster autostart cleanup left items behind" }
->>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Chocolatey is no longer installed or used by the setup (2026-12-01): everything it held now
 >>"%SCRIPT%" echo # comes through winget (machine scope) or Scoop, so there is no Chocolatey step here.
 >>"%SCRIPT%" echo.
