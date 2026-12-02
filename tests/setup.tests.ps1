@@ -236,6 +236,18 @@ Describe "0-init-prereqs" {
         # Server Core has no theme engine or desktop session; the step skips there.
         $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*skipping dark mode"
     }
+    It "makes File Explorer open on This PC, not Home, next to the theme (2026-12-01)" {
+        $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
+        $script | Should -Match 'function Set-ExplorerOpensThisPC'
+        # LaunchTo: 1 = This PC, 2 = Home. Written and read back through the .NET registry API.
+        $script | Should -Match "SetValue\('LaunchTo', 1, \[Microsoft\.Win32\.RegistryValueKind\]::DWord\)"
+        $script | Should -Match "Invoke-Logged 'File Explorer opens on This PC'"
+        $script | Should -Match "PCSETUP_CI -eq '1'\) \{[^}]*File Explorer start folder"
+        # Right after the dark mode step, before anything downloads.
+        $call = $script.IndexOf("Invoke-Logged 'File Explorer opens on This PC'")
+        $call | Should -BeGreaterThan $script.IndexOf("Invoke-Logged 'Dark mode'")
+        $call | Should -BeLessThan $script.IndexOf("Invoke-Logged 'Power settings'")
+    }
     It "sets a Windows Spotlight wallpaper with dark mode, and clears the policy that blocks it" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $script | Should -Match 'WindowsSpotlight=1'
@@ -929,6 +941,30 @@ Describe "2-setup-windows" {
             $after.WorkingDirectory | Should -Be $installed
             $after.Arguments | Should -Be '--keep-me'
         } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    It "the WezTerm prompt block wraps a copy of the old prompt, never itself (2026-12-01)" {
+        # The first block saved Get-Item function:prompt - the live FunctionInfo, which the next line
+        # rewrote - so the prompt called itself until the call stack overflowed: ~20 s per prompt, and
+        # PowerShell, its admin entry and WezTerm looked like they never started.
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        $b64 = [regex]::Match($bat, "\`$profB64 = '([^']+)'").Groups[1].Value
+        $block = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+        $block | Should -Match 'PCSetup WezTerm bell notification'
+        $block | Should -Not -Match '=\s*Get-Item\s+function:prompt'
+        $block | Should -Match '_WezOrigPrompt = \$function:prompt'
+        $file = Join-Path $env:TEMP ('pcsetup-wezbell-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            [IO.File]::WriteAllText($file, $block)
+            # Loaded twice, as a profile run by hand again would be; both hosts.
+            $cmd = ". '$file'; . '$file'; `$sw = [Diagnostics.Stopwatch]::StartNew(); `$null = prompt; `$null = prompt; [int]`$sw.ElapsedMilliseconds"
+            foreach ($exe in @('powershell.exe') + @((Get-Command pwsh -ErrorAction SilentlyContinue).Source | Where-Object { $_ })) {
+                $ms = & $exe -NoProfile -ExecutionPolicy Bypass -Command $cmd
+                [int]($ms | Select-Object -Last 1) | Should -BeLessThan 3000 -Because "$exe must answer the prompt at once"
+            }
+        } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        # The old block is removed from existing profiles, and the result is verified by running the prompt.
+        $bat | Should -Match '\$profOldB64 = '
+        $bat | Should -Match "Add-Failure `"PowerShell profile \`$PROFILE \(prompt hangs\)`""
     }
     It "Patch My PC declared in the winget table" {
         $script = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw

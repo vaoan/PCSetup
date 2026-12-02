@@ -784,6 +784,12 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 > because the labels are localized. Script 2's 90 % CPU cap still applies on top. Verified under
 > 5.1 on this laptop, on battery.
 >
+> **File Explorer opens on This PC, not Home** (`Set-ExplorerOpensThisPC`, 2026-12-01, the owner's
+> ask), right after dark mode. It is Folder Options > "Open File Explorer to", stored per account
+> as `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` `LaunchTo` (DWORD: 1 = This
+> PC, 2 = Home, 3 = Downloads); written with the .NET registry API and read back, a mismatch is a
+> step 0 failure. Explorer reads it for each new window, so nothing is restarted. Skipped in CI.
+>
 > **A "Sound" shortcut goes on the desktop** (`Add-SoundDesktopShortcut`, 2026-11-29). It opens the
 > classic Sound dialog (playback and recording devices). It is the user's own `Sound.lnk`, embedded
 > byte for byte as base64. That file was dragged out of Control Panel, so it is not a file
@@ -1335,6 +1341,19 @@ Also deploys `%USERPROFILE%\.wezterm.lua` (GPU-accelerated config with Catppucci
 > content is now cast to `[string]`. Separately, `Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`
 > was an empty **folder** (since 2026-02-25, origin unknown); an empty folder there is replaced by
 > the file, a non-empty one is a failure that says so.
+>
+> **And once it was written, the block froze every PowerShell (2026-12-01).** It saved the old
+> prompt with `Get-Item function:prompt`, which returns the **live** FunctionInfo; the next line
+> (`$function:prompt = {...}`) rewrote that same object, so `& $global:_WezOrigPrompt` called the
+> new prompt itself until the call stack overflowed. Each prompt took ~20 s of CPU in 5.1, so
+> PowerShell, the "Open in PowerShell as Administrator" entry and WezTerm (which opens pwsh with the
+> same block) all looked like they never started. The block now saves `$function:prompt` (the
+> ScriptBlock, an immutable copy), is wrapped in `# >>> PCSetup WezTerm bell notification >>>`
+> markers with a load-once guard, and the old block is removed verbatim from existing profiles
+> (backup `.before-pcsetup-<stamp>`; an edited copy of it is a failure). The result is verified by
+> loading the profile in a fresh 5.1 and calling `prompt` twice: no answer within 15 s is the failure
+> `PowerShell profile <path> (prompt hangs)`. `setup.tests.ps1` runs the block in 5.1 and pwsh, loaded
+> twice, and fails if the prompt takes 3 s.
 
 ### 3-setup-node.bat
 Installs the npm-based CLI tools for every account. **Node.js LTS, npm and the machine npm prefix

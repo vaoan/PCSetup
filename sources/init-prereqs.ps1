@@ -1708,6 +1708,31 @@ function Add-SoundDesktopShortcut {
     return $false
 }
 
+function Set-ExplorerOpensThisPC {
+    # File Explorer opens on "This PC" (drives) instead of Home (2026-12-01, the owner's ask).
+    # The setting is Folder Options > General > "Open File Explorer to", stored per account as
+    # HKCU\...\Explorer\Advanced LaunchTo (DWORD): 1 = This PC, 2 = Home/Quick access,
+    # 3 = Downloads. Explorer reads it for every new window, so no restart is needed.
+    # Check -> act -> verify, through the .NET registry API like Set-DarkMode.
+    $keyPath = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath)
+    try {
+        $current = $key.GetValue('LaunchTo', $null)
+        if ($current -eq 1) {
+            Write-Host "File Explorer already opens on This PC." -ForegroundColor Yellow
+            return $true
+        }
+        $key.SetValue('LaunchTo', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+        $after = $key.GetValue('LaunchTo', $null)
+    } finally { $key.Close() }
+    if ($after -eq 1) {
+        Write-Host "File Explorer now opens on This PC instead of Home." -ForegroundColor Green
+        return $true
+    }
+    Write-Host "File Explorer start folder did not read back as This PC (LaunchTo = $after)." -ForegroundColor Red
+    return $false
+}
+
 function Enable-PCSetupGitHooks {
     # core.hooksPath = .githooks in every PCSetup checkout found (see the call site). Check -> act
     # -> verify per checkout; a checkout that already has it is left alone. Returns $true.
@@ -2098,6 +2123,14 @@ if ($env:PCSETUP_CI -eq '1') {
 }
 elseif (-not (Invoke-Logged 'Dark mode' { Set-DarkMode })) {
     $script:Failures.Add('Dark mode could not be turned on (see above)')
+}
+
+# File Explorer opens on This PC, not Home - a desktop preference like the theme above.
+if ($env:PCSETUP_CI -eq '1') {
+    Write-Host "SKIP: CI mode - skipping the File Explorer start folder (no desktop session)." -ForegroundColor Yellow
+}
+elseif (-not (Invoke-Logged 'File Explorer opens on This PC' { Set-ExplorerOpensThisPC })) {
+    $script:Failures.Add('File Explorer start folder (This PC) did not stick (see above)')
 }
 
 # Best performance, never sleep (screen still turns off), so the run - and the PC afterwards -
