@@ -198,6 +198,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     @{ Id = 'Microsoft.DirectX';               Name = 'DirectX Runtime' },
 >>"%SCRIPT%" echo     @{ Id = 'Winamp.Winamp';                   Name = 'Winamp' },
 >>"%SCRIPT%" echo     @{ Id = 'timokoessler.2FAGuard';           Name = '2FAGuard' },
+>>"%SCRIPT%" echo     @{ Id = 'Stremio.Stremio';                 Name = 'Stremio' },
 >>"%SCRIPT%" echo     @{ Id = 'Anthropic.Claude';                Name = 'Claude Desktop'; Scope = 'machine'; Appx = '*Claude*' },
 >>"%SCRIPT%" echo     @{ Id = 'Amazon.Kiro';                     Name = 'Kiro';           Scope = 'machine' },
 >>"%SCRIPT%" echo     @{ Id = 'Rufus.Rufus';                     Name = 'Rufus';          Scope = 'machine' },
@@ -343,7 +344,7 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo # -ErrorAction Stop: Set-CimInstance errors are non-terminating and used to skip the catch.
 >>"%SCRIPT%" echo try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; if (-not $cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true } -ErrorAction Stop } } catch { Write-Host "Page file setting: $($_.Exception.Message)" -ForegroundColor Yellow }
 >>"%SCRIPT%" echo if ((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).AutomaticManagedPagefile) { Write-Host "Page file: managed by Windows (applies after a reboot)." -ForegroundColor Green } else { Write-Host "Page file is still not managed by Windows." -ForegroundColor Red; Add-Failure 'system-managed page file' }
->>"%SCRIPT%" echo # The CPU cap (maximum processor state 90) and the WSL memory cap (.wslconfig) moved to step 0
+>>"%SCRIPT%" echo # The CPU cap (90 percent, laptops only) and the WSL memory cap (.wslconfig) moved to step 0
 >>"%SCRIPT%" echo # (0-init-prereqs.bat), which owns power settings and WSL. One owner per thing.
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo # Discord and Discord Canary: direct downloads run with Discord's own -s switch. winget cannot do
@@ -373,6 +374,20 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo     if ($discordExit -eq 0) { Write-Host "$($discord.Name) is installed and healthy." -ForegroundColor Green }
 >>"%SCRIPT%" echo     else { Write-Host "$($discord.Name) is NOT healthy (repair-discord exit $discordExit; see above)." -ForegroundColor Red; Add-Failure $discord.Name }
 >>"%SCRIPT%" echo }
+>>"%SCRIPT%" echo # Stremio's addons (2026-12-12): the winget row above installs Stremio (per-user: its Nullsoft
+>>"%SCRIPT%" echo # installer has no all-users mode), sources\stremio-addons.ps1 adds the addons of its table and
+>>"%SCRIPT%" echo # verifies them after a restart of the app. It opens Stremio for a few seconds to read its
+>>"%SCRIPT%" echo # addons and closes it again. Child process with its own log, like Discord.
+>>"%SCRIPT%" echo if (Test-WingetApp 'Stremio.Stremio') {
+>>"%SCRIPT%" echo     Write-Host "Installing/checking Stremio's addons..." -ForegroundColor Cyan
+>>"%SCRIPT%" echo     $runLog = $env:PCSETUP_LOG
+>>"%SCRIPT%" echo     if ($runLog) { $env:PCSETUP_LOG = Join-Path (Split-Path -Parent $runLog) ([IO.Path]::GetFileNameWithoutExtension($runLog) + "-stremio-addons.log") }
+>>"%SCRIPT%" echo     ^& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0sources\stremio-addons.ps1" 2^>^&1 ^| ForEach-Object { Write-Host "  $_" }
+>>"%SCRIPT%" echo     $stremioExit = $LASTEXITCODE
+>>"%SCRIPT%" echo     $env:PCSETUP_LOG = $runLog
+>>"%SCRIPT%" echo     if ($stremioExit -eq 0) { Write-Host "Stremio's addons are installed." -ForegroundColor Green }
+>>"%SCRIPT%" echo     else { Write-Host "Stremio's addons are NOT all installed (stremio-addons exit $stremioExit; see above)." -ForegroundColor Red; Add-Failure 'Stremio addons' }
+>>"%SCRIPT%" echo } else { Write-Host "Stremio is not installed, so its addons are skipped (the Stremio row above already failed)." -ForegroundColor Yellow }
 >>"%SCRIPT%" echo # Chrome Remote Desktop's host is the winget row Google.ChromeRemoteDesktopHost (machine MSI, the same
 >>"%SCRIPT%" echo # file Google serves) - it used to be a direct download here, unchecked beyond the folder existing.
 >>"%SCRIPT%" echo.
@@ -680,6 +695,10 @@ if exist "%SCRIPT%" del "%SCRIPT%" >nul
 >>"%SCRIPT%" echo }
 >>"%SCRIPT%" echo.
 >>"%SCRIPT%" echo Write-Host ""
+>>"%SCRIPT%" echo # AdGuard's network driver can only be chosen in its own window: check it, say what to do.
+>>"%SCRIPT%" echo . "%~dp0sources\adguard-driver.ps1"
+>>"%SCRIPT%" echo Show-AdGuardDriverNote
+
 >>"%SCRIPT%" echo if ($failures.Count -gt 0) {
 >>"%SCRIPT%" echo     Write-Host "Windows setup finished with failures: $($failures -join ', ')" -ForegroundColor Red
 >>"%SCRIPT%" echo     Write-Host "Re-run this script to retry them." -ForegroundColor Yellow

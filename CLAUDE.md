@@ -129,7 +129,7 @@ installed or configured really ended up right, so later files can trust it. Conc
 
   | Thing | Owner |
   |---|---|
-  | winget (App Installer), Git, gh (MSI), 7-Zip (MSI, also Scoop's extractor), Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, the machine PATH order, Python, VC++ (Microsoft's installers), .NET 8/9 runtimes, Java, nvm-windows 2.x + Node.js (per user) + the machine npm prefix `C:\ProgramData\npm`, WSL + Ubuntu + `.wslconfig`, power settings + the 90 % CPU cap, the ACL of `C:\ProgramData\PCSetup` | step 0 |
+  | winget (App Installer), Git, gh (MSI), 7-Zip (MSI, also Scoop's extractor), Scoop + the `extras`/`versions`/`java`/`nerd-fonts` buckets, the machine PATH order, Python, VC++ (Microsoft's installers), .NET 8/9 runtimes, Java, nvm-windows 2.x + Node.js (per user) + the machine npm prefix `C:\ProgramData\npm`, WSL + Ubuntu + `.wslconfig`, power settings + the 90 % CPU cap (laptops only), the ACL of `C:\ProgramData\PCSetup` | step 0 |
   | ownership of every drive except Windows' | 0.1 |
   | cloudflared (winget MSI), the GUI apps, Docker Desktop | 2 |
   | the npm CLIs (codex, copilot, pnpm) | 3 |
@@ -147,6 +147,7 @@ installed or configured really ended up right, so later files can trust it. Conc
   something uninstalled is a failure that names the way out. The few deliberate exceptions are:
   - a pending reboot;
   - Chrome as default browser (Windows blocks it);
+  - AdGuard's network driver (only its own window can change it);
   - .NET 3.5 (nothing depends on it);
   - plugins no repo lists.
 - **A check that could not run is a failure, not a pass.** This covers a Driver Booster scan that
@@ -158,7 +159,7 @@ installed or configured really ended up right, so later files can trust it. Conc
   and a per-user copy left by an older run is migrated: closed, uninstalled from the user scope,
   installed machine-wide, verified. A same-package MSIX is provisioned rather than uninstalled,
   because uninstalling it deletes the app's data. The per-user exceptions are the apps with no
-  machine installer at all: Telegram, 2FAGuard (only a portable zip), Spotify (Store),
+  machine installer at all: Telegram, 2FAGuard (only a portable zip), Stremio (per-user Nullsoft installer), Spotify (Store),
   Prism Launcher, XIVLauncher, FFLogs, Re:MakePlace and the Unlock PDF shortcuts (the jar lives
   in the private Documents). Each one is named where it is installed. **Node.js is one too since
   2026-12-02**: it comes from nvm-windows 2.x, whose free build installs only per user (see step 0).
@@ -703,7 +704,7 @@ later script assumes, every piece for all accounts and verified by running it (`
 `git`, `gh`, `7z`, `python`, `java`, `node`, `npm`): **winget** (made to run), **Git** (installer,
 before anything needs it), Scoop + buckets, **gh** and **7-Zip** (MSIs), Python and Temurin JDK
 17/8 (installers), the **VC++** runtimes (Microsoft's installers), **.NET 8/9** desktop runtimes,
-**nvm-windows + Node.js** (per user) + the machine npm prefix, the 90 % CPU cap, and the WSL2
+**nvm-windows + Node.js** (per user) + the machine npm prefix, the 90 % CPU cap (laptops), and the WSL2
 prerequisites with the `.wslconfig` memory cap. **No Chocolatey** since 2026-12-01: it is retired
 when an older run left it (`Remove-UnusedChocolatey` removes a Chocolatey that holds no package but
 itself - folder, PATH entry, `Chocolatey*` variables - and names the packages of one that still
@@ -895,7 +896,7 @@ holds some instead of orphaning them). Done on this PC 2026-12-01.
 > written instead, because Administrators only get ReadKey on that key. So the other source is
 > reported as a yellow note. Elsewhere it activates the High performance plan (`SCHEME_MIN`,
 > duplicated if missing). Every value is read back. `/query` is parsed by its last two hex values,
-> because the labels are localized. Script 2's 90 % CPU cap still applies on top. Verified under
+> because the labels are localized. On a laptop the 90 % CPU cap still applies on top. Verified under
 > 5.1 on this laptop, on battery.
 >
 > **File Explorer opens on This PC, not Home** (`Set-ExplorerOpensThisPC`, 2026-12-01, the owner's
@@ -1211,7 +1212,7 @@ msstore-only packages, `Scope = 'machine'`, `Appx` for an MSIX, `Scoop` for the 
 replaces). Every entry is verified after install and anything that failed is listed at the end,
 with the script exiting non-zero.
 
-**winget (real installers):** Chrome, WinRAR, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code, GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun for all users), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop host, .NET 10 SDK, WezTerm, Docker Desktop, Patch My PC, NVIDIA App (msstore)
+**winget (real installers):** Chrome, WinRAR, VLC, Spotify (msstore), HandBrake, ShareX, Notepad++, Telegram, qBittorrent, cloudflared, Firefox, PuTTY, WinSCP, BleachBit, WizTree, EarTrumpet (MSIX; HKCU Run entry through its package app ID), Sourcetree, VS Code, GitHub Desktop, OnlyOffice, Streamlabs Desktop, Clink (autorun for all users), Bulk Crap Uninstaller, K-Lite Codec Pack Mega, pCloud Drive, Remote Desktop Manager, AdGuard, ProtonVPN, DirectX Runtime, Winamp, 2FAGuard, Stremio (+ its addons, see below), Claude Desktop, Kiro, Rufus, PowerShell 7, Chrome Remote Desktop host, .NET 10 SDK, WezTerm, Docker Desktop, Patch My PC, NVIDIA App (msstore)
 **Scoop, all users (`scoop install -g`, only what has no installer):** OnTopReplica (zip-only, no release since 2018), JetBrainsMono Nerd Font (verified in `HKLM\...\Fonts` and `C:\Windows\Fonts`)
 
 > **Every account, not just the one running the setup (2026-12-01).** Rows with
@@ -1308,6 +1309,12 @@ with the script exiting non-zero.
 > Windows Server Core image needs Windows containers —
 > `& "$env:ProgramFiles\Docker\Docker\DockerCli.exe" -SwitchDaemon` with Docker running, or
 > right-click the tray icon → *Switch to Windows containers*.
+> **The CPU cap is for laptops only since 2026-12-18 (the owner's call).** The desktop (Ryzen 9
+> 9950X3D) ran at about 60 C and the cap only slowed it down. `Test-IsLaptop` asks for
+> `PCSystemType` 2 or a portable chassis type, never for a battery: a desktop on a USB UPS has one.
+> On a desktop step 0 puts an old 90 back to 100 and leaves any other value alone. A PC type that
+> cannot be read is a failure and changes nothing.
+>
 > **Laptop limits after the 2026-11-20 FFXIV crashes: CPU max 90 %, WSL capped at 4 GB.** Since
 > 2026-12-01 step 0 owns both (`Set-CpuMaxProcessorState`, `Set-WslMemoryCap`): `PROCTHROTTLEMAX`
 > 90 on AC and DC in every power plan (at 100 % the i9-14900HX overheated), read back per plan,
@@ -1320,6 +1327,59 @@ with the script exiting non-zero.
 > login restarted it. `AutoLoadNavmesh` was set to `false` in Me's `pluginConfigs\vnavmesh.json`.
 > Read `dalamud.log` by counting lines per `[Plugin]` per minute; the multi-MB size is Dalamud's
 > `TROUBLESHOOTING:` blob repeated per plugin load, not an error.
+
+> **Stremio and its addons (2026-12-12, the owner's ask).** Stremio is the winget row
+> `Stremio.Stremio` (4.x; per-user exception: its Nullsoft installer only installs into
+> `%LOCALAPPDATA%\Programs\LNV\Stremio-4`, HKCU uninstall entry). After the winget loop, script 2
+> runs `sources\stremio-addons.ps1` as a child process (own log `<run log>-stremio-addons.log`); a
+> non-zero exit is the failure `Stremio addons`. The addons are one table in that file
+> (`Get-StremioAddonList`: WatchHub, OpenSubtitles v3, Torrentio). Add one by adding a row with
+> its manifest URL. `-ReportOnly` lists what is missing and changes nothing.
+> - **Where addons live:** the web app's localStorage (`addons`, `addonsLastModified`), a LevelDB
+>   in the QtWebEngine profile, so nothing writes it from outside. The helper starts `stremio.exe`
+>   with `QTWEBENGINE_REMOTE_DEBUGGING=<free port>` (Qt's own switch, loopback only) and calls the
+>   app's own service over the DevTools protocol: `API.addons.save()` / `.load()` /
+>   `API.pushAddonCollection()`. The WebSocket client is .NET's, so it needs no node.
+> - **Account or not (the owner's choice):** with nobody signed in (a fresh PC) the addons are
+>   local to this Windows account. With an account signed in, `pushAddonCollection` also uploads
+>   the collection, so the addons reach the other devices. Then the account's collection is pulled
+>   first, and nothing is pushed when that pull fails: a stale local list must not overwrite a
+>   newer one from another device.
+> - **Verify:** after adding, Stremio is closed through its own `quit` event, started again, and
+>   the list is read back from the new process. Every run opens Stremio (a minimized window is requested) for ~7 s to
+>   read the list (12 s when it adds); a Stremio that was open is closed first and reopened
+>   through `explorer.exe`, unelevated.
+> - **Traps met building it (each has a test in `sources.tests.ps1`):**
+>   - Stremio prints its player's and server's log on stdout. Inherited, it filled the caller's
+>     output and held its pipe open; the helper redirects both streams and drops them.
+>   - After `quit` the DevTools reply never comes, and under 5.1 `ReceiveAsync(...).Result` on
+>     that dead connection never returned, cancellation token or not: the helper hung with
+>     Stremio already closed. Every wait is `Task.Wait(ms)` now, the quit call does not wait for
+>     an answer, and the socket is aborted instead of closed.
+>   - `stremio.exe` runs elevated from a folder the user can write, so it must be signed by
+>     `O=Smart Code OOD` or it is not started.
+>   - **The Pirate Bay+ was asked for and is not in the table:** `thepiratebay-plus.strem.fun` no
+>     longer resolves and Stremio's catalog does not list it. A dead row fails every run. The
+>     catalog (`api.strem.io/addonscollection.json`) has no install counts, so "most popular" is
+>     a fixed list.
+> - It needs a desktop session and the network (the web app loads from `app.strem.io`). Without
+>   them (PowerShell Direct in the VM test) the page never opens and that is a failure after 90 s.
+> - Tested on this PC 2026-12-12 with an account signed in: Torrentio added, verified after the
+>   restart, a second run found everything installed (exit 0). The path with no account is
+>   covered only by the node test with a fake page, and the call from an elevated script 2 was
+>   not run (the functions were run unelevated).
+
+> **AdGuard must use the SockFilter network driver, and only a person can choose it (2026-12-18).**
+> With the default WFP driver (`adgnetworkwfpdrv.sys`) Silver Palace froze for 100-400 ms many
+> times a minute: CPU traces showed the game's network thread inside that driver during the freezes.
+> The worst 50 s with AdGuard had 68 freezes over 100 ms, 100 s without it had none, and 100 s on
+> SockFilter had three of about 185 ms (their cause was not checked). The 2026-12-17 blue screen
+> (`0xD1`, P1=8 P2=2 P3=0) matches AdguardForWindows issue #6296, filed against the same driver.
+> AdGuard 8.0.5604 has no documented switch, policy or file for the driver, and its settings
+> database looks encrypted. So `sources\adguard-driver.ps1` only **checks** the running driver and
+> prints a "TO DO BY HAND" note, at the end of script 2 and again at the end of `run-all`. It is a
+> note, not a failure, like Chrome as default browser. The 90 % CPU cap was tested the same night
+> and was not the cause.
 
 **Direct download:** Discord, Discord Canary (both through `sources\repair-discord.ps1`, see below), IceDrive (+ Dokan)
 
@@ -2566,16 +2626,33 @@ XIVProfiles copies from `Me`), `XIVProfiles\New-PortableShortcut.ps1`, `optional
 
 ### optional/installers/ - one installer per program, on demand
 
-One `.bat` + `.ps1` pair per program (`install-<program>.bat`), for things that are not part of the
-numbered setup but should install the same way: newest version available, **auto-elevated, for
-every Windows account**, unattended, check -> act -> verify -> record, exit non-zero on failure. Same
-conventions as the numbered scripts (CRLF `.bat`, `set "PSModulePath="`, ASCII `.ps1` that also
-auto-elevates and forwards its parameters, nothing hardcoded that the program's own records can
-tell). The `.ps1` dot-sources `..\..\sources\status-line.ps1` for the live status line.
-`setup.tests.ps1` (`optional installers`) checks every `.bat` in the folder automatically: CRLF,
-elevation, `PSModulePath`, argument forwarding, and that its `.ps1` is ASCII and parses under 5.1.
-Add a program by adding a pair; the generic tests pick it up.
+**One `.bat` per program** (`install-<program>.bat`, 2026-12-17, the owner's ask; until then each
+was a `.bat` + `.ps1` pair), for things that are not part of the numbered setup but should install
+the same way: newest version available, **auto-elevated, for every Windows account**, unattended,
+check -> act -> verify -> record, exit non-zero on failure. Same conventions as the numbered scripts
+(CRLF, `set "PSModulePath="`, ASCII, nothing hardcoded that the program's own records can tell).
 
+- **Shape of the file.** The CMD part is ~40 lines; the PowerShell follows the line
+  `#PCSETUP-POWERSHELL`, verbatim (no `echo` lines, so no CMD escaping). The `.bat` writes that
+  text to `%TEMP%\pcsetup-install-<program>.ps1`, runs it with its arguments and deletes it.
+  CMD stops reading at `exit /b`, so it never sees the PowerShell.
+- **The PowerShell cannot use `$PSScriptRoot` or `$PSCommandPath`** (it runs from `%TEMP%`). The
+  `.bat` hands it its own folder in `PCSETUP_INSTALLER_DIR`; `sources\status-line.ps1` is found
+  from there. Elevation is the `.bat`'s job; the PowerShell only refuses to run unelevated.
+- `PCSETUP_GENERATE_ONLY=1` writes the `.ps1` and stops. `setup.tests.ps1` (`optional installers`)
+  checks every `.bat` in the folder: CRLF, elevation, `PSModulePath`, argument forwarding, no
+  `.ps1` beside it, and that the text it writes equals its own tail and parses under 5.1.
+- Add a program by adding one `.bat` with the same head; the generic tests pick it up.
+
+#### install-driver-booster.bat
+
+IObit Driver Booster, optional (the setup stopped installing it on 2026-12-01). winget
+`IObit.DriverBooster --silent` (IObit's Inno setup, into `Program Files (x86)\IObit`, HKLM entry,
+so every account has it), verified by its uninstall entry and `DriverBooster.exe` signed by IObit.
+Then `sources\remove-driver-booster-autostart.ps1` removes the logon tasks, services and
+autostarts the installer adds; that runs on every pass, because an update puts them back.
+`uninstall\driver-booster.bat` removes it completely. **Written 2026-12-17 and not run for real**:
+only generated and parsed under 5.1.
 #### install-league-of-legends.bat
 
 Riot Client + League of Legends from Riot's own `installer/current/live.<region>.exe` (default
@@ -2643,6 +2720,38 @@ modify (see below). Measured 2026-11-30 (itch-setup 1.31.0, itch 26.22.0):
 - Tested on this PC: fresh install through the `.bat`, then a second run (up to date, nothing
   touched). Not tested by signing in as a second account; that relies on `--install-dir`.
   Log: `%LOCALAPPDATA%\PCSetup\install-itch.log`, itch-setup's own `%TEMP%\itch-setup-log.txt`.
+
+#### install-silver-palace.bat
+
+The Silver Palace PC launcher (Elementa), from the URL behind "Official PC Download" on
+`silverpalace.elementagames.com` (`hestore.elementagames.com/api/he/download?appId=sdk_launchen_prod...`
+-> `SilverPalace_<version>.exe`), Authenticode-checked (signer *ELEMENTA GAMES PTE. LTD.*). No
+winget package, no Steam release. Measured 2026-12-13 (installer 1.2.8.2345): 233 MB, ~2 min
+with the clicks.
+
+- **It is the one installer here that is not unattended, and it cannot be.** The installer is
+  Elementa's own Qt program with no silent switch (its strings hold no command-line option). A
+  person ticks the Terms of Service box and presses *Quick Install*; the script prints those
+  steps, waits for the window (30 min at most) and does everything else alone. Accepting the
+  terms is the person's, so nothing clicks for them.
+- **Where it goes:** Quick Install picks the drive itself (`D:\SilverPalaceLauncherGlobal` on
+  this PC, not Program Files). It registers `HKLM\...\Uninstall\SilverPalaceLauncherGlobal`
+  (`DisplayName` "Silver Palace", publisher Happyelements), gives Everyone full control of the
+  folder, and writes a Public Desktop shortcut. Detection reads that entry, never a fixed path.
+- **Shortcuts target `<dir>\Launcher.exe`, never the versioned folder.** The real launcher is
+  `<dir>\<version>\SilverPalaceLauncherGlobal.exe`, and it updates itself into a new version
+  folder. The first draft found that exe by a recursive search and pointed the shortcut there.
+  The installer's Start menu folder is for this account only, so the script writes
+  `Silver Palace.lnk` (`Launcher.exe --from-startmenu`) into the all-users Start menu and
+  removes this account's duplicate (its "Uninstall Silver Palace" shortcut stays).
+- **The launcher always runs elevated** (`requireAdministrator` in its manifest; UAC on every
+  start). So, unlike Riot and itch, it is not closed and reopened "unelevated": that only added a
+  second UAC prompt. The script does not open it at all; *Finish and Open* is the person's choice.
+- **The game** (Elementa recommends 115 GB free) downloads inside the launcher after a sign-in.
+  The script notes when the launcher's drive has less than that.
+- A re-run with the launcher installed skips the installer (the launcher updates itself) and only
+  verifies. Log: `%LOCALAPPDATA%\PCSetup\install-silver-palace.log`.
+- Tested on this PC: a real install through the `.bat`, then a second run (already installed).
 
 ### optional/setup-makeplace-ffxiv.bat
 Downloads and installs Re:MakePlace (community-maintained fork) directly from GitHub. Re:MakePlace is a standalone FFXIV housing layout preview/editor tool that lets you design and share housing layouts. Installs to `Documents\ReMakePlace`: it has no installer and writes into its own folder, so it is a per-user copy, kept in the private Documents. Launches the app after installation.

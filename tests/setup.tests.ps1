@@ -218,9 +218,9 @@ Describe "0-init-prereqs" {
         $s = Get-Content (Join-Path $PSScriptRoot "..\sources\init-prereqs.ps1") -Raw
         $s | Should -Match 'powercfg /setacvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
         $s | Should -Match 'powercfg /setdcvalueindex \$s SUB_PROCESSOR PROCTHROTTLEMAX 90'
-        $s | Should -Match "Failures\.Add\('CPU maximum processor state 90'\)"
+        $s | Should -Match "Failures\.Add\('CPU maximum processor state \(see above\)'\)"
         # The 90 % cap comes after the power plan is chosen, so it covers that plan too.
-        $s.IndexOf("Invoke-Logged 'CPU maximum 90 percent'") | Should -BeGreaterThan $s.IndexOf("Invoke-Logged 'Power settings'")
+        $s.IndexOf("Invoke-Logged 'CPU maximum processor state'") | Should -BeGreaterThan $s.IndexOf("Invoke-Logged 'Power settings'")
         # An existing .wslconfig is the user's and is never overwritten.
         $s | Should -Match 'function Set-WslMemoryCap'
         $s | Should -Match 'if \(-not \(Test-Path -LiteralPath \$wslCfg\)\) \{'
@@ -722,6 +722,15 @@ Describe "2-setup-windows" {
         $bat | Should -Match 'if \(\$requiresGpu -and -not \(Test-GpuVendor \$requiresGpu\)\)'
         $bat | Should -Match 'elseif \(\$optional\) \{ Write-Host "\$displayName did not install; optional, continuing\."'
         $bat | Should -Match 'Install-WingetApp \$entry\.Id \$entry\.Name \$entry\.Source \$entry\.RequiresGpu \(\[bool\]\$entry\.Optional\)'
+    }
+    It "Stremio is a winget row and its addons are added and verified by sources\stremio-addons.ps1" {
+        $bat = Get-Content (Join-Path $PSScriptRoot "..\2-setup-windows.bat") -Raw
+        # Per-user: its Nullsoft installer has no all-users mode, so no Scope = 'machine'.
+        $bat | Should -Match "@\{ Id = 'Stremio\.Stremio';\s+Name = 'Stremio' \}"
+        $bat | Should -Match 'sources\\stremio-addons\.ps1" 2\^>\^&1 \^\| ForEach-Object'
+        $bat | Should -Match "Add-Failure 'Stremio addons'"
+        # The addons step comes after the winget loop that installs Stremio.
+        $bat.IndexOf('sources\stremio-addons.ps1" 2') | Should -BeGreaterThan $bat.IndexOf('foreach ($entry in $wingetApps)')
     }
     It "Discord and Discord Canary are installed and verified by sources\repair-discord.ps1, never with -s or winget" {
         # -s lays the files down without registering the host in installer.db, so Discord usually
@@ -2048,7 +2057,7 @@ Describe "ownership and all-users refactor" {
         $setup | Should -Match 'PCSetup\\reboot-required\.flag'
     }
     It "install-itch checks the installed itch-setup's signature before running --upgrade" {
-        $i = Get-Content (Join-Path $PSScriptRoot '..\optional\installers\install-itch.ps1') -Raw
+        $i = Get-Content (Join-Path $PSScriptRoot '..\optional\installers\install-itch.bat') -Raw
         $i.IndexOf('if (-not (Test-ItchSigned $setupExe))') | Should -BeGreaterThan 0
         $i.IndexOf('if (-not (Test-ItchSigned $setupExe))') | Should -BeLessThan $i.IndexOf("'--upgrade', '--silent'")
     }
@@ -2707,20 +2716,55 @@ Describe "optional installers" {
         ($raw -replace "`r`n", '') | Should -Not -Match "`n"
         $raw | Should -Match 'net session >nul 2>&1'
         $raw | Should -Match 'set "PSModulePath="'
-        $raw | Should -Match '\.ps1" %\*'
+        $raw | Should -Match '-File "%PCSETUP_PS1%" %\*'
     }
 
-    It "<Name>'s .ps1 is ASCII, elevates and parses under Windows PowerShell 5.1" -ForEach $installerBats {
-        $ps1 = [IO.Path]::ChangeExtension($Path, '.ps1')
-        Test-Path -LiteralPath $ps1 | Should -BeTrue
-        @([IO.File]::ReadAllBytes($ps1) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
-        (Get-Content -LiteralPath $ps1 -Raw) | Should -Match 'WindowsBuiltInRole\]::Administrator'
-        $out = & $ps51 -NoProfile -Command "`$e = `$null; [void][Management.Automation.Language.Parser]::ParseFile('$ps1', [ref]`$null, [ref]`$e); `$e.Count"
+    # One file per installer (2026-12-17, the owner's ask): the PowerShell lives in the .bat, under
+    # the #PCSETUP-POWERSHELL line, and the .bat writes it to %TEMP% before running it.
+    It "<Name> is the only file of its installer and writes its own PowerShell, which parses under 5.1" -ForEach $installerBats {
+        Test-Path -LiteralPath ([IO.Path]::ChangeExtension($Path, '.ps1')) | Should -BeFalse
+        @([IO.File]::ReadAllBytes($Path) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+        $lines = [IO.File]::ReadAllLines($Path)
+        $at = [Array]::IndexOf($lines, '#PCSETUP-POWERSHELL')
+        $at | Should -BeGreaterThan 0
+        $body = $lines[($at + 1)..($lines.Length - 1)]
+        # The text runs from a temporary file, so it cannot know its own folder or relaunch itself.
+        ($body -join "`n") | Should -Not -Match '\$PSScriptRoot|\$PSCommandPath'
+        ($body -join "`n") | Should -Match 'WindowsBuiltInRole\]::Administrator'
+
+        $tmp = Join-Path $TestDrive ([IO.Path]::GetFileNameWithoutExtension($Path))
+        $null = New-Item -ItemType Directory -Path $tmp -Force
+        $oldTemp = $env:TEMP; $oldGen = $env:PCSETUP_GENERATE_ONLY
+        try {
+            $env:TEMP = $tmp; $env:PCSETUP_GENERATE_ONLY = '1'
+            & cmd.exe /c "`"$Path`"" | Out-Null
+            $LASTEXITCODE | Should -Be 0
+        } finally { $env:TEMP = $oldTemp; $env:PCSETUP_GENERATE_ONLY = $oldGen }
+        $made = Join-Path $tmp ('pcsetup-' + [IO.Path]::GetFileNameWithoutExtension($Path) + '.ps1')
+        Test-Path -LiteralPath $made | Should -BeTrue
+        @([IO.File]::ReadAllLines($made)) | Should -Be $body
+        $out = & $ps51 -NoProfile -Command "`$e = `$null; [void][Management.Automation.Language.Parser]::ParseFile('$made', [ref]`$null, [ref]`$e); `$e.Count"
         $out | Should -Be '0'
     }
 
+    It "Driver Booster comes from winget, is verified by its uninstall entry and signature, and loses its autostarts" {
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-driver-booster.bat") -Raw
+        $ps1 | Should -Match "\`$wingetId = 'IObit\.DriverBooster'"
+        $ps1 | Should -Match '--disable-interactivity'
+        $ps1 | Should -Match 'Get-AuthenticodeSignature'
+        $ps1 | Should -Match '\[Il\]Obit Co'
+        # The exe is in a versioned folder that only DisplayIcon names; a silent setup can hang on its own updater.
+        $ps1 | Should -Match 'DisplayIcon'
+        $ps1 | Should -Match 'Get-Process -Name AutoUpdate'
+        $ps1 | Should -Match 'remove-driver-booster-autostart\.ps1'
+        # The cleanup runs on every pass (an update puts the tasks back), not only after an install.
+        $ps1.IndexOf('-File $autostartHelper') | Should -BeGreaterThan $ps1.IndexOf('if (-not $found) {')
+        # Optional means optional: no numbered script installs it.
+        Get-ChildItem (Join-Path $PSScriptRoot '..') -Filter '*.bat' -File | Where-Object { $_.Name -match '^\d' } |
+            ForEach-Object { (Get-Content $_.FullName -Raw) | Should -Not -Match 'IObit\.DriverBooster' }
+    }
     It "League of Legends comes from Riot's current installer, signature-checked, for all users" {
-        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-league-of-legends.ps1") -Raw
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-league-of-legends.bat") -Raw
         $ps1 | Should -Match 'installer/current/live\.'
         $ps1 | Should -Match 'Get-AuthenticodeSignature'
         $ps1 | Should -Match "--skip-to-install"
@@ -2735,7 +2779,7 @@ Describe "optional installers" {
     }
 
     It "itch goes to one shared folder that every account's shortcut and link handler point at" {
-        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-itch.ps1") -Raw
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-itch.bat") -Raw
         $ps1 | Should -Match 'itch\.io/app/download\?platform=windows'
         $ps1 | Should -Match 'Get-AuthenticodeSignature'
         $ps1 | Should -Match "Join-Path \`$env:ProgramFiles 'itch'"
@@ -2746,6 +2790,25 @@ Describe "optional installers" {
         $ps1 | Should -Match 'Registry\]::LocalMachine\.CreateSubKey\("SOFTWARE\\Classes\\\$proto"\)'
         $ps1 | Should -Match 'S-1-5-32-545'
         $ps1 | Should -Match 'explorer\.exe'
+    }
+
+    It "Silver Palace comes from Elementa's own download, signature-checked, with shortcuts on the stable Launcher.exe" {
+        $ps1 = Get-Content (Join-Path $PSScriptRoot "..\optional\installers\install-silver-palace.bat") -Raw
+        $ps1 | Should -Match 'hestore\.elementagames\.com/api/he/download\?appId=sdk_launchen_prod'
+        $ps1 | Should -Match 'Get-AuthenticodeSignature'
+        $ps1 | Should -Match 'O=ELEMENTA GAMES PTE'
+        # The launcher updates itself into a new <version> folder; a shortcut into that folder dies
+        # with the next update (the first draft pointed there).
+        $ps1 | Should -Match "\`$launcherName = 'Launcher\.exe'"
+        $ps1 | Should -Not -Match 'Get-ChildItem[^\r\n]*-Recurse'
+        $ps1 | Should -Match "CommonPrograms"
+        # The installer has no silent mode: nothing may pretend otherwise by passing a switch, and
+        # the wait on its window is bounded.
+        $ps1 | Should -Not -Match "(?i)ArgumentList\s+'/S'"
+        $ps1 | Should -Match 'WaitForExit\(\$waitMinutes'
+        # The real launcher is requireAdministrator, so reopening it "unelevated" only adds a UAC
+        # prompt: the script must not start it.
+        $ps1 | Should -Not -Match 'explorer\.exe"'
     }
 }
 

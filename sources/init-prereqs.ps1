@@ -1169,29 +1169,57 @@ function Set-WslMemoryCap {
     return $true
 }
 
-# CPU maximum processor state 90 % on AC and DC in EVERY power plan (after the 2026-11-20 FFXIV
-# crashes: at 100 % the i9-14900HX overheated). Moved here from 2-setup-windows.bat: step 0 owns
-# the power settings. Verified per plan by the last two hex values of /query (current AC, DC);
-# the labels around them are localized. Returns $true when every plan reads back 90/90.
-function Set-CpuMaxProcessorState {
-    $cpuBad = @()
-    $plans = @(powercfg /list | Select-String -Pattern '[0-9a-f-]{36}' | ForEach-Object { $_.Matches[0].Value })
-    foreach ($s in $plans) {
-        powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
-        powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
-        $hex = @([regex]::Matches(((powercfg /query $s SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '), '0x[0-9a-fA-F]+') | ForEach-Object { [Convert]::ToInt32($_.Value, 16) })
-        if ($hex.Count -lt 2 -or $hex[-2] -ne 90 -or $hex[-1] -ne 90) { $cpuBad += $s }
-    }
-    powercfg /setactive SCHEME_CURRENT | Out-Null
-    if ($plans.Count -eq 0) { Write-Host "powercfg /list returned no power plans." -ForegroundColor Red; return $false }
-    if ($cpuBad.Count -gt 0) {
-        Write-Host "CPU maximum 90 percent did not stick in: $($cpuBad -join ', ')" -ForegroundColor Red
-        return $false
-    }
-    Write-Host "CPU maximum processor state: 90 percent in every power plan ($($plans.Count))." -ForegroundColor Green
-    return $true
+# Is this a laptop? Asked of the firmware's own description, never of "has a battery": a desktop
+# on a USB UPS has a Win32_Battery too. Throws when Windows cannot be asked.
+function Test-IsLaptop {
+    if ([int](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).PCSystemType -eq 2) { return $true }   # 2 = Mobile
+    # Portable, laptop, notebook, hand held, sub notebook, tablet, convertible, detachable
+    $portable = 8, 9, 10, 11, 14, 30, 31, 32
+    $chassis = @(Get-CimInstance Win32_SystemEnclosure -ErrorAction Stop | ForEach-Object { $_.ChassisTypes })
+    return (@($chassis | Where-Object { $portable -contains [int]$_ }).Count -gt 0)
 }
 
+# Current AC and DC maximum processor state of a plan: the last two hex values of /query (the
+# labels around them are localized). Nothing when it cannot be read.
+function Get-CpuMaxProcessorState([string]$Plan) {
+    $hex = @([regex]::Matches(((powercfg /query $Plan SUB_PROCESSOR PROCTHROTTLEMAX) -join ' '), '0x[0-9a-fA-F]+') | ForEach-Object { [Convert]::ToInt32($_.Value, 16) })
+    if ($hex.Count -ge 2) { $hex[-2]; $hex[-1] }
+}
+
+# LAPTOPS: CPU maximum processor state 90 % on AC and DC in EVERY power plan (after the 2026-11-20
+# FFXIV crashes: at 100 % the i9-14900HX overheated). DESKTOPS are not capped (2026-12-18, the
+# owner's call): the 90 an older run left is put back to 100; any other value is the user's and
+# stays. Step 0 owns the power settings. Returns $true when every plan reads back right.
+function Set-CpuMaxProcessorState {
+    try { $laptop = Test-IsLaptop }
+    catch { Write-Host "Could not tell whether this PC is a laptop: $($_.Exception.Message)" -ForegroundColor Red; return $false }
+    $plans = @(powercfg /list | Select-String -Pattern '[0-9a-f-]{36}' | ForEach-Object { $_.Matches[0].Value })
+    if ($plans.Count -eq 0) { Write-Host "powercfg /list returned no power plans." -ForegroundColor Red; return $false }
+    $cpuBad = @()
+    foreach ($s in $plans) {
+        $now = @(Get-CpuMaxProcessorState $s)
+        if ($laptop) {
+            powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
+            powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 90 | Out-Null
+        }
+        elseif ($now.Count -eq 2) {
+            if ($now[0] -eq 90) { powercfg /setacvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 100 | Out-Null }
+            if ($now[1] -eq 90) { powercfg /setdcvalueindex $s SUB_PROCESSOR PROCTHROTTLEMAX 100 | Out-Null }
+        }
+        $now = @(Get-CpuMaxProcessorState $s)
+        $capped = @($now | Where-Object { $_ -eq 90 }).Count
+        $expected = if ($laptop) { 2 } else { 0 }
+        if ($now.Count -ne 2 -or $capped -ne $expected) { $cpuBad += $s }
+    }
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+    $what = if ($laptop) { 'capped at 90 percent (laptop)' } else { 'not capped at 90 percent (desktop)' }
+    if ($cpuBad.Count -gt 0) {
+        Write-Host "CPU maximum processor state should be $what but is not in: $($cpuBad -join ', ')" -ForegroundColor Red
+        return $false
+    }
+    Write-Host "CPU maximum processor state: $what in every power plan ($($plans.Count))." -ForegroundColor Green
+    return $true
+}
 # Java 8 stays the default "java" and JAVA_HOME, as it was with Scoop. Its MSI (FeatureJavaHome,
 # FeatureEnvironment) normally sets both; this backs that up and reads it back. A user-level
 # JAVA_HOME left aiming at a removed Scoop folder would override the machine value, so it is
@@ -1805,7 +1833,7 @@ function Set-PerformancePowerNoSleep {
     #   2026-11-29. So the other source is read and reported; a run on that source sets it.
     # - Anything else (desktops with S3): the High performance plan (SCHEME_MIN) is activated,
     #   duplicated from 8c5e7fda-... first if the image does not carry it.
-    # Set-CpuMaxProcessorState then caps the CPU at 90 % in every plan (overheating).
+    # Set-CpuMaxProcessorState then caps the CPU at 90 % in every plan on a laptop (overheating).
     # Check -> act -> verify; returns $true when everything read back as set.
     $ok = $true
     if (-not ('PCSetup.Power' -as [type])) {
@@ -2354,9 +2382,9 @@ if ($env:PCSETUP_CI -eq '1') {
 elseif (-not (Invoke-Logged 'Power settings' { Set-PerformancePowerNoSleep })) {
     $script:Failures.Add('Power settings (best performance / never sleep) did not stick (see above)')
 }
-# The 90 % CPU cap in every plan, after the plan above is chosen (it covers that plan too).
-if ($env:PCSETUP_CI -ne '1' -and -not (Invoke-Logged 'CPU maximum 90 percent' { Set-CpuMaxProcessorState })) {
-    $script:Failures.Add('CPU maximum processor state 90')
+# The CPU cap (90 % on laptops, none on desktops) in every plan, after the plan above is chosen (it covers that plan too).
+if ($env:PCSETUP_CI -ne '1' -and -not (Invoke-Logged 'CPU maximum processor state' { Set-CpuMaxProcessorState })) {
+    $script:Failures.Add('CPU maximum processor state (see above)')
 }
 
 if ($env:PCSETUP_CI -eq '1') {

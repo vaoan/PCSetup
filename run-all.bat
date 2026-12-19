@@ -232,6 +232,9 @@ if exist "%FAIL_LIST%" (
 >>"%PCSETUP_LOG%" echo [run-all] finished %DATE% %TIME%
 echo   Log: %PCSETUP_LOG%
 
+:: The one choice nobody can script: AdGuard's network driver. A note, never a failure.
+if exist "%ROOT%sources\adguard-driver.ps1" powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%sources\adguard-driver.ps1" -Report
+
 if /I "%PCSETUP_REMOTE_CALL%"=="1" (
     echo Remote call mode detected. Skipping workspace folder open.
     exit /b %EXITCODE%

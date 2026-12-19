@@ -79,6 +79,17 @@ BeforeAll {
         }
     }
 
+    # An installer in optional\installers is one .bat; its PowerShell is the text under the
+    # #PCSETUP-POWERSHELL line. Returns that text as a .ps1 in the test drive.
+    function Get-InstallerBody([string]$Name) {
+        $lines = [IO.File]::ReadAllLines((Join-Path $script:root "optional\installers\$Name.bat"))
+        $at = [Array]::IndexOf($lines, '#PCSETUP-POWERSHELL')
+        if ($at -lt 0) { throw "$Name.bat has no #PCSETUP-POWERSHELL line" }
+        $out = Join-Path $TestDrive "$Name-body.ps1"
+        [IO.File]::WriteAllLines($out, [string[]]$lines[($at + 1)..($lines.Length - 1)])
+        return $out
+    }
+
     # The elevation block of a launcher: the lines from the top down to its first "exit /b".
     function Get-ElevationBlock([string]$Text) {
         $i = $Text.IndexOf('exit /b')
@@ -479,7 +490,7 @@ Describe "unlock-pdf.ps1" {
 
 Describe "optional installers: detection helpers" {
     It "itch counts as installed only when state.json names a version whose itch.exe exists" {
-        $f = Join-Path $script:root 'optional\installers\install-itch.ps1'
+        $f = Get-InstallerBody 'install-itch'
         . ([scriptblock]::Create((Get-FunctionText $f 'Get-ItchVersion') -join "`n"))
         $installDir = Join-Path $TestDrive 'itch'
         Get-ItchVersion | Should -BeNullOrEmpty
@@ -493,7 +504,7 @@ Describe "optional installers: detection helpers" {
         Get-ItchVersion | Should -BeNullOrEmpty
     }
     It "League's paths come from Riot's own records, never assumed" {
-        $f = Join-Path $script:root 'optional\installers\install-league-of-legends.ps1'
+        $f = Get-InstallerBody 'install-league-of-legends'
         . ([scriptblock]::Create((Get-FunctionText $f 'Get-RiotClientExe', 'Get-LeagueRoot') -join "`n"))
         $riotData = Join-Path $TestDrive 'RiotData'
         $productYaml = Join-Path $riotData 'Metadata\league.yaml'

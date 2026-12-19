@@ -756,6 +756,216 @@ $s = [pscustomobject]@{ USE_PINNED_UPDATE_MANIFEST = $true; SKIP_HOST_UPDATE = $
     }
 }
 
+Describe "stremio-addons.ps1" {
+    BeforeAll {
+        $script:stremioText = Get-Content -LiteralPath (Join-Path $src 'stremio-addons.ps1') -Raw
+        # The script that runs inside Stremio, exactly as the helper builds it, driven by node with a
+        # fake page: API (the app's own service), fetch and angular. $Scenario sets the fake up.
+        function Invoke-StremioJs([string]$Apply, [string]$Scenario) {
+            $gen = Invoke-51 ((Get-Fn 'stremio-addons.ps1' 'New-StremioAddonScript') + @"
+
+[IO.File]::WriteAllText("`$T\addon.js", (New-StremioAddonScript -Urls @('https://a.example/manifest.json', 'https://b.example/manifest.json') -Apply $Apply), (New-Object Text.ASCIIEncoding))
+'RESULT:' + (ConvertTo-Json @{ ok = `$true } -Compress)
+"@)
+            $gen.Result.ok | Should -BeTrue -Because $gen.Out
+            $harness = @"
+const fs = require('fs');
+const state = { descriptors: [{ transportUrl: 'https://a.example/manifest.json' }], pushed: 0, pulled: 0 };
+const API = { user: null,
+  addons: { save: () => state.descriptors.slice(), load: (l) => { state.descriptors = l; } },
+  pullAddonCollection: () => { state.pulled++; return Promise.resolve(); },
+  pushAddonCollection: () => { state.pushed++; return Promise.resolve(); } };
+global.document = { body: {} };
+global.angular = { element: () => ({ injector: () => ({ get: () => API }) }) };
+global.fetch = (u) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 'x', name: 'X', resources: ['stream'] }) });
+$Scenario
+eval(fs.readFileSync(process.argv[2], 'utf8')).then((json) => {
+  console.log('RESULT:' + JSON.stringify({ res: JSON.parse(json), pushed: state.pushed, pulled: state.pulled, urls: state.descriptors.map((d) => d.transportUrl), transport: state.descriptors.map((d) => d.transportName || '') }));
+  process.exit(0);
+});
+"@
+            $file = Join-Path $gen.Dir 'harness.js'
+            [IO.File]::WriteAllText($file, $harness, (New-Object Text.UTF8Encoding($false)))
+            $out = @(& node $file (Join-Path $gen.Dir 'addon.js') 2>&1 | ForEach-Object { "$_" })
+            $line = @($out | Where-Object { $_.StartsWith('RESULT:') }) | Select-Object -Last 1
+            if (-not $line) { throw "no result from node: $($out -join "`n")" }
+            return ($line.Substring(7) | ConvertFrom-Json)
+        }
+    }
+
+    It "the addon table holds manifest URLs over https and nothing twice" {
+        $r = Invoke-51 ((Get-Fn 'stremio-addons.ps1' 'Get-StremioAddonList', 'Get-StremioAddonNames') + @'
+
+$list = @(Get-StremioAddonList)
+'RESULT:' + (ConvertTo-Json @{ count = $list.Count; urls = @($list | ForEach-Object { $_.Url }); names = @($list | ForEach-Object { $_.Name })
+    label = Get-StremioAddonNames $list @($list[0].Url, 'https://unknown.example/manifest.json') } -Compress)
+'@)
+        $urls = @($r.Result.urls)
+        $r.Result.count | Should -BeGreaterThan 0 -Because $r.Out
+        foreach ($u in $urls) { $u | Should -Match '^https://[^/]+/(.+/)?manifest\.json$' }
+        @($urls | Select-Object -Unique).Count | Should -Be $urls.Count
+        $urls | Should -Contain 'https://torrentio.strem.fun/manifest.json'
+        # Gone since 2026-12-12 (the host no longer resolves): a dead row fails every run.
+        $urls | Should -Not -Contain 'https://thepiratebay-plus.strem.fun/manifest.json'
+        $r.Result.label | Should -Be "$(@($r.Result.names)[0]), https://unknown.example/manifest.json"
+    }
+
+    It "a DevTools reply is a value, a script error or a protocol error - never a silent pass" {
+        $r = Invoke-51 ((Get-Fn 'stremio-addons.ps1' 'ConvertFrom-CdpReply') + @'
+
+$ok = ConvertFrom-CdpReply '{"id":1,"result":{"result":{"type":"string","value":"{\"ready\":true}"}}}'
+$ex = ConvertFrom-CdpReply '{"id":1,"result":{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"description":"ReferenceError: angular is not defined"}}}}'
+$pe = ConvertFrom-CdpReply '{"id":1,"error":{"code":-32000,"message":"Target closed"}}'
+$nv = ConvertFrom-CdpReply '{"id":1,"result":{"result":{"type":"undefined"}}}'
+$em = ConvertFrom-CdpReply ''
+$nj = ConvertFrom-CdpReply 'not json'
+'RESULT:' + (ConvertTo-Json @{ ok = $ok.Ok; value = $ok.Value; ex = $ex.Ok; exErr = $ex.Error; pe = $pe.Ok; peErr = $pe.Error; nv = $nv.Ok; em = $em.Ok; nj = $nj.Ok } -Compress)
+'@)
+        $r.Result.ok | Should -BeTrue -Because $r.Out
+        $r.Result.value | Should -Be '{"ready":true}'
+        $r.Result.ex | Should -BeFalse
+        $r.Result.exErr | Should -Match 'angular is not defined'
+        $r.Result.pe | Should -BeFalse
+        $r.Result.peErr | Should -Match 'Target closed'
+        $r.Result.nv | Should -BeFalse
+        $r.Result.em | Should -BeFalse
+        $r.Result.nj | Should -BeFalse
+    }
+
+    It "with no account it adds only what is missing, through the app's own save, and never pulls" -Skip:(-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        $r = Invoke-StremioJs '$true' ''
+        @($r.res.missing) | Should -Be @('https://b.example/manifest.json')
+        @($r.res.added) | Should -Be @('https://b.example/manifest.json')
+        @($r.urls) | Should -Be @('https://a.example/manifest.json', 'https://b.example/manifest.json')
+        @($r.transport)[1] | Should -Be 'http'
+        $r.pushed | Should -Be 1
+        $r.pulled | Should -Be 0
+        $r.res.signedIn | Should -BeFalse
+    }
+
+    It "report only changes nothing, and nothing missing saves nothing" -Skip:(-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        $r = Invoke-StremioJs '$false' ''
+        @($r.res.missing) | Should -Be @('https://b.example/manifest.json')
+        $r.pushed | Should -Be 0
+        @($r.urls).Count | Should -Be 1
+        $r = Invoke-StremioJs '$true' "state.descriptors.push({ transportUrl: 'https://b.example/manifest.json' });"
+        @($r.res.missing).Count | Should -Be 0
+        $r.pushed | Should -Be 0
+    }
+
+    It "signed in, the account is read first, and an unreadable account is never overwritten" -Skip:(-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        $r = Invoke-StremioJs '$true' "API.user = { _id: '1' };"
+        $r.pulled | Should -Be 1
+        $r.pushed | Should -Be 1
+        $r.res.signedIn | Should -BeTrue
+        $r = Invoke-StremioJs '$true' "API.user = { _id: '1' }; API.pullAddonCollection = () => Promise.reject(new Error('offline'));"
+        $r.pushed | Should -Be 0
+        @($r.urls).Count | Should -Be 1
+        @($r.res.errors) -join ' ' | Should -Match 'offline'
+    }
+
+    It "an addon that does not answer, or answers with something else, is an error and is not saved" -Skip:(-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        $r = Invoke-StremioJs '$true' "global.fetch = () => Promise.resolve({ ok: false, status: 404 });"
+        $r.pushed | Should -Be 0
+        @($r.res.errors) -join ' ' | Should -Match 'b\.example.*HTTP 404'
+        $r = Invoke-StremioJs '$true' "global.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ hello: 1 }) });"
+        $r.pushed | Should -Be 0
+        @($r.res.errors) -join ' ' | Should -Match 'not an addon manifest'
+    }
+
+    It "checks stremio.exe's signature, verifies from a second start, and cannot hang on a dead connection" {
+        $stremioText | Should -Match "O=Smart Code OOD"
+        $stremioText | Should -Match 'if \(-not \(Test-StremioSigned \$exe\)\)'
+        # Verification is a new process reading the list back, not the answer of the one that wrote it.
+        $stremioText | Should -Match '\$check = Invoke-StremioSession -Exe \$exe -Urls \$urls -Apply \$false'
+        # Regression (2026-12-12): after "quit" the reply never comes and ReceiveAsync().Result never
+        # returned under 5.1, so the helper hung with Stremio already closed.
+        $stremioText | Should -Match "send\('quit'\); 'ok'`" -NoReply"
+        $stremioText | Should -Not -Match 'ReceiveAsync\([^\r\n]*\)\.Result'
+        # Stremio's own log must not reach the caller's pipe (it held the pipe open, and filled the log).
+        $stremioText | Should -Match 'RedirectStandardOutput = \$true'
+        $stremioText | Should -Match 'BeginOutputReadLine\(\)'
+        # Reopened unelevated when it was open before.
+        $stremioText | Should -Match 'Start-Process explorer\.exe -ArgumentList'
+    }
+}
+
+Describe "adguard-driver.ps1" {
+    It "reports <Expected> for drivers '<Names>'" -ForEach @(
+        @{ Names = 'adgnetworksockdrv'; Expected = 'SockFilter' }
+        @{ Names = 'adgnetworkwfpdrv'; Expected = 'WFP' }
+        @{ Names = 'adgnetworksockdrv,adgnetworkwfpdrv'; Expected = 'WFP' }
+        @{ Names = 'adgnetworktdidrv'; Expected = 'TDI' }
+        @{ Names = ''; Expected = 'None' }
+        @{ Names = 'THROW'; Expected = 'Unknown' }
+    ) {
+        $r = Invoke-51 ((Get-Fn 'adguard-driver.ps1' 'Get-AdGuardDriverState', 'Show-AdGuardDriverNote') + @"
+
+function Test-AdGuardInstalled { return `$true }
+function Get-AdGuardRunningDriver { if ('$Names' -eq 'THROW') { throw 'no WMI' }; '$Names' -split ',' | Where-Object { `$_ } }
+Show-AdGuardDriverNote
+'RESULT:' + (ConvertTo-Json @{ state = (Get-AdGuardDriverState) } -Compress)
+"@)
+        $r.Result.state | Should -Be $Expected -Because $r.Out
+        if ($Expected -eq 'SockFilter') { $r.Out | Should -Not -Match 'TO DO BY HAND' } else { $r.Out | Should -Match 'TO DO BY HAND' }
+    }
+
+    It "says nothing when AdGuard is not installed, and dot-sourcing does not end the caller" {
+        $r = Invoke-51 @'
+. "$S\adguard-driver.ps1"
+function Test-AdGuardInstalled { return $false }
+Show-AdGuardDriverNote
+'RESULT:' + (ConvertTo-Json @{ state = (Get-AdGuardDriverState) } -Compress)
+'@
+        $r.Result.state | Should -Be 'NotInstalled' -Because $r.Out
+        $r.Out | Should -Not -Match 'TO DO BY HAND|SockFilter'
+    }
+
+    It "script 2 and run-all both show the note" {
+        $root = Split-Path -Parent $src
+        (Get-Content -LiteralPath (Join-Path $root '2-setup-windows.bat') -Raw) | Should -Match 'echo Show-AdGuardDriverNote'
+        (Get-Content -LiteralPath (Join-Path $root 'run-all.bat') -Raw) | Should -Match 'adguard-driver\.ps1" -Report'
+    }
+}
+
+Describe "init-prereqs.ps1: CPU cap on laptops only" {
+    BeforeAll {
+        # powercfg and the hardware query are fakes: nothing here touches a real power plan.
+        $script:cpuFns = (Get-Fn 'init-prereqs.ps1' 'Test-IsLaptop', 'Get-CpuMaxProcessorState', 'Set-CpuMaxProcessorState') + @'
+
+$script:v = @{ '11111111-1111-1111-1111-111111111111' = @(90, 90); '22222222-2222-2222-2222-222222222222' = @(100, 75) }
+$script:stuck = $false
+function powercfg {
+    if ($args[0] -eq '/list') { foreach ($k in ($script:v.Keys | Sort-Object)) { "Power Scheme GUID: $k  (x)" } }
+    elseif ($args[0] -eq '/query') { 'Max: 0x00000064'; 'AC: 0x{0:x8}' -f $script:v[$args[1]][0]; 'DC: 0x{0:x8}' -f $script:v[$args[1]][1] }
+    elseif ($script:stuck) { }
+    elseif ($args[0] -eq '/setacvalueindex') { $script:v[$args[1]][0] = [int]$args[4] }
+    elseif ($args[0] -eq '/setdcvalueindex') { $script:v[$args[1]][1] = [int]$args[4] }
+}
+$script:type = 1; $script:chassis = 3
+function Get-CimInstance {
+    param($ClassName, $ErrorAction)
+    if ($script:type -eq 'THROW') { throw 'no WMI' }
+    if ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ PCSystemType = $script:type } } else { [pscustomobject]@{ ChassisTypes = @($script:chassis) } }
+}
+function Out-Cpu { $ok = Set-CpuMaxProcessorState; 'RESULT:' + (ConvertTo-Json @{ ok = $ok; one = $script:v['11111111-1111-1111-1111-111111111111']; two = $script:v['22222222-2222-2222-2222-222222222222'] } -Compress) }
+'@ + "`r`n"
+    }
+
+    It "<Case>" -ForEach @(
+        @{ Case = 'a laptop gets 90 in every plan'; Setup = '$script:type = 2'; Ok = $true; One = @(90, 90); Two = @(90, 90) }
+        @{ Case = 'a laptop known only by its chassis is capped too'; Setup = '$script:chassis = 10'; Ok = $true; One = @(90, 90); Two = @(90, 90) }
+        @{ Case = 'a desktop loses the old 90 and keeps any other value'; Setup = ''; Ok = $true; One = @(100, 100); Two = @(100, 75) }
+        @{ Case = 'a desktop whose 90 does not go away is a failure'; Setup = '$script:stuck = $true'; Ok = $false; One = @(90, 90); Two = @(100, 75) }
+        @{ Case = 'an unreadable PC type is a failure and changes nothing'; Setup = '$script:type = "THROW"'; Ok = $false; One = @(90, 90); Two = @(100, 75) }
+    ) {
+        $r = Invoke-51 ($cpuFns + $Setup + "`r`nOut-Cpu")
+        $r.Result.ok | Should -Be $Ok -Because $r.Out
+        @($r.Result.one) | Should -Be $One
+        @($r.Result.two) | Should -Be $Two
+    }
+}
+
 Describe "init-prereqs.ps1" {
     BeforeAll {
         # PATH helpers over an in-memory PATH instead of the registry.
